@@ -387,8 +387,8 @@ def test_host_hint_unknown_field_becomes_empty_and_never_raises(monkeypatch: obj
     "owner", [None, SimpleNamespace(path="/p", op=lambda name: None)], ids=["no-owner", "owner-without-dat"]
 )
 def test_no_hint_dat_keeps_the_default_text(monkeypatch: object, owner: object) -> None:
-    msg = _status_for(monkeypatch, "mismatch", owner)
-    assert msg.startswith("found but not version 2.2.0")
+    msg = _status_for(monkeypatch, "mismatch", owner, installed="1.14.1")
+    assert msg.startswith("found cuda_link 1.14.1, needs 2.x >= 2.2.0")  # the ADR-0018 rule, not one version
 
 
 def test_hint_rows_never_override_rival_or_broken(monkeypatch: object) -> None:

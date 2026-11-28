@@ -860,7 +860,11 @@ def test_glue_floor_above_the_stamp_is_glue_too_old(isolated_resolver, tmp_path,
     assert "cuda_link" not in sys.modules, "a floor refusal happens before any import"
 
 
-@pytest.mark.parametrize("floor", ["2.0.0", "2.1.0", ""], ids=["below-stamp", "at-stamp", "no-floor"])
+@pytest.mark.parametrize(
+    "floor",
+    ["2.0.0", "2.1.0", "", "2.3.0rc1", "2.3"],
+    ids=["below-stamp", "at-stamp", "no-floor", "pre-release-floor-ignored", "malformed-floor-ignored"],
+)
 def test_glue_floor_at_or_below_the_stamp_activates(isolated_resolver, tmp_path, monkeypatch, floor):
     bootstrap = isolated_resolver
     monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.1.0")

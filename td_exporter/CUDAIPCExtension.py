@@ -691,8 +691,10 @@ class CUDAIPCExtension:
         elif kind == "broken":
             short = f"{version_clause} found but failed to import (see Textport)"
         elif kind == "mismatch":
+            # ADR-0018: any install of the same major at or above the stamp works, not one version.
+            needs = f"{ver.split('.')[0]}.x >= {ver}" if ver else "?"
             short = self._host_hint("mismatch", load) or (
-                f"found but not version {ver or '?'} - install a matching cuda_link next to this .toe, then restart TD"
+                f"found cuda_link {load.installed or '?'}, needs {needs} - install one next to this .toe, then restart TD"
             )
         elif kind == "glue_too_old":
             short = self._host_hint("glue_too_old", load) or (
@@ -714,9 +716,10 @@ class CUDAIPCExtension:
 
         if not self._claim_notice_once((short, detail)):
             return
-        _LOGGER.warning("%s (%s)", short, detail)
+        # The prefix names the source: Python's last-resort handler prints the message only.
+        _LOGGER.warning("[CUDAIPCExtension] %s (%s)", short, detail)
         if extension_detail and extension_detail != detail:
-            _LOGGER.warning("%s", extension_detail)
+            _LOGGER.warning("[CUDAIPCExtension] %s", extension_detail)
         with contextlib.suppress(NameError, AttributeError, RuntimeError):
             ui.status = short  # noqa: F821  -- non-blocking status bar
 

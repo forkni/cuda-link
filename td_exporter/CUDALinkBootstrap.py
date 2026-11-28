@@ -153,8 +153,13 @@ def _glue_floor_blocks(floor: str) -> bool:
     if not floor:
         return False  # an install from before ADR-0018 declares no floor
     floor_key, mine = _version_key(floor), _version_key(MIRROR_VERSION)
-    if floor_key is None or mine is None:
-        return floor != MIRROR_VERSION
+    if floor_key is None:
+        # Only a plain X.Y.Z floor can refuse glue: a pre-release or mistyped floor would
+        # otherwise refuse every component, which no component update could fix.
+        logger.warning("ignoring cuda_link __td_glue_min__ %r: not a plain X.Y.Z version", floor)
+        return False
+    if mine is None:
+        return False  # non-X.Y.Z glue only activates an install of exactly its own version
     return mine < floor_key
 
 
@@ -626,6 +631,7 @@ if _active:
         f"[CUDALinkBootstrap] Library mode active — cuda_link {_loaded_version} from {resolved_site_packages}"
         + (f" (component {MIRROR_VERSION})" if _loaded_version != MIRROR_VERSION else "")
     )
+    del _loaded_version  # an import-time temporary, not part of the module's public state
     _note = _native_note()
     if _note:
         print(_note)

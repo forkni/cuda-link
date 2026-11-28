@@ -32,7 +32,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = REPO_ROOT / "tests" / "td" / "fixtures"
 SNAPSHOTS = sorted(FIXTURES.glob("glue_v*"))
-_GLUE_MIN_RE = re.compile(r'^__td_glue_min__\s*=\s*"([^"]+)"', re.MULTILINE)
+_GLUE_MIN_RE = re.compile(r"^__td_glue_min__\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE)  # as the bootstrap reads it
+_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 _PROBE = r"""
 import importlib.util, json, re, sys, types
@@ -84,8 +85,11 @@ def _package_floor() -> str:
     return match.group(1) if match else ""
 
 
-def _version_key(version: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in version.split("."))
+def _version_key(version: str) -> tuple[int, int, int]:
+    """(major, minor, patch); a snapshot is named for a release, so anything else is a bad name."""
+    match = _SEMVER_RE.match(version)
+    assert match, f"glue snapshot and floor versions must be plain X.Y.Z, got {version!r}"
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
 def _run(snapshot: Path, stamp: str) -> dict[str, object]:
