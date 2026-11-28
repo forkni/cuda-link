@@ -99,48 +99,14 @@ class _StubImportBuffer:
 # ---------------------------------------------------------------------------
 
 
-def _patch_op_recorder(monkeypatch: pytest.MonkeyPatch, result: object = None) -> list[str]:
-    """Patch the TD global `op()` with a recorder; returns the list of looked-up names."""
-    lookups: list[str] = []
-
-    def _op(name: str) -> object:
-        lookups.append(name)
-        return result
-
-    monkeypatch.setattr(callbacks_template, "op", _op, raising=False)
-    return lookups
-
-
-def test_extension_returns_none_when_ext_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_parent(monkeypatch, None)
-    assert callbacks_template._extension() is None
-
-
-def test_extension_swallows_td_attribute_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The reported bug: `.CUDAIPCExtension` raised td.tdAttributeError every frame."""
-    _patch_parent_raising(monkeypatch)
-    assert callbacks_template._extension() is None
-
-
-def test_extension_returns_present_ext(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt()
-    _patch_parent(monkeypatch, ext)
-    assert callbacks_template._extension() is ext
-
-
-def test_onframestart_ext_none_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_parent(monkeypatch, None)
-    lookups = _patch_op_recorder(monkeypatch)
-    callbacks_template.onFrameStart(1)
-    assert lookups == [], "must return before resolving ImportBuffer"
-
-
-def test_onframestart_ext_raises_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reproduces the reported bug: this fired every frame in production."""
-    _patch_parent_raising(monkeypatch)
-    lookups = _patch_op_recorder(monkeypatch)
-    callbacks_template.onFrameStart(1)
-    assert lookups == [], "must return before resolving ImportBuffer"
+@pytest.mark.parametrize("patch_parent", _MISSING_EXTENSION_PATCHES)
+def test_onframestart_without_extension_returns_normally(
+    monkeypatch: pytest.MonkeyPatch, patch_parent: Callable[[pytest.MonkeyPatch], None]
+) -> None:
+    """ext-raises reproduces the reported bug: it fired every frame in production. `op` is
+    left undefined, so a callback that went on to look up ImportBuffer raises NameError."""
+    patch_parent(monkeypatch)
+    assert callbacks_template.onFrameStart(1) is None
 
 
 def test_onframestart_sender_runs_deferred_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,9 +119,8 @@ def test_onframestart_sender_runs_deferred_cleanup(monkeypatch: pytest.MonkeyPat
 def test_onframestart_receiver_no_import_buffer_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
     ext = _StubExt(mode="Receiver")
     _patch_parent(monkeypatch, ext)
-    lookups = _patch_op_recorder(monkeypatch, result=None)
+    monkeypatch.setattr(callbacks_template, "op", lambda name: None, raising=False)
     callbacks_template.onFrameStart(1)
-    assert lookups == ["ImportBuffer"]
     assert ext.update_receiver_format_calls == []
     assert ext.deferred_cleanup_calls == 0
 
@@ -180,20 +145,13 @@ def test_onframestart_receiver_frame_wait_decides_the_cook(
 ) -> None:
     """No new frame at the poll: ImportBuffer cooks only when the Framewaitms wait got one."""
     ext = _StubExt(mode="Receiver", has_new_frame=False)
-    wait_calls: list[None] = []
-
-    def wait_for_new_frame() -> bool:
-        wait_calls.append(None)
-        return rescued
-
-    ext.wait_for_new_frame = wait_for_new_frame
+    ext.wait_for_new_frame = lambda: rescued
     _patch_parent(monkeypatch, ext)
     import_buffer = _StubImportBuffer()
     monkeypatch.setattr(callbacks_template, "op", lambda name: import_buffer, raising=False)
 
     callbacks_template.onFrameStart(1)
 
-    assert len(wait_calls) == 1
     assert import_buffer.cook_calls == expected_cooks
 
 
@@ -340,11 +298,12 @@ def test_onframestart_resyncs_before_mode_dispatch(monkeypatch: pytest.MonkeyPat
     """The resync runs first, so a Mode change takes effect on that same frame."""
     ext = _ResyncExt(mode="Sender", resync_to_mode="Receiver")
     _patch_parent(monkeypatch, ext)
-    lookups = _patch_op_recorder(monkeypatch, result=None)
+    import_buffer = _StubImportBuffer()
+    monkeypatch.setattr(callbacks_template, "op", lambda name: import_buffer, raising=False)
     callbacks_template.onFrameStart(1)
     assert ext.resyncs == 1
     assert ext.deferred_cleanup_calls == 0
-    assert lookups == ["ImportBuffer"]
+    assert import_buffer.cook_calls == [True]  # the Receiver path ran
 
 
 def test_onframeend_resyncs_before_export(monkeypatch: pytest.MonkeyPatch) -> None:

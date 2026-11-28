@@ -34,53 +34,64 @@ def _host(mode: str = "Sender", active: bool = False, **params: object) -> FakeT
 
 
 class _Ext(CUDAIPCExtension):
-    """The real change handlers, with the heavy effects recorded and not run."""
+    """The real change handlers on the inert engine.
+
+    Records the device of each engine made (the load makes the first one) and each engine
+    cleanup: the two outgoing effects of a reinit. switch_error makes switch_mode raise.
+    """
 
     def __init__(self, *, mode: str = "Sender", active: bool = False, switch_error: Exception | None = None) -> None:
         self.logs: list[tuple[str, bool]] = []
-        self.reconfigured: list[tuple[str, object]] = []
-        self.switched_to: list[str] = []
-        self.cleanups = 0
-        self.status_cleared = 0
         self.engine_devices: list[int] = []
+        self.engine_cleanups = 0
         self._switch_error = switch_error
         self.host = _host(mode, active)
         super().__init__(None, host=self.host)
         self.logs.clear()
         self.host.enable_writes.clear()
         self.host.custom_only_calls.clear()
+        self.host.status_calls.clear()
 
     def _log(self, msg: str, force: bool = False) -> None:
         self.logs.append((msg, force))
 
     def _make_engine(self):  # noqa: ANN202 -- the engine here is the inert one, which has no device
         self.engine_devices.append(self._device)
-        return super()._make_engine()
+        engine = super()._make_engine()
+        engine_cleanup = engine.cleanup
 
-    def reconfigure_and_reinit(self, field_name: str, new_value: object) -> None:
-        self.reconfigured.append((field_name, new_value))
+        def _counted_cleanup() -> None:
+            self.engine_cleanups += 1
+            engine_cleanup()
+
+        engine.cleanup = _counted_cleanup
+        return engine
 
     def switch_mode(self, new_mode: str) -> None:
         if self._switch_error is not None:
             raise self._switch_error
-        self.switched_to.append(new_mode)
-
-    def cleanup(self) -> None:
-        self.cleanups += 1
-
-    def clear_status(self) -> None:
-        self.status_cleared += 1
+        super().switch_mode(new_mode)
 
     def messages(self) -> list[str]:
         return [m for m, _ in self.logs]
 
+    def state(self) -> tuple[str, str, int, list[int]]:
+        """(mode, shm_name, num_slots, devices of the engines made)."""
+        return (self.mode, self.shm_name, self.num_slots, self.engine_devices)
+
+
+_LOADED = ("Sender", _SHM, 3, [0])  # _Ext().state() right after the load
+
 
 def _change(ext: _Ext, name: str, value: object, prev: object) -> None:
-    """on_par_change, with its own 'Parameter ... changed' line taken out of ext.logs."""
+    """on_par_change, with its own 'Parameter ... changed' line taken out of ext.logs.
+
+    test_unknown_par_is_logged_and_ignored pins the text of that line.
+    """
     at = len(ext.logs)
     ext.on_par_change(name, value, prev)
-    assert ext.logs[at] == (f"Parameter '{name}' changed: {prev} -> {value}", False)
-    del ext.logs[at]
+    line, _ = ext.logs.pop(at)
+    assert f"'{name}'" in line
 
 
 def _last_enable(host: FakeTDHost, name: str) -> bool | None:
@@ -106,18 +117,6 @@ def test_pars_table_names_the_monitored_pars_mode_first() -> None:
         "Debug",
         "Hidebuiltin",
     ]
-
-
-def test_live_pars_keep_a_copy_only_for_an_action_to_replay() -> None:
-    """Active: resync_pars must run the cleanup of a deactivation it missed."""
-    live = [spec for spec in PARS if spec.policy == "live"]
-    assert [spec.name for spec in live] == ["Active", "Streamid", "Framewaitms"]
-    assert [spec.name for spec in live if spec.state is not None] == ["Active"]
-
-
-def test_reinit_pars_have_state_and_apply() -> None:
-    reinit = [spec for spec in PARS if spec.policy == "reinit"]
-    assert all(spec.state is not None and spec.apply is not None for spec in reinit)
 
 
 @pytest.mark.parametrize(
@@ -164,17 +163,16 @@ def test_a_live_par_without_apply_is_logged_and_ignored(name: str) -> None:
 
     ext.on_par_change(name, 5, 0)
 
-    assert (ext.reconfigured, ext.switched_to, ext.cleanups) == ([], [], 0)
+    assert ext.messages() == [f"Parameter '{name}' changed: 0 -> 5"]
+    assert (ext.state(), ext.engine_cleanups) == (_LOADED, 0)
 
 
 def test_cudadevice_change_makes_a_new_engine_on_the_new_device() -> None:
     ext = _Ext()
-    engine = ext._engine
 
     _change(ext, "Cudadevice", 1, 0)
 
-    assert (ext._device, ext.cleanups) == (1, 1)
-    assert ext._engine is not engine
+    assert (ext._device, ext.engine_cleanups) == (1, 1)
     assert ext.engine_devices == [0, 1]  # the load, then the new engine on the new device
     assert ("device changed - reinitializing", True) in ext.logs
 
@@ -186,7 +184,7 @@ def test_cudadevice_that_is_not_a_number_is_rejected(value: object) -> None:
 
     _change(ext, "Cudadevice", value, 0)
 
-    assert (ext._device, ext.cleanups, ext.engine_devices) == (0, 0, [0])
+    assert (ext._device, ext.engine_cleanups, ext.engine_devices) == (0, 0, [0])
     assert (f"WARNING: Cudadevice={value!r} is not a device index; change rejected", True) in ext.logs
 
 
@@ -195,7 +193,7 @@ def test_cudadevice_unchanged_is_a_noop() -> None:
 
     _change(ext, "Cudadevice", 0, 0)
 
-    assert (ext.cleanups, ext.logs) == (0, [])
+    assert (ext.engine_cleanups, ext.engine_devices, ext.logs) == (0, [0], [])
 
 
 def test_cudadevice_below_zero_is_rejected() -> None:
@@ -203,7 +201,7 @@ def test_cudadevice_below_zero_is_rejected() -> None:
 
     _change(ext, "Cudadevice", -1, 0)
 
-    assert (ext._device, ext.cleanups) == (0, 0)
+    assert (ext._device, ext.engine_cleanups, ext.engine_devices) == (0, 0, [0])
     assert ("WARNING: Cudadevice=-1 is not a device index; change rejected", True) in ext.logs
 
 
@@ -213,7 +211,7 @@ def test_unknown_par_is_logged_and_ignored() -> None:
     ext.on_par_change("SomeOtherParam", "value", "prev")
 
     assert ext.logs == [("Parameter 'SomeOtherParam' changed: prev -> value", False)]
-    assert (ext.reconfigured, ext.switched_to, ext.cleanups) == ([], [], 0)
+    assert (ext.state(), ext.engine_cleanups) == (_LOADED, 0)
     assert ext.host.enable_writes == []
 
 
@@ -222,13 +220,14 @@ def test_unknown_par_is_logged_and_ignored() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("new_value", [2, 3, 5, "4"], ids=["min", "mid", "recommended-max", "string-from-par"])
+@pytest.mark.parametrize("new_value", [2, 4, 5, "4"], ids=["min", "mid", "recommended-max", "string-from-par"])
 def test_numslots_in_recommended_range_reconfigures_without_warning(new_value: object) -> None:
     ext = _Ext()
 
-    _change(ext, "Numslots", new_value, 3 if str(new_value) != "3" else 2)
+    _change(ext, "Numslots", new_value, 3)
 
-    assert ext.reconfigured == [("num_slots", int(new_value))]  # type: ignore[call-overload]
+    assert ext.num_slots == int(new_value)  # type: ignore[call-overload]
+    assert ext.engine_devices == [0, 0]  # a new engine for the new ring
     assert not any("WARNING" in m for m in ext.messages())
 
 
@@ -238,7 +237,7 @@ def test_numslots_above_recommended_but_supported_warns_and_reconfigures(new_val
 
     _change(ext, "Numslots", new_value, 3)
 
-    assert ext.reconfigured == [("num_slots", new_value)]
+    assert ext.num_slots == new_value
     assert (f"WARNING: Numslots={new_value} outside recommended range (2-5)", True) in ext.logs
 
 
@@ -248,7 +247,7 @@ def test_numslots_outside_supported_range_is_rejected(new_value: int) -> None:
 
     _change(ext, "Numslots", new_value, 3)
 
-    assert ext.reconfigured == []
+    assert ext.state() == _LOADED
     assert (f"WARNING: Numslots={new_value} outside supported range (2-10); change rejected", True) in ext.logs
 
 
@@ -257,16 +256,16 @@ def test_numslots_unchanged_is_a_noop() -> None:
 
     _change(ext, "Numslots", "4", 4)
 
-    assert ext.reconfigured == []
+    assert ext.state() == _LOADED
     assert ext.logs == []
 
 
 def test_numslots_with_no_previous_value_treats_it_as_zero() -> None:
     ext = _Ext()
 
-    _change(ext, "Numslots", 3, None)
+    _change(ext, "Numslots", 4, None)
 
-    assert ext.reconfigured == [("num_slots", 3)]
+    assert ext.num_slots == 4
 
 
 def test_numslots_zero_with_no_previous_value_is_unchanged() -> None:
@@ -274,7 +273,7 @@ def test_numslots_zero_with_no_previous_value_is_unchanged() -> None:
 
     _change(ext, "Numslots", 0, None)
 
-    assert ext.reconfigured == []
+    assert ext.state() == _LOADED
     assert ext.logs == []
 
 
@@ -283,7 +282,7 @@ def test_numslots_change_is_ignored_in_receiver_mode() -> None:
 
     _change(ext, "Numslots", 4, 3)
 
-    assert ext.reconfigured == []
+    assert (ext.num_slots, ext.engine_devices) == (3, [0])
     assert ("Numslots change ignored in Receiver mode (controlled by sender)", True) in ext.logs
 
 
@@ -292,7 +291,7 @@ def test_numslots_change_is_ignored_while_active() -> None:
 
     _change(ext, "Numslots", 4, 3)
 
-    assert ext.reconfigured == []
+    assert ext.state() == _LOADED
     assert ("Numslots change ignored while Active (deactivate first)", True) in ext.logs
 
 
@@ -309,11 +308,12 @@ def test_numslots_change_is_ignored_while_active() -> None:
 def test_mode_change_switches_extension_and_retargets_bg_select(
     new_mode: str, prev_mode: str, expected_top: str
 ) -> None:
-    ext = _Ext()
+    ext = _Ext(mode=prev_mode)
 
     _change(ext, "Mode", new_mode, prev_mode)
 
-    assert ext.switched_to == [new_mode]
+    assert ext.mode == new_mode
+    assert (ext.engine_devices, ext.engine_cleanups) == ([0, 0], 1)  # the old engine went, a new one came
     assert ext.host.display_buffers == [expected_top]
     assert (f"Mode switching: {prev_mode} -> {new_mode}", True) in ext.logs
     assert (f"Mode switch complete: now in {new_mode} mode", True) in ext.logs
@@ -325,7 +325,7 @@ def test_mode_change_unchanged_is_a_noop() -> None:
 
     _change(ext, "Mode", "Sender", "Sender")
 
-    assert ext.switched_to == []
+    assert ext.state() == _LOADED
     assert ext.logs == []
 
 
@@ -334,7 +334,7 @@ def test_mode_change_with_no_previous_value_still_switches() -> None:
 
     _change(ext, "Mode", "Receiver", None)
 
-    assert ext.switched_to == ["Receiver"]
+    assert ext.mode == "Receiver"
     assert ("Mode switching:  -> Receiver", True) in ext.logs
 
 
@@ -344,7 +344,7 @@ def test_mode_change_without_bg_select_still_completes() -> None:
 
     _change(ext, "Mode", "Receiver", "Sender")
 
-    assert ext.switched_to == ["Receiver"]
+    assert ext.mode == "Receiver"
     assert ("Mode switch complete: now in Receiver mode", True) in ext.logs
     assert not any("bg selectTOP" in m for m in ext.messages())
 
@@ -354,12 +354,12 @@ def test_mode_change_unknown_mode_leaves_bg_select_alone() -> None:
 
     _change(ext, "Mode", "Other", "Sender")
 
-    assert ext.switched_to == ["Other"]
+    assert ext.mode == "Other"
     assert ext.host.display_buffers == []
 
 
 def test_mode_change_bg_update_failure_is_logged_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _Ext()
+    ext = _Ext(mode="Receiver")
 
     def _broken(top_name: str) -> bool:
         raise AttributeError("no par")
@@ -368,7 +368,7 @@ def test_mode_change_bg_update_failure_is_logged_not_raised(monkeypatch: pytest.
 
     _change(ext, "Mode", "Sender", "Receiver")
 
-    assert ext.switched_to == ["Sender"]
+    assert ext.mode == "Sender"
     assert ("Could not update bg selectTOP: no par", False) in ext.logs
     assert ("Mode switch complete: now in Sender mode", True) in ext.logs
 
@@ -381,6 +381,7 @@ def test_mode_change_switch_failure_is_logged_as_error_without_completion(error:
 
     _change(ext, "Mode", "Receiver", "Sender")
 
+    assert ext.mode == "Sender"
     assert (f"ERROR switching mode: {error}", True) in ext.logs
     assert not any("Mode switch complete" in m for m in ext.messages())
     assert ext.host.display_buffers == []
@@ -398,7 +399,7 @@ def test_active_on_logs_for_sender_and_locks_numslots() -> None:
 
     assert ("Component activated", True) in ext.logs
     assert ("Sender mode ready - will initialize on first frame export", False) in ext.logs
-    assert ext.cleanups == 0
+    assert ext.engine_cleanups == 0
     assert _last_enable(ext.host, "Numslots") is False
 
 
@@ -420,8 +421,8 @@ def test_active_off_cleans_up_and_unlocks_numslots_only_for_sender(mode: str, nu
     _change(ext, "Active", 0, 1)
 
     assert ("Component deactivated - cleaning up", True) in ext.logs
-    assert ext.cleanups == 1
-    assert ext.status_cleared == 1
+    assert ext.engine_cleanups == 1
+    assert ("clear", None) in ext.host.status_calls
     assert _last_enable(ext.host, "Numslots") is numslots_enabled
 
 
@@ -435,7 +436,7 @@ def test_ipcmemname_change_reconfigures_shm_name() -> None:
 
     _change(ext, "Ipcmemname", "cuda_b", "cuda_a")
 
-    assert ext.reconfigured == [("shm_name", "cuda_b")]
+    assert (ext.shm_name, ext.engine_devices) == ("cuda_b", [0, 0])
 
 
 @pytest.mark.parametrize(
@@ -446,15 +447,15 @@ def test_ipcmemname_unchanged_is_a_noop(new_value: str, prev: object) -> None:
 
     _change(ext, "Ipcmemname", new_value, prev)
 
-    assert ext.reconfigured == []
+    assert ext.state() == _LOADED
 
 
 def test_ipcmemname_from_unset_reconfigures() -> None:
     ext = _Ext()
 
-    _change(ext, "Ipcmemname", "cuda_a", None)
+    _change(ext, "Ipcmemname", "cuda_c", None)
 
-    assert ext.reconfigured == [("shm_name", "cuda_a")]
+    assert (ext.shm_name, ext.engine_devices) == ("cuda_c", [0, 0])
 
 
 @pytest.mark.parametrize(

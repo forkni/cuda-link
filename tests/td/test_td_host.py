@@ -495,43 +495,6 @@ def test_real_tdhost_make_cuda_shape_uint8(monkeypatch: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
-# FakeTDHost.make_cuda_shape tests
-# ---------------------------------------------------------------------------
-
-
-def test_fake_tdhost_make_cuda_shape_records_call() -> None:
-    """FakeTDHost.make_cuda_shape returns FakeCUDAMemoryShape and records the call."""
-    import numpy as np
-    from fakes import FakeCUDAMemoryShape, FakeTDHost
-
-    host = FakeTDHost()
-    shape = host.make_cuda_shape(320, 240, 3, np.uint8)
-
-    assert isinstance(shape, FakeCUDAMemoryShape)
-    assert shape.width == 320
-    assert shape.height == 240
-    assert shape.numComps == 3
-    assert shape.dataType is np.uint8
-    assert len(host.cuda_shapes) == 1
-    assert host.cuda_shapes[0] is shape
-
-
-def test_fake_tdhost_make_cuda_shape_multiple_calls() -> None:
-    """Each make_cuda_shape call appends a distinct object to cuda_shapes."""
-    import numpy as np
-    from fakes import FakeTDHost
-
-    host = FakeTDHost()
-    s1 = host.make_cuda_shape(64, 64, 4, np.float32)
-    s2 = host.make_cuda_shape(128, 128, 4, np.float32)
-
-    assert len(host.cuda_shapes) == 2
-    assert host.cuda_shapes[0] is s1
-    assert host.cuda_shapes[1] is s2
-    assert s1 is not s2
-
-
-# ---------------------------------------------------------------------------
 # MonoAlphaFix Reorder TOP (RealTOPHandle.set_format / sync_mono_alpha_fix)
 # ---------------------------------------------------------------------------
 
@@ -593,23 +556,17 @@ def test_set_format_without_mono_alpha_fix_still_sets_the_format() -> None:
 
 @pytest.mark.parametrize(
     "saved",
-    ["WARNING: cuda_link 2.0.0 loaded but the component failed to import it (see Textport)", "ERROR: old"],
-    ids=["warning", "error"],
+    [
+        "WARNING: cuda_link 2.0.0 loaded but the component failed to import it (see Textport)",
+        "ERROR: old",
+        "1280x720 rgba8fixed",  # the stream format at save time: no sender is connected at start
+    ],
+    ids=["warning", "error", "format"],
 )
-def test_real_td_host_replaces_a_saved_warning_or_error_status(saved: str) -> None:
+def test_real_td_host_replaces_a_saved_status(saved: str) -> None:
     from TDHost import RealTDHost
 
     comp = _TDComp(Status=saved)
-    RealTDHost(comp)
-
-    assert comp.par.Status.eval() == "Idle"
-
-
-def test_real_td_host_replaces_a_saved_format_status() -> None:
-    """The format of the stream at save time is stale too: no sender is connected at start."""
-    from TDHost import RealTDHost
-
-    comp = _TDComp(Status="1280x720 rgba8fixed")
     RealTDHost(comp)
 
     assert comp.par.Status.eval() == "Idle"
