@@ -576,9 +576,12 @@ def _bootstrap(basefolder: str | None = None) -> bool:
                 )
                 continue
             try:
-                return _activate(site_packages, inject=inject)
+                activated = _activate(site_packages, inject=inject)
+                found_version = ""  # an earlier layer's refused version no longer applies
+                return activated
             except _RivalInstallError as error:
                 logger.warning("%s", error)
+                found_version = ""
                 return _fail(str(error), kind="rival")  # hard stop: no later layer can unload a module
             except Exception as error:
                 # Anything the candidate raised while importing (ImportError, but also a
@@ -601,6 +604,8 @@ def _bootstrap(basefolder: str | None = None) -> bool:
         kind = "mismatch"
     else:
         kind = "missing"
+    if kind not in ("glue_too_old", "mismatch"):
+        found_version = ""  # only a version refusal names the refused install
     return _fail("CUDA-Link could not be resolved -- " + "; ".join(notes), kind=kind)
 
 

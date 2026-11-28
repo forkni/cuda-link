@@ -143,6 +143,16 @@ except Exception as _library_error:  # noqa: BLE001 -- any cuda_link load failur
             return cls()
 
 
+def _loaded_version(bootstrap: Any) -> str:
+    """The running cuda_link's __version__ when the bootstrap is active, else "".
+
+    Since ADR-0018 it can be newer than MIRROR_VERSION (a newer install of the same major).
+    """
+    if not getattr(bootstrap, "_active", False):
+        return ""
+    return str(getattr(sys.modules.get("cuda_link"), "__version__", "") or "")
+
+
 @dataclass(frozen=True)
 class LoadState:
     """How this COMP's code was loaded, read once from CUDALinkBootstrap and this module.
@@ -158,6 +168,7 @@ class LoadState:
     failure_kind: str  # why the bootstrap gave up: "missing", "mismatch", "glue_too_old", "rival", "broken" or ""
     detail: str  # the bootstrap's full reason (last_error): every layer it tried and why
     installed: str = ""  # the install version the bootstrap found and refused (found_version), else ""
+    loaded: str = ""  # the __version__ of the cuda_link actually running (library mode), else ""
 
     @classmethod
     def read(cls) -> LoadState:
@@ -170,6 +181,7 @@ class LoadState:
             failure_kind=str(getattr(bootstrap, "failure_kind", "") or ""),
             detail=str(getattr(bootstrap, "last_error", "") or ""),
             installed=str(getattr(bootstrap, "found_version", "") or ""),
+            loaded=_loaded_version(bootstrap),
         )
 
     @property
@@ -550,7 +562,9 @@ class CUDAIPCExtension:
         A .tox without these pars (older builds) is left as it is: the host writes are no-ops.
         """
         try:
-            version = self._load.version
+            # The running package, not the component stamp: a newer same-major install pairs
+            # with C++ TOPs of its own version (ADR-0018).
+            version = self._load.loaded or self._load.version
             self._host.set_param_label(
                 INFO_HEADER_PAR,
                 f"CUDA-Link {version or 'unknown'} ({self._load.mode})   |   {INFO_HEADER_TAGLINE}",

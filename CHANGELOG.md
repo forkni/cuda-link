@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CUDAIPCExtension._log()` log at WARNING instead of calling `print()`. With no handler
   configured, Python writes them to stderr, which the Textport shows; a host can attach its
   own handler.
+- **The Info page names the running package.** The header label and the C++ TOPs check use
+  the `__version__` of the loaded `cuda_link` (new `LoadState.loaded`), not the `.tox` stamp.
+  A `.tox` stamped 2.2.0 that runs on a 2.3.0 install with 2.3.0 C++ TOPs no longer warns
+  "install the same version of both".
 
 ### Added
 

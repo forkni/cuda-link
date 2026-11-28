@@ -872,6 +872,22 @@ def test_glue_floor_at_or_below_the_stamp_activates(isolated_resolver, tmp_path,
     assert bootstrap._bootstrap(basefolder=site) is True, bootstrap.last_error
 
 
+def test_a_later_compatible_layer_clears_the_refused_version(isolated_resolver, tmp_path, monkeypatch):
+    """A refused install in an earlier layer must not stay in found_version once a later layer
+    activates: found_version names a refused install only when the bootstrap gave up on one."""
+    bootstrap = isolated_resolver
+    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.1.0")
+    old_site = _make_fake_install(tmp_path / "old", "2.0.9", bootstrap._ALIAS_MAP)
+    new_site = _make_fake_install(tmp_path / "new", "2.5.0", bootstrap._ALIAS_MAP)
+    monkeypatch.setenv("CUDALINK_LIB_PATH", new_site)
+    _forget_loaded_cuda_link(bootstrap)
+
+    assert bootstrap._bootstrap(basefolder=old_site) is True, bootstrap.last_error
+    assert bootstrap.resolved_site_packages == new_site
+    assert bootstrap.failure_kind == ""
+    assert bootstrap.found_version == ""
+
+
 def test_already_loaded_newer_minor_is_reused(isolated_resolver, tmp_path, monkeypatch):
     bootstrap = isolated_resolver
     loaded = sys.modules["cuda_link"]  # src/cuda_link; versions pinned so the repo version does not matter
