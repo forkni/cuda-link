@@ -128,6 +128,11 @@ baseline = ".smell-baseline.json"
 [tool.ruff]
 line-length = 120
 target-version = "py39"
+# Frozen TD glue of earlier releases (tests/td/test_glue_differential.py, ADR-0018): byte-for-byte
+# copies of a tag, never edited, so lint and format must not touch them.
+extend-exclude = ["tests/td/fixtures/glue_v*"]
+# The commit wrapper passes explicit paths; without this, ruff lints (and --fix rewrites) them anyway.
+force-exclude = true
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "N", "UP", "B", "C4", "SIM", "C901"]

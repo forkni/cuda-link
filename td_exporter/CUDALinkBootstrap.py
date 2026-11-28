@@ -14,9 +14,10 @@ sys.modules are visible to all later imports:
   TDReceiver   → CUDAIPCWrapper, CUDARuntimeTypes, NVTXShim, SHMProtocol
   (all others pulled in transitively by the installed package's own relative imports)
 
-Resolution is layered (ADR-0014).  The first layer that yields a cuda_link whose
-``__version__`` equals MIRROR_VERSION wins.  A mismatching install is skipped WITHOUT
-being imported.  A cuda_link that is already loaded from somewhere else, an import hook
+Resolution is layered (ADR-0014, amended by ADR-0018).  The first layer that yields a
+cuda_link compatible with MIRROR_VERSION wins: the same major version and at least
+MIRROR_VERSION (``is_compatible``), and a ``__td_glue_min__`` no higher than MIRROR_VERSION.
+An incompatible install is skipped WITHOUT being imported.  A cuda_link that is already loaded from somewhere else, an import hook
 that redirects the name elsewhere, or a sibling mirror Text DAT imported ahead of this
 module all abort resolution outright instead of silently mixing two copies:
   (a) an explicitly supplied folder             _bootstrap(basefolder=...)
@@ -54,8 +55,8 @@ Fallback / classic mode:
 
 Drift guards:
     tests/td/test_td_bootstrap.py verifies that _ALIAS_MAP keys and values stay in sync
-    with PAIRS in scripts/sync_td_wrapper.py, and that MIRROR_VERSION equals
-    cuda_link.__version__.  The sync script rewrites the stamp -- never edit it by hand.
+    with PAIRS in scripts/sync_td_wrapper.py, and that MIRROR_VERSION equals the
+    cuda_link.__version__ of this tree.  The sync script rewrites the stamp -- never edit it by hand.
 """
 
 from __future__ import annotations
@@ -71,9 +72,10 @@ from collections.abc import Iterator
 from typing import Any
 
 # Stamped by scripts/sync_td_wrapper.py from src/cuda_link/__init__.py::__version__.
-# The bootstrap only activates an install whose __version__ equals this value, so the
-# mirrors shipped inside the .tox and the package they alias can never drift apart.
-MIRROR_VERSION = "2.2.0"
+# The MINIMUM install version for this COMP's TD glue (ADR-0018): an install of the same
+# major at this version or newer activates, unless its __td_glue_min__ is above this value.
+# A newer minor never ships a second copy of a module: every bare name aliases the install.
+MIRROR_VERSION = "2.3.0"
 
 logger = logging.getLogger("cuda_link.td.bootstrap")
 
@@ -110,15 +112,50 @@ _ALIAS_MAP: dict[str, str] = {
 # Public state read by CUDAIPCExtension (and by StreamDiffusionTD, which shares this shape).
 last_error = ""
 resolved_site_packages = ""  # diagnostics: which folder won
+# The cuda_link version the last _bootstrap() call found and refused ("mismatch" or
+# "glue_too_old"), so the extension's Status line can name it; "" otherwise.
+found_version = ""
 _active = False
 # Specific reason the last _bootstrap() call gave up, so the extension can show a
 # cause-specific Status line instead of always saying "not found": "missing" (no
-# candidate anywhere), "mismatch" (a candidate exists but its version doesn't match),
-# "rival" (a different cuda_link is already loaded), "broken" (a matching-version
-# candidate was found but raised while importing/activating), or "" (active).
+# candidate anywhere), "mismatch" (a candidate exists but is not compatible),
+# "glue_too_old" (a compatible candidate whose __td_glue_min__ is above MIRROR_VERSION:
+# update the component, not the install), "rival" (a different cuda_link is already
+# loaded), "broken" (a compatible candidate was found but raised while importing/
+# activating), or "" (active).
 failure_kind = ""
 
 _VERSION_RE = re.compile(r"^__version__\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE)
+_GLUE_MIN_RE = re.compile(r"^__td_glue_min__\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE)
+_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+def _version_key(version: str) -> tuple[int, int, int] | None:
+    """(major, minor, patch) for a plain ``X.Y.Z`` version, else None (pre-release, dev, ...)."""
+    match = _SEMVER_RE.match((version or "").strip())
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+
+
+def is_compatible(installed: str, required: str) -> bool:
+    """True when an install of version *installed* may serve glue that needs *required*.
+
+    Same major and at least *required* (ADR-0018). A version that is not a plain ``X.Y.Z``
+    on either side is compatible only when the two strings are equal.
+    """
+    have, need = _version_key(installed), _version_key(required)
+    if have is None or need is None:
+        return bool(installed) and installed == required
+    return have[0] == need[0] and have >= need
+
+
+def _glue_floor_blocks(floor: str) -> bool:
+    """True when the install's ``__td_glue_min__`` (*floor*) is above MIRROR_VERSION."""
+    if not floor:
+        return False  # an install from before ADR-0018 declares no floor
+    floor_key, mine = _version_key(floor), _version_key(MIRROR_VERSION)
+    if floor_key is None or mine is None:
+        return floor != MIRROR_VERSION
+    return mine < floor_key
 
 
 class _RivalInstallError(RuntimeError):
@@ -198,16 +235,26 @@ def _package_dir(module: object) -> str:
     return os.path.dirname(path) if path else ""
 
 
-def _read_version(site_packages: str) -> str:
-    """cuda_link.__version__ read from disk -- the candidate install is NOT imported."""
+def _read_init_field(site_packages: str, pattern: re.Pattern[str]) -> str:
+    """One string field of cuda_link/__init__.py, read from disk -- NOT imported."""
     init = os.path.join(site_packages, "cuda_link", "__init__.py")
     try:
         with open(init, encoding="utf-8") as handle:
             text = handle.read()
     except OSError:
         return ""
-    match = _VERSION_RE.search(text)
+    match = pattern.search(text)
     return match.group(1) if match else ""
+
+
+def _read_version(site_packages: str) -> str:
+    """cuda_link.__version__ read from disk -- the candidate install is NOT imported."""
+    return _read_init_field(site_packages, _VERSION_RE)
+
+
+def _read_glue_min(site_packages: str) -> str:
+    """cuda_link.__td_glue_min__ read from disk, or "" for an install that predates it."""
+    return _read_init_field(site_packages, _GLUE_MIN_RE)
 
 
 # --------------------------------------------------------------------------- layers
@@ -458,15 +505,16 @@ def _bootstrap(basefolder: str | None = None) -> bool:
     On failure ``last_error`` names every layer that was tried and why it was skipped;
     the extension prints it to the Textport and the COMP falls back to its mirrors.
     """
+    global found_version
     notes: list[str] = []
+    found_version = ""
 
-    # A matching-version cuda_link already loaded from elsewhere in this process (another
-    # COMP's bootstrap run, or a second open project) is reused outright, before any layer
-    # is walked. Restarting TouchDesigner could never "fix" the rival error the layer walk
+    # A compatible cuda_link already loaded from elsewhere in this process (another COMP's
+    # bootstrap run, or a second open project) is reused outright, before any layer is
+    # walked. Restarting TouchDesigner could never "fix" the rival error the layer walk
     # would otherwise raise here: both COMPs would just resolve to the same already-loaded
-    # copy again on the next load. A version mismatch still falls through to the layer walk,
-    # which raises the ordinary rival hard stop -- reusing a *wrong*-version copy would let
-    # two different-version copies of the ctypes/protocol code coexist in one process.
+    # copy again on the next load. An incompatible one still falls through to the layer
+    # walk, which raises the ordinary rival hard stop -- a loaded module can't be replaced.
     saw_broken = False
     loaded = sys.modules.get("cuda_link")
     if loaded is not None:
@@ -477,7 +525,16 @@ def _bootstrap(basefolder: str | None = None) -> bool:
             # already_at's __init__.py: the two can differ (the file on disk was edited
             # or replaced after this process imported it), and it is the loaded copy --
             # the one every alias actually points at -- whose version matters here.
-            if getattr(loaded, "__version__", "") == MIRROR_VERSION:
+            loaded_version = str(getattr(loaded, "__version__", "") or "")
+            loaded_floor = str(getattr(loaded, "__td_glue_min__", "") or "")
+            if is_compatible(loaded_version, MIRROR_VERSION) and _glue_floor_blocks(loaded_floor):
+                found_version = loaded_version
+                return _fail(
+                    f"CUDA-Link {loaded_version} is already loaded from {already_at} and supports "
+                    f"components >= {loaded_floor}; this component is {MIRROR_VERSION}. Update the component.",
+                    kind="glue_too_old",
+                )
+            if is_compatible(loaded_version, MIRROR_VERSION):
                 try:
                     return _activate(already_at, inject=False)
                 except _RivalInstallError as error:
@@ -488,6 +545,9 @@ def _bootstrap(basefolder: str | None = None) -> bool:
                     saw_broken = True
 
     saw_mismatch = False
+    saw_glue_too_old = False
+    major = _version_key(MIRROR_VERSION)
+    needs = f"needs {major[0]}.x, >= {MIRROR_VERSION}" if major else f"needs exactly {MIRROR_VERSION}"
     for label, root, inject, forgive in _layers(basefolder):
         if not str(root).strip():
             notes.append(f"{label}: not set")  # quiet deferral, not a warning
@@ -498,11 +558,21 @@ def _bootstrap(basefolder: str | None = None) -> bool:
             continue
         for site_packages in candidates:
             found = _read_version(site_packages)
-            if found != MIRROR_VERSION:
+            if not is_compatible(found, MIRROR_VERSION):
                 saw_mismatch = True
+                found_version = found_version or found
                 notes.append(
                     f"{label}: cuda_link {found or '?'} under {site_packages} "
-                    f"does not match the component's {MIRROR_VERSION}"
+                    f"is not compatible with the component's {MIRROR_VERSION} ({needs})"
+                )
+                continue
+            floor = _read_glue_min(site_packages)
+            if _glue_floor_blocks(floor):
+                saw_glue_too_old = True
+                found_version = found
+                notes.append(
+                    f"{label}: cuda_link {found} under {site_packages} supports components "
+                    f">= {floor}; this component is {MIRROR_VERSION}"
                 )
                 continue
             try:
@@ -520,10 +590,13 @@ def _bootstrap(basefolder: str | None = None) -> bool:
                 notes.append(f"{label}: {type(error).__name__}: {error}")
                 saw_broken = True
 
-    # Precedence: a broken matching-version install outranks a version mismatch, which
+    # Precedence: a broken compatible install outranks a glue floor refusal (the component
+    # is too old for a compatible install), which outranks a version mismatch, which
     # outranks "nothing found" -- the most actionable diagnosis wins.
     if saw_broken:
         kind = "broken"
+    elif saw_glue_too_old:
+        kind = "glue_too_old"
     elif saw_mismatch:
         kind = "mismatch"
     else:
@@ -543,7 +616,11 @@ except Exception as _bootstrap_error:  # noqa: BLE001 -- last resort, see commen
     _fail(f"{type(_bootstrap_error).__name__}: {_bootstrap_error}", kind="broken")
 
 if _active:
-    print(f"[CUDALinkBootstrap] Library mode active — cuda_link {MIRROR_VERSION} from {resolved_site_packages}")
+    _loaded_version = getattr(sys.modules.get("cuda_link"), "__version__", "") or MIRROR_VERSION
+    print(
+        f"[CUDALinkBootstrap] Library mode active — cuda_link {_loaded_version} from {resolved_site_packages}"
+        + (f" (component {MIRROR_VERSION})" if _loaded_version != MIRROR_VERSION else "")
+    )
     _note = _native_note()
     if _note:
         print(_note)

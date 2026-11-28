@@ -792,6 +792,117 @@ def test_version_mismatch_is_rejected_before_import(isolated_resolver, tmp_path)
     assert site not in sys.path
 
 
+# ---------------------------------------------------------------------------
+# ADR-0018: same major, at least MIRROR_VERSION; the glue floor
+# ---------------------------------------------------------------------------
+
+_VECTORS = REPO_ROOT / "tests" / "fixtures" / "version_compat_vectors.json"
+
+
+def _vectors() -> list[list[Any]]:
+    import json
+
+    return json.loads(_VECTORS.read_text(encoding="utf-8"))["vectors"]
+
+
+@pytest.mark.parametrize(("installed", "required", "expected"), _vectors())
+def test_is_compatible_matches_the_shared_vectors(installed: str, required: str, expected: bool) -> None:
+    bootstrap = _load_bootstrap()
+    assert bootstrap.is_compatible(installed, required) is expected
+
+
+def _with_glue_min(site: str, floor: str) -> str:
+    init = Path(site) / "cuda_link" / "__init__.py"
+    init.write_text(init.read_text(encoding="utf-8") + f'__td_glue_min__ = "{floor}"\n', encoding="utf-8")
+    return site
+
+
+def test_newer_minor_install_activates_for_older_glue(isolated_resolver, tmp_path, monkeypatch):
+    """The ping-pong repro: glue stamped 2.1.0 on a shared venv already upgraded to 2.2.0."""
+    bootstrap = isolated_resolver
+    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.1.0")
+    site = _make_fake_install(tmp_path / "lib", "2.2.0", bootstrap._ALIAS_MAP)
+    _forget_loaded_cuda_link(bootstrap)
+
+    assert bootstrap._bootstrap(basefolder=site) is True, bootstrap.last_error
+    assert bootstrap.failure_kind == ""
+    assert bootstrap.found_version == ""
+
+
+@pytest.mark.parametrize("installed", ["2.0.9", "3.0.0", "1.14.1", "2.3.0rc1"])
+def test_older_minor_or_other_major_is_a_mismatch(isolated_resolver, tmp_path, monkeypatch, installed):
+    bootstrap = isolated_resolver
+    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.1.0")
+    site = _make_fake_install(tmp_path / "lib", installed, bootstrap._ALIAS_MAP)
+    _forget_loaded_cuda_link(bootstrap)
+
+    assert bootstrap._bootstrap(basefolder=site) is False
+    assert bootstrap.failure_kind == "mismatch"
+    assert bootstrap.found_version == installed
+    assert "needs 2.x, >= 2.1.0" in bootstrap.last_error
+    assert "cuda_link" not in sys.modules, "an incompatible install must be rejected without importing it"
+
+
+def test_glue_floor_above_the_stamp_is_glue_too_old(isolated_resolver, tmp_path, monkeypatch):
+    bootstrap = isolated_resolver
+    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.0.0")
+    site = _with_glue_min(_make_fake_install(tmp_path / "lib", "2.5.0", bootstrap._ALIAS_MAP), "2.1.0")
+    _forget_loaded_cuda_link(bootstrap)
+
+    assert bootstrap._bootstrap(basefolder=site) is False
+    assert bootstrap.failure_kind == "glue_too_old"
+    assert bootstrap.found_version == "2.5.0"
+    assert ">= 2.1.0" in bootstrap.last_error
+    assert "cuda_link" not in sys.modules, "a floor refusal happens before any import"
+
+
+@pytest.mark.parametrize("floor", ["2.0.0", "2.1.0", ""])
+def test_glue_floor_at_or_below_the_stamp_activates(isolated_resolver, tmp_path, monkeypatch, floor):
+    bootstrap = isolated_resolver
+    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.1.0")
+    site = _make_fake_install(tmp_path / "lib", "2.5.0", bootstrap._ALIAS_MAP)
+    if floor:
+        _with_glue_min(site, floor)
+    _forget_loaded_cuda_link(bootstrap)
+
+    assert bootstrap._bootstrap(basefolder=site) is True, bootstrap.last_error
+
+
+def test_already_loaded_newer_minor_is_reused(isolated_resolver, tmp_path, monkeypatch):
+    bootstrap = isolated_resolver
+    loaded = sys.modules["cuda_link"]  # src/cuda_link at the repo version
+    major, minor, _patch = bootstrap._version_key(loaded.__version__)
+    if minor == 0:
+        pytest.skip("needs a repo version with minor >= 1 to stamp an older minor")
+    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", f"{major}.{minor - 1}.0")
+
+    assert bootstrap._bootstrap() is True, bootstrap.last_error
+    assert sys.modules["cuda_link"] is loaded
+
+
+def test_already_loaded_install_with_a_higher_floor_is_glue_too_old(isolated_resolver, monkeypatch):
+    bootstrap = isolated_resolver
+    loaded = sys.modules["cuda_link"]
+    major = bootstrap._version_key(loaded.__version__)[0]
+    monkeypatch.setattr(loaded, "__td_glue_min__", loaded.__version__)
+    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", f"{major}.0.0")
+    if loaded.__version__ == bootstrap.MIRROR_VERSION:
+        pytest.skip("needs a repo version above X.0.0")
+
+    assert bootstrap._bootstrap() is False
+    assert bootstrap.failure_kind == "glue_too_old"
+    assert bootstrap.found_version == loaded.__version__
+
+
+def test_package_declares_a_glue_floor_at_or_below_its_version():
+    bootstrap = _load_bootstrap()
+    site = str(REPO_ROOT / "src")
+    floor = bootstrap._read_glue_min(site)
+    version = bootstrap._read_version(site)
+    assert floor, "src/cuda_link/__init__.py must declare __td_glue_min__ (ADR-0018)"
+    assert bootstrap.is_compatible(version, floor), (version, floor)
+
+
 def test_project_folder_layer_resolves_when_project_lives_only_in_builtins(isolated_resolver, tmp_path, monkeypatch):
     """TD binds ``project`` only into the DAT module's private ``__builtins__`` dict, never
     into module globals -- unlike the fixture above, which writes ``bootstrap.project``

@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-11-28
+
+### Changed
+
+- **`.tox` accepts a newer install of the same major (ADR-0018).** `CUDALinkBootstrap` used
+  to activate only an install whose `__version__` equals its `MIRROR_VERSION`. It now
+  activates any install of the same major at or above `MIRROR_VERSION`, so two projects of
+  different `.tox` versions can share one venv without reinstalling each other's wheel. A
+  different major (1.x and 2.x) is still refused. The mismatch note in `last_error` says
+  what is needed, for example `needs 2.x, >= 2.2.0`, and the new
+  `CUDALinkBootstrap.found_version` names the refused install.
+- **`.tox` Textport lines go to the `cuda_link.td.extension` logger.** The library notice and
+  `CUDAIPCExtension._log()` log at WARNING instead of calling `print()`. With no handler
+  configured, Python writes them to stderr, which the Textport shows; a host can attach its
+  own handler.
+
+### Added
+
+- **`cuda_link.__td_glue_min__` and the `glue_too_old` failure kind.** The package declares the
+  lowest `.tox` glue version it supports (`2.0.0`). A `.tox` below it is refused with
+  `failure_kind = "glue_too_old"`: update the component, not the install.
+- **Host Status texts (`CUDALinkHostHints`).** A host can put a Table DAT named
+  `CUDALinkHostHints` next to `CUDAIPCExtension`, with `key | text` rows for `mismatch`,
+  `missing` and `glue_too_old`. The text replaces the default Status line and may use
+  `{version}` and `{installed}`. The sync never writes this DAT.
+- **Rejected-install guard.** When the bootstrap found an install and refused it, and no
+  classic mirror DAT is present, `CUDAIPCExtension` imports nothing from the transport and
+  reports the bootstrap's own reason. Before, a bare-name alias left by another COMP could
+  bind it to the refused install.
+- **`tests/td/test_glue_differential.py`.** Runs the frozen `.tox` glue of each supported
+  release (`tests/td/fixtures/glue_v<X.Y.Z>/`) against the current package.
+
 ## [2.2.0] - 2026-11-23
 
 ### Added
