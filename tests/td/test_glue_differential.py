@@ -111,7 +111,7 @@ def test_snapshot_glue_runs_on_the_current_package(snapshot: Path) -> None:
     result = _run(snapshot, stamp)
     if floor and _version_key(stamp) < _version_key(floor):
         assert result["active"] is False and result["kind"] == "glue_too_old", result
-        return
-    assert result["active"] is True, result
-    assert result["library_ready"] is True, result
-    assert result["engines"] == {"Sender": "TDSenderEngine", "Receiver": "TDReceiverEngine"}, result
+    else:
+        assert result["active"] is True, result
+        assert result["library_ready"] is True, result
+        assert result["engines"] == {"Sender": "TDSenderEngine", "Receiver": "TDReceiverEngine"}, result

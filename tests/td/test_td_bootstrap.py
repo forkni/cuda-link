@@ -829,7 +829,11 @@ def test_newer_minor_install_activates_for_older_glue(isolated_resolver, tmp_pat
     assert bootstrap.found_version == ""
 
 
-@pytest.mark.parametrize("installed", ["2.0.9", "3.0.0", "1.14.1", "2.3.0rc1"])
+@pytest.mark.parametrize(
+    "installed",
+    ["2.0.9", "3.0.0", "1.14.1", "2.3.0rc1"],
+    ids=["older-minor", "next-major", "previous-major", "pre-release"],
+)
 def test_older_minor_or_other_major_is_a_mismatch(isolated_resolver, tmp_path, monkeypatch, installed):
     bootstrap = isolated_resolver
     monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.1.0")
@@ -856,7 +860,7 @@ def test_glue_floor_above_the_stamp_is_glue_too_old(isolated_resolver, tmp_path,
     assert "cuda_link" not in sys.modules, "a floor refusal happens before any import"
 
 
-@pytest.mark.parametrize("floor", ["2.0.0", "2.1.0", ""])
+@pytest.mark.parametrize("floor", ["2.0.0", "2.1.0", ""], ids=["below-stamp", "at-stamp", "no-floor"])
 def test_glue_floor_at_or_below_the_stamp_activates(isolated_resolver, tmp_path, monkeypatch, floor):
     bootstrap = isolated_resolver
     monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.1.0")
@@ -870,11 +874,10 @@ def test_glue_floor_at_or_below_the_stamp_activates(isolated_resolver, tmp_path,
 
 def test_already_loaded_newer_minor_is_reused(isolated_resolver, tmp_path, monkeypatch):
     bootstrap = isolated_resolver
-    loaded = sys.modules["cuda_link"]  # src/cuda_link at the repo version
-    major, minor, _patch = bootstrap._version_key(loaded.__version__)
-    if minor == 0:
-        pytest.skip("needs a repo version with minor >= 1 to stamp an older minor")
-    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", f"{major}.{minor - 1}.0")
+    loaded = sys.modules["cuda_link"]  # src/cuda_link; versions pinned so the repo version does not matter
+    monkeypatch.setattr(loaded, "__version__", "2.5.0")
+    monkeypatch.setattr(loaded, "__td_glue_min__", "2.0.0")
+    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.1.0")
 
     assert bootstrap._bootstrap() is True, bootstrap.last_error
     assert sys.modules["cuda_link"] is loaded
@@ -883,15 +886,13 @@ def test_already_loaded_newer_minor_is_reused(isolated_resolver, tmp_path, monke
 def test_already_loaded_install_with_a_higher_floor_is_glue_too_old(isolated_resolver, monkeypatch):
     bootstrap = isolated_resolver
     loaded = sys.modules["cuda_link"]
-    major = bootstrap._version_key(loaded.__version__)[0]
-    monkeypatch.setattr(loaded, "__td_glue_min__", loaded.__version__)
-    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", f"{major}.0.0")
-    if loaded.__version__ == bootstrap.MIRROR_VERSION:
-        pytest.skip("needs a repo version above X.0.0")
+    monkeypatch.setattr(loaded, "__version__", "2.5.0")
+    monkeypatch.setattr(loaded, "__td_glue_min__", "2.3.0")
+    monkeypatch.setattr(bootstrap, "MIRROR_VERSION", "2.1.0")
 
     assert bootstrap._bootstrap() is False
     assert bootstrap.failure_kind == "glue_too_old"
-    assert bootstrap.found_version == loaded.__version__
+    assert bootstrap.found_version == "2.5.0"
 
 
 def test_package_declares_a_glue_floor_at_or_below_its_version():

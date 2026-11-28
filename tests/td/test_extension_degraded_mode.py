@@ -371,6 +371,7 @@ def _status_for(monkeypatch: object, kind: str, owner: object, installed: str = 
         ),
         ("glue_too_old", "older than CUDA-Link {installed} supports", "older than CUDA-Link 2.4.0 supports"),
     ],
+    ids=["mismatch", "missing", "glue_too_old"],
 )
 def test_host_hint_row_overrides_the_status_text(monkeypatch: object, kind: str, text: str, expected: str) -> None:
     owner = _owner_with_hints([("other", "x"), (kind, text)])
@@ -382,7 +383,9 @@ def test_host_hint_unknown_field_becomes_empty_and_never_raises(monkeypatch: obj
     assert _status_for(monkeypatch, "mismatch", owner) == "needs 2.2.0"
 
 
-@pytest.mark.parametrize("owner", [None, SimpleNamespace(path="/p", op=lambda name: None)])
+@pytest.mark.parametrize(
+    "owner", [None, SimpleNamespace(path="/p", op=lambda name: None)], ids=["no-owner", "owner-without-dat"]
+)
 def test_no_hint_dat_keeps_the_default_text(monkeypatch: object, owner: object) -> None:
     msg = _status_for(monkeypatch, "mismatch", owner)
     assert msg.startswith("found but not version 2.2.0")
@@ -410,7 +413,9 @@ def test_log_lines_go_to_the_logger_not_print(monkeypatch: object, caplog: pytes
     assert printed == []
 
 
-@pytest.mark.parametrize("kind", ["mismatch", "glue_too_old", "rival", "broken"])
+@pytest.mark.parametrize(
+    "kind", ["mismatch", "glue_too_old", "rival", "broken"], ids=["mismatch", "glue_too_old", "rival", "broken"]
+)
 def test_rejected_install_guard_refuses_without_mirrors(monkeypatch: object, kind: str) -> None:
     """P1: an install was found and refused, and no classic mirror DAT can serve the bare
     names -- the transport must not be imported, and the reason is the bootstrap's own."""
