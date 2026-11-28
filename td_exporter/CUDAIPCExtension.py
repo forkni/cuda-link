@@ -19,6 +19,7 @@ TDReceiverEngine.  Mode switches create a fresh engine instance — zero state l
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import sys
 from dataclasses import dataclass
@@ -49,7 +50,48 @@ except ImportError:
 # td.tdAttributeError once per frame.  Degrade to an inert extension instead.
 LIBRARY_READY: bool = True
 LIBRARY_ERROR: str = ""
+
+#: Bootstrap failure kinds where an install WAS found and then refused (ADR-0018).
+_REJECTED_KINDS = frozenset({"mismatch", "glue_too_old", "rival", "broken"})
+
+
+class _RejectedInstallError(RuntimeError):
+    """This COMP's bootstrap refused the install it found; its own reason is the message."""
+
+
+def _classic_mirrors_present() -> bool:
+    """True when classic-mode mirror Text DATs sit next to this DAT, or when that cannot be
+    known (``me`` is TD's DAT-module global; plain Python, such as the test suite, has none
+    and resolves the bare names from files on ``sys.path`` instead)."""
+    me_dat = globals().get("me")
+    if me_dat is None:
+        return True
+    with contextlib.suppress(AttributeError, RuntimeError):
+        comp = me_dat.parent()
+        return any(comp.op(name) is not None for name in ("SHMProtocol", "Exporter", "Env"))
+    return False
+
+
+def _rejected_install_error(bootstrap: object) -> str:
+    """ "" unless this COMP's bootstrap found an install and refused it while no classic mirror
+    could serve the bare names. Then the transport must not be imported at all: a cached
+    alias registered by another COMP, or by this COMP's earlier run, would bind it to an
+    install this COMP just rejected. The bootstrap's own reason is the error."""
+    if bootstrap is None or getattr(bootstrap, "_active", False):
+        return ""
+    if str(getattr(bootstrap, "failure_kind", "") or "") not in _REJECTED_KINDS:
+        return ""
+    if _classic_mirrors_present():
+        return ""
+    return str(getattr(bootstrap, "last_error", "") or "") or "CUDA-Link is not ready for this installation."
+
+
 try:
+    # Rejected-install guard: refuse before importing anything, with the bootstrap's reason, so
+    # Start Stream (or a restart) can retry once the install is corrected.
+    _rejected = _rejected_install_error(CUDALinkBootstrap)
+    if _rejected:
+        raise _RejectedInstallError(_rejected)
     from SHMProtocol import (  # noqa: E402
         FLAGS_BFLOAT16,
         FORMAT_KIND_FLOAT,
@@ -64,7 +106,10 @@ try:
     from TDSender import TDSenderEngine  # noqa: E402
 except Exception as _library_error:  # noqa: BLE001 -- any cuda_link load failure must not break compile
     LIBRARY_READY = False
-    LIBRARY_ERROR = f"{type(_library_error).__name__}: {_library_error}"
+    if isinstance(_library_error, _RejectedInstallError):
+        LIBRARY_ERROR = str(_library_error)
+    else:
+        LIBRARY_ERROR = f"{type(_library_error).__name__}: {_library_error}"
 
     # Names stay bound for __all__ / back-compat, but are None so misuse fails loudly
     # instead of silently reading a wrong protocol constant.
@@ -98,6 +143,16 @@ except Exception as _library_error:  # noqa: BLE001 -- any cuda_link load failur
             return cls()
 
 
+def _loaded_version(bootstrap: Any) -> str:
+    """The running cuda_link's __version__ when the bootstrap is active, else "".
+
+    Since ADR-0018 it can be newer than MIRROR_VERSION (a newer install of the same major).
+    """
+    if not getattr(bootstrap, "_active", False):
+        return ""
+    return str(getattr(sys.modules.get("cuda_link"), "__version__", "") or "")
+
+
 @dataclass(frozen=True)
 class LoadState:
     """How this COMP's code was loaded, read once from CUDALinkBootstrap and this module.
@@ -109,9 +164,11 @@ class LoadState:
     library_ready: bool  # the cuda_link glue imported (LIBRARY_READY)
     library_error: str  # why it did not (LIBRARY_ERROR), else ""
     active: bool  # CUDALinkBootstrap resolved an installed cuda_link (library mode)
-    version: str  # the version CUDALinkBootstrap requires an install to match (MIRROR_VERSION)
-    failure_kind: str  # why the bootstrap gave up: "missing", "mismatch", "rival", "broken" or ""
+    version: str  # the minimum version CUDALinkBootstrap accepts, same major (MIRROR_VERSION)
+    failure_kind: str  # why the bootstrap gave up: "missing", "mismatch", "glue_too_old", "rival", "broken" or ""
     detail: str  # the bootstrap's full reason (last_error): every layer it tried and why
+    installed: str = ""  # the install version the bootstrap found and refused (found_version), else ""
+    loaded: str = ""  # the __version__ of the cuda_link actually running (library mode), else ""
 
     @classmethod
     def read(cls) -> LoadState:
@@ -123,6 +180,8 @@ class LoadState:
             version=str(getattr(bootstrap, "MIRROR_VERSION", "") or ""),
             failure_kind=str(getattr(bootstrap, "failure_kind", "") or ""),
             detail=str(getattr(bootstrap, "last_error", "") or ""),
+            installed=str(getattr(bootstrap, "found_version", "") or ""),
+            loaded=_loaded_version(bootstrap),
         )
 
     @property
@@ -183,6 +242,22 @@ __all__ = [
     "SHM_HEADER_SIZE",
     "FLAGS_BFLOAT16",
 ]
+
+#: Textport notices and _log() lines (ADR-0018). A host attaches its own handler to it, or to
+#: the root logger; with no handler at all, Python's last-resort handler writes WARNING records
+#: to stderr, which TouchDesigner shows in the Textport.
+_LOGGER = logging.getLogger("cuda_link.td.extension")
+
+#: Optional host-owned Table DAT next to this extension: ``key | text`` Status overrides.
+HOST_HINTS_DAT = "CUDALinkHostHints"
+
+
+class _DefaultingFields(dict):
+    """str.format_map mapping: an unknown {field} in host text becomes "" instead of raising."""
+
+    def __missing__(self, key: str) -> str:
+        return ""
+
 
 # CuPy deferred import flag (tests may patch this)
 CUPY_AVAILABLE: bool = False
@@ -487,7 +562,9 @@ class CUDAIPCExtension:
         A .tox without these pars (older builds) is left as it is: the host writes are no-ops.
         """
         try:
-            version = self._load.version
+            # The running package, not the component stamp: a newer same-major install pairs
+            # with C++ TOPs of its own version (ADR-0018).
+            version = self._load.loaded or self._load.version
             self._host.set_param_label(
                 INFO_HEADER_PAR,
                 f"CUDA-Link {version or 'unknown'} ({self._load.mode})   |   {INFO_HEADER_TAGLINE}",
@@ -571,6 +648,27 @@ class CUDAIPCExtension:
         seen.add(reason)
         return True
 
+    def _host_hint(self, key: str, load: LoadState) -> str:
+        """The host's own Status text for *key*, or "" to use the default.
+
+        A host component (StreamDiffusionTD, for example) puts an optional Table DAT named
+        ``CUDALinkHostHints`` next to this extension, one ``key | text`` row per failure kind
+        it words differently (``mismatch``, ``missing``, ``glue_too_old``). The text may use
+        ``{version}`` (MIRROR_VERSION) and ``{installed}`` (the refused install's version).
+        The sync script never writes that DAT, so the host's text survives an update. Any
+        problem -- no DAT, no row, a bad field -- falls back to the default text.
+        """
+        with contextlib.suppress(Exception):
+            table = self.ownerComp.op(HOST_HINTS_DAT)
+            if table is None:
+                return ""
+            for row in range(int(table.numRows)):
+                if str(table[row, 0].val).strip() == key:
+                    text = str(table[row, 1].val).strip()
+                    fields = _DefaultingFields(version=load.version, installed=load.installed)
+                    return text.format_map(fields)
+        return ""
+
     def _notify_library_unavailable(self) -> None:
         """Non-modal 'cuda_link not ready' notice.
 
@@ -593,13 +691,19 @@ class CUDAIPCExtension:
         elif kind == "broken":
             short = f"{version_clause} found but failed to import (see Textport)"
         elif kind == "mismatch":
-            short = (
-                f"found but not version {ver or '?'} - install a matching cuda_link next to this .toe, then restart TD"
+            # ADR-0018: any install of the same major at or above the stamp works, not one version.
+            needs = f"{ver.split('.')[0]}.x >= {ver}" if ver else "?"
+            short = self._host_hint("mismatch", load) or (
+                f"found cuda_link {load.installed or '?'}, needs {needs} - install one next to this .toe, then restart TD"
+            )
+        elif kind == "glue_too_old":
+            short = self._host_hint("glue_too_old", load) or (
+                f"cuda_link {load.installed or '?'} needs a newer component - update this component"
             )
         elif kind == "rival":
             short = "another cuda_link is already loaded - restart TD"
         else:
-            short = (
+            short = self._host_hint("missing", load) or (
                 f"{version_clause} not found - install it next to this .toe or set CUDALINK_LIB_PATH, then restart TD"
             )
 
@@ -612,10 +716,10 @@ class CUDAIPCExtension:
 
         if not self._claim_notice_once((short, detail)):
             return
-        print(f"[CUDAIPCExtension] {short}")
-        print(detail)
+        # The prefix names the source: Python's last-resort handler prints the message only.
+        _LOGGER.warning("[CUDAIPCExtension] %s (%s)", short, detail)
         if extension_detail and extension_detail != detail:
-            print(extension_detail)
+            _LOGGER.warning("[CUDAIPCExtension] %s", extension_detail)
         with contextlib.suppress(NameError, AttributeError, RuntimeError):
             ui.status = short  # noqa: F821  -- non-blocking status bar
 
@@ -660,7 +764,7 @@ class CUDAIPCExtension:
     def _log(self, msg: str, force: bool = False) -> None:
         prefix = f"[CUDAIPCExtension:{self._mode}]"
         if force or self._runtime_state.verbose:
-            print(f"{prefix} {msg}")
+            _LOGGER.warning("%s %s", prefix, msg)
 
     # ------------------------------------------------------------------
     # Public API — all delegate to engine

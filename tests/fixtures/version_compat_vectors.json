@@ -1,0 +1,22 @@
+{
+  "_doc": "ADR-0018 compatibility rule test vectors: [installed, required, compatible]. Same major and installed >= required for plain X.Y.Z versions; any other string is compatible only when equal. Copied byte-for-byte into the StreamDiffusionTD operator tests and the StreamDiffusion installer tests: change all copies together.",
+  "vectors": [
+    ["2.2.0", "2.2.0", true],
+    ["2.3.0", "2.2.0", true],
+    ["2.2.1", "2.2.0", true],
+    ["2.10.0", "2.9.0", true],
+    ["2.2.0", "2.3.0", false],
+    ["2.1.9", "2.2.0", false],
+    ["3.0.0", "2.2.0", false],
+    ["2.2.0", "3.0.0", false],
+    ["1.14.1", "2.2.0", false],
+    ["2.2.0", "1.14.1", false],
+    ["2.3", "2.2.0", false],
+    ["2.3.0rc1", "2.2.0", false],
+    ["2.3.0.dev1", "2.2.0", false],
+    ["2.3.0rc1", "2.3.0rc1", true],
+    ["", "2.2.0", false],
+    ["", "", false],
+    [" 2.3.0 ", "2.2.0", true]
+  ]
+}

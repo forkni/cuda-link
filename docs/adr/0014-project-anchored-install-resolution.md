@@ -1,6 +1,6 @@
 # ADR-0014: Project-anchored install resolution with a mirror version stamp
 
-**Status**: Accepted
+**Status**: Accepted — rule 2's strict equality amended by [ADR-0018](0018-same-major-minimum-for-td-glue.md)
 **Date**: 2026-09-23
 **Amends**: ADR-0003 (discharges its "future work could add version checks" line and demotes
 `CUDALINK_LIB_PATH` from the only source to one layer of several).
