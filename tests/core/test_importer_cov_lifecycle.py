@@ -311,6 +311,7 @@ def test_apply_format_change_rebuilds_cupy_buffers_when_present(monkeypatch: pyt
     build = MagicMock(return_value=new_cupy)
     monkeypatch.setattr(CupyBuffers, "build", build)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
     new_fmt = Format.from_overrides((4, 4, 4), "int16")
 
     imp._apply_format_change(new_fmt)
@@ -326,6 +327,7 @@ def test_apply_format_change_drops_cupy_buffers_for_unsupported_dtype(
     views are dropped (None) and the change is logged instead of propagating."""
     imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8", cupy=MagicMock(name="old_cupy"))
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
     new_fmt = Format.from_overrides((4, 4, 4), "bfloat16")
 
     with caplog.at_level(logging.WARNING, logger="cuda_link.importer"):
@@ -349,6 +351,7 @@ def test_apply_format_change_restores_cupy_after_unsupported_dtype(monkeypatch: 
 
     monkeypatch.setattr(CupyBuffers, "build", build)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
 
     imp._apply_format_change(Format.from_overrides((4, 4, 4), "bfloat16"))
     assert imp._cupy is None
