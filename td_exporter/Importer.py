@@ -199,7 +199,8 @@ def _torch_cuda_usable() -> bool:
     if _TORCH_CUDA is None:
         try:
             _TORCH_CUDA = bool(torch.cuda.is_available())
-        except Exception:  # broken/partial torch install: treat as no CUDA
+        except Exception as e:  # broken/partial torch install: treat as no CUDA
+            logger.warning("torch.cuda.is_available() raised; torch views disabled: %s", e)
             _TORCH_CUDA = False
     return _TORCH_CUDA
 
@@ -2019,6 +2020,11 @@ class Importer:
             ImportResult[torch.Tensor] with outcome NEW_FRAME, NO_FRAME,
             SHUTDOWN, RECONNECTING, or TIMEOUT.
 
+        Raises:
+            RuntimeError: torch is not installed, or torch has no usable CUDA
+                (a CPU-only wheel, no CUDA device, or a failed CUDA probe).
+                Use get_frame_numpy() or get_frame_cupy() in those cases.
+
         Frame lifetime:
             The tensor is a view of one slot of the producer's ring buffer, not a
             copy. The producer starts to write that slot again during its
@@ -2035,8 +2041,8 @@ class Importer:
             raise RuntimeError("torch is required for get_frame(). Use get_frame_numpy() instead.")
         if not _torch_cuda_usable():
             raise RuntimeError(
-                f"get_frame() needs a CUDA build of torch, but torch {getattr(torch, '__version__', '?')} reports "
-                "torch.cuda.is_available() == False (CPU-only wheel or no CUDA device). "
+                f"get_frame() needs a CUDA build of torch, but torch {getattr(torch, '__version__', '?')} "
+                "has no usable CUDA (CPU-only wheel, no CUDA device, or a failed CUDA probe). "
                 "Install a CUDA torch build, or use get_frame_numpy() / get_frame_cupy() instead."
             )
         if self._torch_backend is None:
