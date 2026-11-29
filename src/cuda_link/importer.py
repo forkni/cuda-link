@@ -221,6 +221,29 @@ except ImportError:
     cp = None  # type: ignore[assignment]
     CUPY_AVAILABLE = False
 
+# Cached (cupy module, usable) pair; keyed on the module so a swapped-in cp re-probes.
+_CUPY_CUDA: tuple[object, bool] | None = None
+
+
+def _cupy_cuda_usable() -> bool:
+    """Return True when cupy is importable AND it can reach at least one CUDA device.
+
+    cupy imports fine on a host with no usable device (no GPU, or a driver too old
+    for the cupy wheel), and then the eager view build raises a CUDA error, which
+    would fail connect() for numpy/torch consumers too.
+    """
+    global _CUPY_CUDA
+    if not CUPY_AVAILABLE:
+        return False
+    if _CUPY_CUDA is None or _CUPY_CUDA[0] is not cp:
+        try:
+            usable = int(cp.cuda.runtime.getDeviceCount()) > 0
+        except Exception as e:  # no driver, no device, or broken install
+            logger.warning("cupy cannot reach a CUDA device; CuPy views disabled: %s", e)
+            usable = False
+        _CUPY_CUDA = (cp, usable)
+    return _CUPY_CUDA[1]
+
 
 def _numpy_dtype_for(dtype_str: str) -> object:
     """Return np.dtype for dtype_str, handling bfloat16 specially.
@@ -503,13 +526,14 @@ class CupyBuffers:
 
 
 def _build_cupy_views(conn: IPCConnection, fmt: Format) -> CupyBuffers | None:
-    """CuPy views for fmt, or None when CuPy is absent or has no dtype for it (bfloat16).
+    """CuPy views for fmt, or None when CuPy is absent, cannot reach a CUDA device,
+    or has no dtype for fmt (bfloat16).
 
     A dtype CuPy cannot represent must not block torch/numpy consumers, so its
     ValueError only drops the views; get_frame_cupy() then raises a clear RuntimeError.
     Any other build failure propagates.
     """
-    if not CUPY_AVAILABLE:
+    if not _cupy_cuda_usable():
         return None
     try:
         return CupyBuffers.build(conn, fmt)
@@ -2113,6 +2137,12 @@ class Importer:
         """
         if not CUPY_AVAILABLE:
             raise RuntimeError("cupy is required for get_frame_cupy(). Install: pip install cupy-cuda12x")
+        if not _cupy_cuda_usable():
+            raise RuntimeError(
+                "get_frame_cupy() needs cupy to reach a CUDA device, but it cannot "
+                "(no GPU, a driver too old for this cupy wheel, or a failed probe). "
+                "Use get_frame_numpy() or get_frame() instead."
+            )
         if self._cupy_backend is None:
             self._cupy_backend = _CupyBackend(self, stream)
         else:

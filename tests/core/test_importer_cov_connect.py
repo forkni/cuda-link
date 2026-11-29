@@ -608,6 +608,7 @@ def test_connect_closes_ipc_handles_and_shm_when_buffer_build_fails(
 
     monkeypatch.setattr(_imp_mod, "TORCH_AVAILABLE", False)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
     monkeypatch.setattr(
         _imp_mod.CupyBuffers, "build", classmethod(MagicMock(side_effect=RuntimeError("simulated cupy build failure")))
     )
@@ -648,6 +649,7 @@ def test_connect_bfloat16_with_cupy_installed_drops_only_cupy_views(
 
     monkeypatch.setattr(_imp_mod, "TORCH_AVAILABLE", False)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
 
     writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=2)
     try:

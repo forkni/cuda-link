@@ -366,6 +366,66 @@ def test_cpu_only_torch_does_not_block_connect(
         exp.close()
 
 
+def _fake_cupy_without_device() -> types.SimpleNamespace:
+    """Stand-in for a cupy wheel that imports but cannot reach a CUDA device
+    (no GPU, or a driver too old for the wheel).
+
+    Every CUDA call raises, so a CupyBuffers.build() that is not gated on a
+    device probe fails inside connect().
+    """
+
+    def _no_device(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("cudaErrorInsufficientDriver: CUDA driver version is insufficient")
+
+    return types.SimpleNamespace(
+        dtype=lambda name: name,
+        cuda=types.SimpleNamespace(
+            runtime=types.SimpleNamespace(getDeviceCount=_no_device),
+            UnownedMemory=_no_device,
+            MemoryPointer=_no_device,
+        ),
+        ndarray=_no_device,
+    )
+
+
+def test_cupy_without_device_does_not_block_connect(
+    temp_shm_name: str, shared_memory_cleanup: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cupy that cannot reach a CUDA device must not stop connect(): numpy
+    consumers get frames, get_frame_cupy() raises a clear error, and a format
+    change does not rebuild CuPy views."""
+    monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "cp", _fake_cupy_without_device())
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", None, raising=False)  # drop any cached probe result
+
+    shared_memory_cleanup.append(temp_shm_name)
+    exp, _ = _open_exporter(temp_shm_name)
+    try:
+        _export_frame(exp)
+
+        imp, _ = _open_importer(temp_shm_name)
+        try:
+            assert imp.is_ready()
+            assert imp._cupy is None
+
+            r1 = imp.get_frame_numpy()
+            assert r1.outcome is ImportOutcome.NEW_FRAME
+            assert r1.frame is not None
+            assert r1.frame.shape == (8, 8, 4)
+
+            with pytest.raises(RuntimeError, match=r"get_frame_cupy\(\) needs cupy to reach a CUDA device"):
+                imp.get_frame_cupy()
+            assert imp._cupy_backend is None
+
+            new_fmt = dataclasses.replace(imp._format, shape=(4, 4, 4))
+            imp._apply_format_change(new_fmt)
+            assert imp._cupy is None
+        finally:
+            imp.close()
+    finally:
+        exp.close()
+
+
 def test_torch_views_are_built_on_the_spec_device(
     temp_shm_name: str, shared_memory_cleanup: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
