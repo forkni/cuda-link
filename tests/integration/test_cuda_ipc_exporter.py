@@ -251,23 +251,26 @@ def test_is_ready_false_before_init() -> None:
     assert not exporter.is_ready()
 
 
-def test_log_helper(capsys: pytest.CaptureFixture[str]) -> None:
-    """_log() prints only when forced or when verbosity is on."""
+def test_log_helper(caplog: pytest.LogCaptureFixture) -> None:
+    """_log() logs to cuda_link.td.extension only when forced or when verbosity is on."""
     from CUDAIPCExtension import CUDAIPCExtension
 
     host = FakeTDHost(params={"Debug": False})
     exporter = CUDAIPCExtension(None, host=host)
-    capsys.readouterr()  # discard construction output
+    caplog.set_level("WARNING", logger="cuda_link.td.extension")
+    caplog.clear()  # discard construction output
 
     exporter._log("Test message")
-    assert capsys.readouterr().out == ""
+    assert caplog.messages == []
 
     exporter._log("Force message", force=True)
-    assert "Force message" in capsys.readouterr().out
+    assert any("Force message" in m for m in caplog.messages)
+    assert {r.name for r in caplog.records} == {"cuda_link.td.extension"}
 
+    caplog.clear()
     exporter.verbose_performance = True
     exporter._log("Verbose message")
-    assert "Verbose message" in capsys.readouterr().out
+    assert any("Verbose message" in m for m in caplog.messages)
 
 
 # ---------------------------------------------------------------------------

@@ -194,11 +194,11 @@ This DAT **must load before all other Text DATs** (TouchDesigner loads them in t
 appear in the COMP editor). It looks for an installed `cuda_link` in this order — an explicit
 folder argument (host integrations only), `<project.folder>` (`/cuda_link`, `/StreamDiffusion`,
 `/src`, or the folder itself), `CUDALINK_LIB_PATH`, then the paths already visible to
-TouchDesigner — and imports the first candidate whose `__version__` matches the
-`MIRROR_VERSION` stamp at the top of the DAT (written by `scripts/sync_td_wrapper.py`; never
+TouchDesigner — and imports the first candidate of the same major at or above the
+`MIRROR_VERSION` stamp at the top of the DAT (ADR-0018) (written by `scripts/sync_td_wrapper.py`; never
 edit it by hand). There is no per-COMP parameter to set: install `cuda_link` next to the
 `.toe` (a venv, or a `pip install --target` folder — see Step 3 Library mode above) and the
-project-folder layer finds it on its own. A mismatching install is skipped without being
+project-folder layer finds it on its own. An incompatible install is skipped without being
 imported; a different `cuda_link` already loaded in the process stops resolution with a
 "Restart TouchDesigner" message. If nothing resolves, it no-ops (printing the reason to the
 Textport — see below) and fallback mode takes effect automatically. See ADR-0014.
@@ -588,11 +588,11 @@ printed on every COMP load regardless of whether the mirrors are present:
 - The `[CUDALinkBootstrap]` line: `Library mode active — cuda_link <ver> from <folder>` on
   success, or `Library mode off — COMP uses its mirror Text DATs if present (reason in
   CUDALinkBootstrap.last_error)` on failure. Check `CUDALinkBootstrap.last_error` in the
-  Textport for the full per-layer reason — a version that does not match the component's
-  `MIRROR_VERSION`, a folder with no `cuda_link` in it, a different `cuda_link` already loaded
+  Textport for the full per-layer reason — a version that is not compatible with the component's
+  `MIRROR_VERSION` (another major, or older), a folder with no `cuda_link` in it, a different `cuda_link` already loaded
   (see 3a under [Step 3](#step-3-create-text-dats)).
-- Only when none of the 15 mirrors are present: a one-time `[CUDAIPCExtension]` line with the
-  same cause-specific short text followed by the full detail, printed once per TD process
+- Only when none of the 15 mirrors are present: a one-time `cuda_link.td.extension` WARNING
+  record with the same cause-specific short text followed by the full detail, logged once per TD process
   across all sibling COMPs (not once per COMP, and not suppressed across a later relaunch).
   When the mirrors ARE present, this second line never prints — classic mode falls back
   silently.

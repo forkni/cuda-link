@@ -280,10 +280,13 @@ def test_notify_library_unavailable_status_names_the_extension_import_bug(monkey
     assert "not found" not in msg
 
 
-def test_notify_library_unavailable_detail_prints_both_bootstrap_and_library_error(monkeypatch: object) -> None:
+def test_notify_library_unavailable_detail_logs_both_bootstrap_and_library_error(
+    monkeypatch: object, caplog: pytest.LogCaptureFixture
+) -> None:
     """The Textport detail must lead with CUDALinkBootstrap.last_error (the cause), then
-    also print the extension's own LIBRARY_ERROR (the downstream import-time symptom)
-    when it is non-empty and distinct -- dropping either one loses real information."""
+    also log the extension's own LIBRARY_ERROR (the downstream import-time symptom)
+    when it is non-empty and distinct -- dropping either one loses real information.
+    Both go to the ``cuda_link.td.extension`` logger, never to print() (ADR-0018)."""
     monkeypatch.setattr(ext_module, "LIBRARY_READY", False)
     monkeypatch.setattr(ext_module, "LIBRARY_ERROR", "ModuleNotFoundError: No module named 'SHMProtocol'")
     monkeypatch.setattr(
@@ -299,12 +302,154 @@ def test_notify_library_unavailable_detail_prints_both_bootstrap_and_library_err
     monkeypatch.setattr("builtins.print", lambda *a, **k: printed.append(" ".join(str(x) for x in a)))
 
     ext = ext_module.CUDAIPCExtension(None, host=_degraded_host())
-    printed.clear()  # drop the "Extension initialized" log line emitted by __init__
+    caplog.clear()  # drop the "Extension initialized" log line emitted by __init__
 
+    with caplog.at_level("WARNING", logger="cuda_link.td.extension"):
+        ext._notify_library_unavailable()
+
+    lines = [r.getMessage() for r in caplog.records if r.name == "cuda_link.td.extension"]
+    assert any("CUDALINK_LIB_PATH: not set" in line for line in lines)
+    assert any("SHMProtocol" in line for line in lines)
+    assert printed == []
+
+
+# ---------------------------------------------------------------------------
+# ADR-0018: host hints, glue floor, rejected-install guard
+# ---------------------------------------------------------------------------
+
+
+class _Cell:
+    def __init__(self, val: str) -> None:
+        self.val = val
+
+
+class _HintsTable:
+    """Table DAT stand-in: ``numRows`` and ``table[row, col].val``."""
+
+    def __init__(self, rows: list[tuple[str, str]]) -> None:
+        self._rows = rows
+        self.numRows = len(rows)
+
+    def __getitem__(self, index: tuple[int, int]) -> _Cell:
+        row, col = index
+        return _Cell(self._rows[row][col])
+
+
+def _owner_with_hints(rows: list[tuple[str, str]] | None) -> SimpleNamespace:
+    table = _HintsTable(rows) if rows is not None else None
+    return SimpleNamespace(path="/project1/hints", op=lambda name: table if name == ext_module.HOST_HINTS_DAT else None)
+
+
+def _status_for(monkeypatch: object, kind: str, owner: object, installed: str = "") -> str:
+    monkeypatch.setattr(ext_module, "LIBRARY_READY", False)
+    monkeypatch.setattr(ext_module, "LIBRARY_ERROR", "")
+    monkeypatch.setattr(
+        ext_module,
+        "CUDALinkBootstrap",
+        SimpleNamespace(
+            _active=False, last_error="detail", MIRROR_VERSION="2.2.0", failure_kind=kind, found_version=installed
+        ),
+    )
+    host = _degraded_host()
+    ext = ext_module.CUDAIPCExtension(owner, host=host)
     ext._notify_library_unavailable()
+    return host.status_calls[-1][1]
 
-    assert any("CUDALINK_LIB_PATH: not set" in line for line in printed)
-    assert any("SHMProtocol" in line for line in printed)
+
+@pytest.mark.parametrize(
+    ("kind", "text", "expected"),
+    [
+        (
+            "mismatch",
+            "found but not version {version} - press Start Stream",
+            "found but not version 2.2.0 - press Start Stream",
+        ),
+        (
+            "missing",
+            "cuda_link {version} not ready - set the Base Folder",
+            "cuda_link 2.2.0 not ready - set the Base Folder",
+        ),
+        ("glue_too_old", "older than CUDA-Link {installed} supports", "older than CUDA-Link 2.4.0 supports"),
+    ],
+    ids=["mismatch", "missing", "glue_too_old"],
+)
+def test_host_hint_row_overrides_the_status_text(monkeypatch: object, kind: str, text: str, expected: str) -> None:
+    owner = _owner_with_hints([("other", "x"), (kind, text)])
+    assert _status_for(monkeypatch, kind, owner, installed="2.4.0") == expected
+
+
+def test_host_hint_unknown_field_becomes_empty_and_never_raises(monkeypatch: object) -> None:
+    owner = _owner_with_hints([("mismatch", "needs {version}{nope}")])
+    assert _status_for(monkeypatch, "mismatch", owner) == "needs 2.2.0"
+
+
+@pytest.mark.parametrize(
+    "owner", [None, SimpleNamespace(path="/p", op=lambda name: None)], ids=["no-owner", "owner-without-dat"]
+)
+def test_no_hint_dat_keeps_the_default_text(monkeypatch: object, owner: object) -> None:
+    msg = _status_for(monkeypatch, "mismatch", owner, installed="1.14.1")
+    assert msg.startswith("found cuda_link 1.14.1, needs 2.x >= 2.2.0")  # the ADR-0018 rule, not one version
+
+
+def test_hint_rows_never_override_rival_or_broken(monkeypatch: object) -> None:
+    owner = _owner_with_hints([("rival", "HOST"), ("broken", "HOST")])
+    assert "already loaded" in _status_for(monkeypatch, "rival", owner)
+    assert "failed to import" in _status_for(monkeypatch, "broken", owner)
+
+
+def test_glue_too_old_default_text_names_the_install(monkeypatch: object) -> None:
+    msg = _status_for(monkeypatch, "glue_too_old", None, installed="2.5.0")
+    assert "2.5.0" in msg
+    assert "update this component" in msg
+
+
+def test_log_lines_go_to_the_logger_not_print(monkeypatch: object, caplog: pytest.LogCaptureFixture) -> None:
+    printed: list[str] = []
+    monkeypatch.setattr("builtins.print", lambda *a, **k: printed.append(" ".join(str(x) for x in a)))
+    ext = ext_module.CUDAIPCExtension(None, host=_degraded_host())
+    with caplog.at_level("WARNING", logger="cuda_link.td.extension"):
+        ext._log("hello", force=True)
+    assert any("hello" in r.getMessage() for r in caplog.records)
+    assert printed == []
+
+
+@pytest.mark.parametrize(
+    "kind", ["mismatch", "glue_too_old", "rival", "broken"], ids=["mismatch", "glue_too_old", "rival", "broken"]
+)
+def test_rejected_install_guard_refuses_without_mirrors(monkeypatch: object, kind: str) -> None:
+    """P1: an install was found and refused, and no classic mirror DAT can serve the bare
+    names -- the transport must not be imported, and the reason is the bootstrap's own."""
+    monkeypatch.setattr(
+        ext_module, "me", SimpleNamespace(parent=lambda: SimpleNamespace(op=lambda n: None)), raising=False
+    )
+    boot = SimpleNamespace(_active=False, failure_kind=kind, last_error="cuda_link 2.1.0 under X is not compatible")
+    assert ext_module._rejected_install_error(boot) == "cuda_link 2.1.0 under X is not compatible"
+
+
+def test_rejected_install_guard_allows_classic_mirrors_missing_and_active(monkeypatch: object) -> None:
+    mirrors = SimpleNamespace(parent=lambda: SimpleNamespace(op=lambda n: object() if n == "SHMProtocol" else None))
+    monkeypatch.setattr(ext_module, "me", mirrors, raising=False)
+    assert (
+        ext_module._rejected_install_error(SimpleNamespace(_active=False, failure_kind="mismatch", last_error="x"))
+        == ""
+    )
+    monkeypatch.setattr(
+        ext_module, "me", SimpleNamespace(parent=lambda: SimpleNamespace(op=lambda n: None)), raising=False
+    )
+    assert (
+        ext_module._rejected_install_error(SimpleNamespace(_active=False, failure_kind="missing", last_error="x")) == ""
+    )
+    assert ext_module._rejected_install_error(SimpleNamespace(_active=True, failure_kind="", last_error="")) == ""
+    assert ext_module._rejected_install_error(None) == ""
+
+
+def test_rejected_install_guard_outside_td_assumes_mirrors(monkeypatch: object) -> None:
+    """Plain Python has no ``me``: the bare names come from files on sys.path, so no refusal."""
+    monkeypatch.delattr(ext_module, "me", raising=False)
+    assert (
+        ext_module._rejected_install_error(SimpleNamespace(_active=False, failure_kind="mismatch", last_error="x"))
+        == ""
+    )
 
 
 def test_claim_notice_once_fires_once_per_process(monkeypatch: object) -> None:

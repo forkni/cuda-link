@@ -8,6 +8,7 @@ through the STATUS_NATIVE_TOPS condition, which the engine's clear_status() does
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -337,3 +338,25 @@ def test_extension_tests_never_read_the_real_record(monkeypatch: pytest.MonkeyPa
     host = FakeTDHost(params={"Mode": "Receiver", "Active": False})
     CUDAIPCExtension.CUDAIPCExtension(SimpleNamespace(path="/project1/info_iso"), host=host)
     assert (CUDAIPCExtension.NATIVE_TOPS_PAR, "not installed") in host.param_writes
+
+
+def test_newer_loaded_package_is_compared_with_the_native_tops(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """ADR-0018: a component stamped 2.2.0 can run on a 2.3.0 install. Its C++ TOPs pair with the
+    running package, so 2.3.0 TOPs are no warning, and the header names the running version."""
+    package = importlib.import_module("cuda_link")
+    monkeypatch.setattr(package, "__version__", "2.3.0")
+    boot = SimpleNamespace(_active=True, MIRROR_VERSION="2.2.0", failure_kind="", last_error="", found_version="")
+    monkeypatch.setattr(CUDAIPCExtension, "CUDALinkBootstrap", boot)
+
+    host = _make_ext(monkeypatch, _version_txt(tmp_path, "2.3.0"))
+
+    assert STATUS_NATIVE_TOPS not in host.conditions
+    assert host.param_labels[CUDAIPCExtension.INFO_HEADER_PAR].startswith("CUDA-Link 2.3.0 (")
+
+
+def test_loaded_version_is_empty_outside_library_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    boot = SimpleNamespace(
+        _active=False, MIRROR_VERSION="2.2.0", failure_kind="missing", last_error="", found_version=""
+    )
+    monkeypatch.setattr(CUDAIPCExtension, "CUDALinkBootstrap", boot)
+    assert CUDAIPCExtension.LoadState.read().loaded == ""

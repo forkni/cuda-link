@@ -26,7 +26,11 @@ from .shm_protocol import (
     publish_frame,
 )
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
+# The lowest CUDALinkBootstrap.MIRROR_VERSION (TD glue version) this package still supports
+# (ADR-0018). Raise it only when a release breaks older TD glue; a protocol break bumps the
+# major instead. CUDALinkBootstrap reads this line from disk without importing the package.
+__td_glue_min__ = "2.0.0"
 __all__ = [
     # Exporter API (v1.5.0+)
     "Exporter",
