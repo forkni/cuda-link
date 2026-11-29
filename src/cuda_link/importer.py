@@ -1045,7 +1045,9 @@ class _TorchBackend:
 
             if torch.cuda.is_available():
                 if self._gpu_wait_cs is None:
-                    self._gpu_wait_cs = torch.cuda.current_stream().cuda_stream
+                    # The views live on ImportSpec.device; a bare current_stream() is the
+                    # current device's stream, which would not order work on the views.
+                    self._gpu_wait_cs = torch.cuda.current_stream(self._imp._spec.device).cuda_stream
                 cs = self._gpu_wait_cs
                 if evt:
                     conn.cuda.stream_wait_event(cs, evt, 0)
@@ -1172,7 +1174,8 @@ class _CupyBackend:
             return self._imp._wait_for_slot(read_slot)
         stream = self._stream
         if stream is None:
-            stream = cp.cuda.get_current_stream()
+            # The views live on ImportSpec.device, not necessarily the current device.
+            stream = cp.cuda.get_current_stream(self._imp._spec.device)
         elif not isinstance(stream, cp.cuda.Stream):
             cuda_stream_ptr = self._imp._resolve_stream(stream)
             stream = cp.cuda.ExternalStream(cuda_stream_ptr)
