@@ -189,8 +189,12 @@ class TDSenderEngine:
         device: int,
         shm_name: str,
         verbose: bool,
+        *,
+        clock: Callable[[], float] = time.perf_counter,
     ) -> None:
+        """clock: the monotonic seconds that time the retry of a stopped Sender (tests pass a fake)."""
         self._host = host
+        self._clock = clock
         self._config = config
         self._log_fn = log_fn
         self.num_slots = num_slots
@@ -476,7 +480,7 @@ class TDSenderEngine:
     def _source_hold_ready(self) -> bool:
         """Before cudaMemory(): False while a CUDA error stops the Sender."""
         if self._hold_fault_code is not None and (
-            time.perf_counter() < self._hold_next_try or not self._recover_source_hold()
+            self._clock() < self._hold_next_try or not self._recover_source_hold()
         ):
             return False
         if self._held_sources:
@@ -514,7 +518,7 @@ class TDSenderEngine:
             self._log(f"{label}: CUDA error {code}", force=True)
             self._show_error_status(f"{label}: CUDA error {code} - {action}")
         self._hold_fault_code = code
-        self._hold_next_try = float("inf") if permanent else time.perf_counter() + _HOLD_RETRY_S
+        self._hold_next_try = float("inf") if permanent else self._clock() + _HOLD_RETRY_S
         if not permanent:
             self._hold_attempts += 1
             if self._hold_attempts == _HOLD_RESTART_AFTER:

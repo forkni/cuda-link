@@ -49,9 +49,44 @@ sys.meta_path[:] = [f for f in sys.meta_path if "_editable_skbc" not in type(f).
 and pass the venv interpreter as an **absolute** path in `--test-command`, since the command runs
 inside the worktree.
 
-## Current baseline (2026-11-18, Phase J audit)
+## Current baseline (2026-11-28, Phase K audit)
 
-**Supersedes the 2026-10-22 table below.** Measured on `feat/orbbec-v0.6` at `35d207d` (86 commits
+**Supersedes the 2026-11-18 table below.** Measured on `claude/harden-test-suite-b22af9` at `ebf1cae`
+(master after PR #157), before any Phase K change. **Windows** box, a fresh worktree venv from
+`uv sync --frozen --extra dev --extra quality`: Python 3.12.11, `torch 2.11.0+cpu` (see the K0 finding
+below), no compiled `_native_waiter`.
+
+| Metric | Value |
+|--------|-------|
+| Full `pytest tests` | 2180 passed, 2 skipped, **4 failed** in 139.7 s. The 4 are `tests/integration/test_roundtrip.py`: K0 finding, not a flake |
+| Tests (no-GPU selection) | 2115 passed + 2 skipped, 69 deselected (1802 `def test_`) |
+| Skips | 2, ratio under `max_ratio = 0.02` |
+| No-GPU wall clock | 36.6-44.4 s (10 runs); 45 s with `--cov --cov-branch` |
+| Slowest no-GPU tests | 4.7 s and 3.1 s (the two subprocess `-O` import tests), then 2.6-2.8 s ×4 (`test_example_peer_library.py`, subprocess runs) |
+| Branch coverage, CI selection | **93.89 %** combined (`--cov`, 6281 stmts, 356 miss), gate 91 passes |
+| Order independence / flakiness | 10/10 randomized runs green, identical counts; `rank_failures.py`: no failing test |
+| Past-fix recall (`replay_fixes.py --last 12`) | **12/12 = 100 %** caught, 0 control-red, 0 skipped (editable-finder bypass as above) |
+| CI gates | ruff, `ruff format --check`, pyrefly (0 errors), skip ratio, smell scan: all green |
+| Test smells (AST scanner) | 18 = baseline (10 `overprotective`, 4 `platform-check`, 2 `multi-mock-assert`, 2 `bitwise-assert`); 5 `real-clock` (report only) |
+| C901 over 25 | `Exporter.export` 43 (ceiling), `_do_cleanup` 27 (26 at F3), `TDSender.export_frame` 41, `example_receiver_python.main` 28 |
+| Logic in test bodies | 479 `if/for/while/try` lines (412 at Phase J) |
+| Mutation targets changed since J2/J5 | `shm_protocol.py` (new `running_sender_pid`), `_exporter_port.py` and `_importer_port.py` (the `perf!` commits `5f2c690`, `8a1114c`) |
+| Low-value tests identified | 24 in the ~5,300 lines of tests added since 2026-11-18 (17 files), plus 2 older tautologies; see K1 |
+
+**K0 finding: the 4 roundtrip failures come from CPU-only torch, not from the missing native module.**
+A plain `uv sync` installs `torch+cpu`. `importer.py` sets `TORCH_AVAILABLE = True` for any torch that
+imports, and `Importer._connect` builds `TorchBuffers` eagerly; `torch.as_tensor(..., device="cuda")`
+raises on a CPU build, so `connect()` fails, also for a numpy consumer. The `cuda_available` fixture
+checks cudart only, so each test runs into its 20 s `_SYNC_TIMEOUT_S` (≈23 s each). With the main
+checkout's `torch+cu128` venv the tests pass. Copying the main checkout's `_native_waiter` `.pyd`
+into the worktree changed nothing. This is a product bug in `src/cuda_link/importer.py`, so it is
+not fixed in Phase K (test-only); it goes in its own PR.
+
+## Previous baseline (2026-11-18, Phase J audit)
+
+**Superseded by the 2026-11-28 table above; it superseded the 2026-10-22 table below.**
+
+Measured on `feat/orbbec-v0.6` at `35d207d` (86 commits
 after Phase I: SHM protocol v0.6 slot meta, producer/consumer doorbell defaults, Receiver
 Framewaitms), before any Phase J change. **Linux** (cloud container, Python 3.12, `uv sync --locked
 --extra dev`, CPU torch), not the Windows box of earlier audits: the Win32-only paths skip here, so
@@ -105,7 +140,7 @@ their own PR; see the review rule on gate files). All six are handled in J3 belo
 - **CI passes no `--cov-fail-under=0`**, so the local `fail_under` also gates CI's `--cov=cuda_link`
   leg. Harmless today (97 % vs 91).
 
-## Previous baseline (2026-10-22, Phase I audit)
+## Baseline metrics (2026-10-22, Phase I audit)
 
 (Historical — see the current baseline above.) Measured on `development` at `1da5339` (PRs #79-#87 Measured on `development` at `1da5339` (PRs #79-#87
 merged), Python 3.12.11, Windows, before any Phase I change.
@@ -1205,13 +1240,125 @@ finishes them, is the Phase J plan,
 |------|------|-------|
 | Accepted gap | `RealTDHost.abs_frame` (new, 0 %) and `script_chop_callbacks.onCook` | `td`-bound shells (Humble Object edge); covered by the in-TD run, not the committed suite. `abs_frame` was checked live in TD on 2026-11-18 (Windows follow-up A5: pass). The logic they drive (`slot_meta_channels`, stamping) is tested through `FakeTDHost` |
 
+## Campaign record — Phase K (2026-11-28)
+
+Audit and fixes on `claude/harden-test-suite-b22af9`, Windows box (see the current baseline). Out of
+scope: the files of open PR forkni/cuda-link#158 (`tests/td/test_td_bootstrap.py`,
+`tests/td/test_extension_degraded_mode.py`, `tests/td/test_glue_differential.py`,
+`tests/td/fixtures/`, `tests/fixtures/version_compat_vectors.json`,
+`tests/integration/test_cuda_ipc_exporter.py`), and the K0 importer bug (production code).
+
+### K1 — Prune and rewrite the low-value tests (test code only)
+
+Triage of the 17 test files added or much changed since 2026-11-18, by TEST-VALUE.md's four
+attributes. None of them uses `Mock`, `patch` or `sleep`; the weak points were self-spies, asserts on
+stubs and pinned wording. Each rewrite was checked against hand mutants of the code under test
+(applied, run, reverted); every mutant listed here fails the rewritten tests.
+
+| Test(s) | Verdict | Why |
+|---------|---------|-----|
+| `test_reinit_pars_have_state_and_apply`, `test_live_pars_keep_a_copy_only_for_an_action_to_replay` (`test_extension_par_changes.py`) | **deleted** | `ParSpec.__post_init__` already raises for such a row, and the resync tests cover the Active copy |
+| `_Ext` in `test_extension_par_changes.py` (≈40 tests) | **rewritten** | it replaced 4 methods of the code under test (`reconfigure_and_reinit`, `switch_mode`, `cleanup`, `clear_status`) and the tests asserted the spy lists. Now the real handlers run on the inert engine; the tests assert `mode`, `shm_name`, `num_slots`, the engines made, the engine cleanups and the Status clear. `switch_mode` keeps only the error injection. The `_change` helper no longer pins the "Parameter ... changed" text in every test; `test_unknown_par_is_logged_and_ignored` pins it once. Mutants killed: no cleanup on deactivate, no `clear_status`, no runtime-state update in reinit, no `_mode` update in `switch_mode`, recommended range 5 → 6 |
+| `test_extension_*` ×3 (`test_callbacks_template_dispatch.py`) | **deleted** | duplicates of the parametrized onFrameEnd/onExit cases, through the private `_extension()` |
+| `op()` lookup and wait-count asserts (same file) | **rewritten** | asserts on query stubs. The missing-extension case of onFrameStart is now parametrized like onFrameEnd, with `op` left undefined (a lookup raises NameError); the resync test asserts the ImportBuffer cook. Mutants killed: no `ext is None` guard, no `import_buffer is None` return |
+| probe-command asserts (`test_install_td_library_targets.py`) | **rewritten** | they asserted the argument given to the `_resolve_wheel_for` stub. The fake now returns a wheel named after the probed interpreter, and the tests assert that wheel in `pip_args`. One tautology (`t.receiver_python == python` with `python = t.receiver_python`) deleted |
+| "expected" and count asserts (`test_check_wheel_plugins.py`) | **rewritten** | three different failures passed on one substring, two on a count of 3. Each now asserts the whole problem list |
+| `test_float16_share_target_is_the_float32_twin` (`test_td_pixel_format.py`) | **rewritten** | computed the expected flags with `channel_flags`, which `to_wire` calls. The expected value now comes from the hand-written `_CASES` table |
+| `len(_verbs()) == 16` (`test_extension_engine_protocol.py`) | **line deleted** | change detector: it fails when a verb is added that every engine has |
+| two `FakeTDHost.make_cuda_shape` tests (`test_td_host.py`) | **deleted** | tests of the fake itself. Coverage of `_td_fakes.py` falls 91 % → 85 %: no other test calls `make_cuda_shape` |
+| three stale-Status cases (`test_td_host.py`) | **merged** | one behavior; one parametrize with 3 ids |
+| `test_switch_mode_to_sender_while_active_keeps_numslots_locked` (`test_extension_characterization.py`) | **rewritten** | pinned the number of enable writes; now asserts that every Numslots write locks it |
+| `test_deferred_warning_on_a_deleted_comp_does_not_raise` (`test_extension_info_page.py`) | **rewritten** | called `_apply_native_tops_warning` directly; it now runs the callback that `run()` deferred. Mutant killed: `except Exception` → `except RuntimeError` |
+| `test_torch_available_check`, `test_numpy_available_check` (`tests/integration/test_cuda_ipc_importer.py`) | **deleted** | `isinstance(flag, bool)`: always passes |
+| `test_native_tops_condition_is_deferred_in_td` (`test_extension_info_page.py`) | **kept** | it matches the script text `"args[0](args[1])"` and `delayFrames == 5`, but the outcome (the condition is set by the callback) is asserted too, and the text is the production call |
+| `_FakeExporter` copied in 10 test files | **kept** | `fakes/__init__.py:313` says the copies are intentional; low priority |
+
+### K2 — A clock seam for the source-hold retry
+
+`test_tdsender_source_hold.py` (27 tests) checked "inside the retry interval" by two
+`export_frame()` calls that had to land within 1 s of real time (`time.perf_counter()` at the retry
+check), wrote the private `_hold_next_try` to skip the wait, and read `_hold_next_try == inf` for a
+permanent error. `TDSenderEngine.__init__` now takes a keyword-only `clock` (default
+`time.perf_counter`; no production caller passes it). The tests run on a fake clock and advance it:
+0.99 × `_HOLD_RETRY_S` stays inside the interval, `_HOLD_RETRY_S` passes it, and for a permanent error
+no attempt follows a wait of 10⁹ s. The in-order release test now goes through `export_frame()`, and
+the reopen test no longer stubs `_release_done_sources` (it passed without the stub). Mutants killed
+(6/6): retry delay 0, retry delay ×100, permanent → retry at once, `<` → `<= next - 2`, `proven = True`
+in `_close_exporter`, out-of-order release. The private `_held_sources` slot asserts stay: they name
+the held slot, which `_alive()` cannot.
+
+### K3 — Mutation re-run and a property for `running_sender_pid`
+
+`running_sender_pid` (the second-sender check, `shm_protocol.py`) is a pure core added after J2, with
+example tests only in `test_second_sender.py`, which `cr-shm_protocol.toml` does not run. Three
+Hypothesis properties in `tests/core/test_protocol_properties.py`: any open segment cut to any length
+gives its pid, or 0 when it cannot hold the shutdown flag or the flag is set; any invalid slot count
+gives 0; any magic other than v0.6's gives 0. The strategies draw the cut next to the header end and
+the shutdown flag, the flag values 0 and 1, and the magics next to v0.6's on both sides, on purpose:
+with uniform draws the `buf[shutdown_offset] != 0` → `> 1` mutant survived. All three properties pass
+under seeds 1, 2, 3.
+
+The cosmic-ray re-run (Windows, own detached checkout and venv, `cr-*.toml` unchanged):
+
+| Module | Jobs | Survivors | Time | Notes |
+|--------|------|-----------|------|-------|
+| `_importer_port.py` | 88 | 0 | 6 min | |
+| `_exporter_port.py` | 182 | 1 | 10 min | line 155 `is not` → `!=`: the known equivalent (J5) |
+| `shm_protocol.py` | 845 (112 skipped by pragma) | 17 | ≈4 h | see below |
+
+`shm_protocol.py`, 17 survivors:
+
+- 12 are the J2 table rows (the line numbers moved by 1, and 470 → 497 `is_same_process_sender`).
+- 3 were real, all at line 508, `read_magic(buf) != PROTOCOL_MAGIC` → `<`, `>` and `is`: no test in the
+  run gave `running_sender_pid` a segment of another protocol. The third property kills all three
+  (hand-checked; the run itself was made before it).
+- 2 are new equivalents: line 508 `len(buf) < SHM_HEADER_SIZE` → `<=` (a segment of exactly the header
+  size has no shutdown flag and gives 0 either way) and line 514 `buf[shutdown_offset] != 0` → `> 0`
+  (a byte is never negative).
+
+Tooling gap: 7 mutants hung (a pytest process grew to 2 GB and never ended), and cosmic-ray's
+`timeout = 30.0` did not stop them: the test command runs through `uv run`, and on Windows killing
+`uv` leaves its Python child running. The run stalled for 3 h on the first one. A watcher script that
+killed any mutant pytest older than 90 s let it finish; cosmic-ray then records the mutant as killed.
+Which mutants hung was not recorded. Until the timeout reaches the child, run a long `shm_protocol`
+job with such a watcher.
+
+### K4 — Smell ratchet: overprotective 10 → 0
+
+The 10 `overprotective` findings were `assert x is not None` before an assert on `x`. Removed; where
+the None check was the only assert (two `open_or_create` tests), the test now checks the segment name
+and size. `test_pipelined_priming_issues_async_copy_to_back` said "with the BACK buffer ptr" but
+asserted only `dst is not None`; it now asserts `dst`, `src` and `count` of the one D2H copy.
+`.smell-baseline.json` is lowered in its own commit (gate file).
+
+### Before / after
+
+| Measure | Before | After |
+|---------|--------|-------|
+| No-GPU selection | 2115 passed + 2 skipped | **2109 passed** + 2 skipped (−9 deleted, +3 properties; merges keep their cases) |
+| Branch coverage, CI selection (Windows) | 93.89 % | 93.80 % (the 7 lines of `FakeTDHost.make_cuda_shape`, see K1) |
+| `fail_under` | 91 | 91 (rule `floor(x) − 1.5` on the lower platform; Linux was 91.7 at Phase J; not re-measured) |
+| Smell scanner | 18 | **8** (baseline lowered) |
+| `_hold_next_try` writes in tests | 10 | 0 |
+| Past-fix recall | 12/12 | 12/12 (the rewritten tests still fail on each hand mutant) |
+| Order independence | 10/10 | touched files under seeds 1, 2, 3: green |
+
+### Still open after Phase K
+
+| Item | What | Notes |
+|------|------|-------|
+| K0 product bug | `Importer._connect` fails with CPU-only torch, also for a numpy consumer | own PR (production code); add a no-GPU regression test with a torch whose `cuda.is_available()` is False |
+| Fast loop over 30 s on Windows | no-GPU 37-45 s here vs 18-20 s on Linux at Phase J | tiering trigger in the deferral table; re-measure on Linux before acting |
+| `fail_under` | Windows alone gives 92 | raise only after a Linux measurement |
+| cosmic-ray timeout on Windows | `timeout` does not stop a hung mutant run through `uv run` (K3) | make the test command call the venv's python directly, or kill the process tree; until then use a watcher |
+
 ## Deferral table — tooling we deliberately did NOT add
 
 | Tooling | Trigger that would justify it | Current state |
 |---------|-------------------------------|---------------|
-| `pytest-xdist -n auto` | fast loop > ~5 min | no-GPU 18-20 s (Linux, Phase J), full GPU suite ~29 s (Windows, last measured Phase H) — far below |
+| `pytest-xdist -n auto` | fast loop > ~5 min | no-GPU 18-20 s (Linux, Phase J), 37-45 s (Windows, Phase K); full GPU suite ~29 s (Windows, Phase H) — far below |
 | `pytest-split` sharding | per-runner > ~10 min after xdist | n/a |
-| Test tiering (unit/slow dirs) | fast loop > 30 s | no-GPU 18-20 s on Linux (Phase J); full GPU suite ~29 s, local-only (Phase H) |
+| Test tiering (unit/slow dirs) | fast loop > 30 s | no-GPU 18-20 s on Linux (Phase J), but **37-45 s on Windows (Phase K)**: the trigger is crossed on Windows only. Re-measure on Linux before acting; full GPU suite ~29 s, local-only (Phase H) |
 | `@pytest.mark.slow` gate | individual test > 5 s | The marker is registered and set on the GPU roundtrip/integration tests (`test_integration.py`, `test_roundtrip.py`), but no gate deselects it. Slowest 1.9-4.5 s (the two subprocess `-O` import tests, warm vs cold interpreter cache; Phase J, Linux). Was 22.5 s for the GPU roundtrips before H1 |
 | Snapshot testing (syrupy) | complex pure outputs hard to assert by hand | none exist |
 | New mutation targets | module's mock density approaches zero | backlog above. Re-run whenever a target changes: J2 (`shm_protocol`) and J5 (port modules) were re-runs after v0.6 |

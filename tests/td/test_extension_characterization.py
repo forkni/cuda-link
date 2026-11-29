@@ -417,7 +417,8 @@ def test_switch_mode_to_sender_while_active_keeps_numslots_locked() -> None:
 
     ext.switch_mode("Sender")
 
-    assert [e for name, e in host.enable_writes if name == "Numslots"] == [False, False]
+    numslots_writes = [e for name, e in host.enable_writes if name == "Numslots"]
+    assert numslots_writes and not any(numslots_writes)  # locked at load and after the switch
 
 
 def test_reconfigure_while_active_does_not_unlock_numslots() -> None:

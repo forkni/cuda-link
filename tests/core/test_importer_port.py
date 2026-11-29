@@ -297,7 +297,6 @@ def test_fake_adapter_ipc_open_mem_handle_tracks_handle() -> None:
     fake = FakeCUDAAdapter()
     handle = _FakeIpcHandle("test_mem")
     ptr = fake.ipc_open_mem_handle(handle, flags=1)
-    assert ptr is not None
     assert ptr.value in fake.opened_mem_handles
 
 
@@ -334,7 +333,6 @@ def test_fake_adapter_query_event_always_true() -> None:
 def test_fake_adapter_malloc_host_alloc_returns_valid_ptr() -> None:
     fake = FakeCUDAAdapter()
     ptr = fake.malloc_host_alloc(1024, flags=0x01)
-    assert ptr is not None
     assert ptr.value != 0
 
 

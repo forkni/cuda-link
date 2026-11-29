@@ -308,8 +308,13 @@ def test_native_tops_condition_is_deferred_in_td(monkeypatch: pytest.MonkeyPatch
 
 
 def test_deferred_warning_on_a_deleted_comp_does_not_raise(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    host = _make_ext(monkeypatch, tmp_path / "missing.txt")
-    ext = CUDAIPCExtension.CUDAIPCExtension(SimpleNamespace(path="/project1/info_gone"), host=host)
+    """The COMP is deleted in the frames before TD runs the deferred callback."""
+    scheduled: list[tuple] = []
+    monkeypatch.setattr(CUDAIPCExtension, "run", lambda script, *a, **k: scheduled.append(a), raising=False)
+    monkeypatch.setattr(CUDAIPCExtension, "op", SimpleNamespace(TDResources=object()), raising=False)
+    host = _make_ext(monkeypatch, _version_txt(tmp_path, "0.9.9"))
+    deferred = [args for args in scheduled if len(args) == 2 and callable(args[0])]
+    assert len(deferred) == 1
 
     class _DeadOpError(Exception):  # stands in for td.tdError, which is not a RuntimeError
         pass
@@ -318,7 +323,8 @@ def test_deferred_warning_on_a_deleted_comp_does_not_raise(monkeypatch: pytest.M
         raise _DeadOpError("operator was deleted")
 
     monkeypatch.setattr(host, "set_condition", _dead)
-    ext._apply_native_tops_warning("C++ TOPs differ")  # must not raise
+    callback, warning = deferred[0]
+    callback(warning)  # must not raise
     assert STATUS_NATIVE_TOPS not in host.conditions
 
 

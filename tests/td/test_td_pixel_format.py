@@ -64,14 +64,15 @@ def test_label_of_a_mapped_name_is_the_name() -> None:
     "f16_name", sorted(TDPixelFormat.F16_CONVERT_TARGET), ids=sorted(TDPixelFormat.F16_CONVERT_TARGET)
 )
 def test_float16_share_target_is_the_float32_twin(f16_name: str) -> None:
+    """The wire format of the target comes from the hand-written table, not from to_wire's helpers."""
     target = TDPixelFormat.F16_CONVERT_TARGET[f16_name]
-
     f16_dtype, f16_channels = TDPixelFormat.NAME_TO_DTYPE[f16_name]
-    flags = TDPixelFormat.channel_flags(target, f16_channels, "float32")
 
     assert f16_dtype == "float16"
-    assert TDPixelFormat.to_wire(target) == ("float32", f16_channels, flags)
     assert target == f16_name.replace("16float", "32float")
+    dtype, channels, flags, _ = _CASES[target]
+    assert (dtype, channels) == ("float32", f16_channels)
+    assert TDPixelFormat.to_wire(target) == (dtype, channels, flags)
 
 
 def test_bgra_flag_follows_the_frame_not_the_name() -> None:

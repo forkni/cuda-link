@@ -16,20 +16,22 @@ sys.path.insert(0, str(_PROJECT_ROOT / "scripts"))
 import install_td_library as itl  # noqa: E402
 
 _WHEEL = Path("dist/cuda_link-2.0.0.dev0-cp311-cp311-win_amd64.whl")
-_PIP_TAIL = [str(_WHEEL), "--upgrade", "--force-reinstall", "--no-deps"]
+
+
+def _wheel_for(probe_cmd: list[str]) -> Path:
+    """The wheel the fake resolver picks for one target interpreter: a name per interpreter."""
+    return Path("dist") / ("wheel-for-" + "_".join(Path(part).name for part in probe_cmd) + ".whl")
+
+
+def _pip_tail(probe_cmd: list[str]) -> list[str]:
+    """What follows the install verb: the wheel picked for *probe_cmd*, then the fixed flags."""
+    return [str(_wheel_for(probe_cmd)), "--upgrade", "--force-reinstall", "--no-deps"]
 
 
 @pytest.fixture(autouse=True)
-def _fake_wheel(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """Every mode resolves this wheel; the probe command each mode passes is recorded."""
-    probes: list[list[str]] = []
-
-    def resolve(probe_cmd: list[str], *_args: object) -> Path:
-        probes.append(probe_cmd)
-        return _WHEEL
-
-    monkeypatch.setattr(itl, "_resolve_wheel_for", resolve)
-    return probes
+def _fake_wheel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wheel depends on the interpreter the mode probes, so pip_args shows which one it was."""
+    monkeypatch.setattr(itl, "_resolve_wheel_for", lambda probe_cmd, *_args: _wheel_for(probe_cmd))
 
 
 def _file(path: Path) -> Path:
@@ -38,24 +40,23 @@ def _file(path: Path) -> Path:
     return path
 
 
-def test_mode_1_targets_the_folder_with_the_installer_python(tmp_path: Path, _fake_wheel: list[list[str]]) -> None:
+def test_mode_1_targets_the_folder_with_the_installer_python(tmp_path: Path) -> None:
     dest = tmp_path / "lib"
     t = itl.mode_1_external_folder(str(dest), None, False, True, False)
     assert dest.is_dir()
-    assert t.pip_args == [sys.executable, "-m", "pip", "install", "--target", str(dest), *_PIP_TAIL]
+    tail = _pip_tail([sys.executable])
+    assert t.pip_args == [sys.executable, "-m", "pip", "install", "--target", str(dest), *tail]
     assert (t.site_packages, t.td_preferences_only, t.receiver_python) == (dest, False, None)
-    assert _fake_wheel == [[sys.executable]]
 
 
-def test_mode_2_uses_the_venv_pip_and_python(tmp_path: Path, _fake_wheel: list[list[str]]) -> None:
+def test_mode_2_uses_the_venv_pip_and_python(tmp_path: Path) -> None:
     pip = _file(tmp_path / "Scripts" / "pip.exe")
     python = _file(tmp_path / "Scripts" / "python.exe")
     (tmp_path / "Lib" / "site-packages").mkdir(parents=True)
     t = itl.mode_2_venv(str(tmp_path), None, False, True, False)
-    assert t.pip_args == [str(pip), "install", *_PIP_TAIL]
+    assert t.pip_args == [str(pip), "install", *_pip_tail([str(python)])]  # the wheel of the venv python
     assert t.site_packages == tmp_path / "Lib" / "site-packages"
     assert (t.receiver_python, t.site_query, t.td_preferences_only) == (python, None, True)
-    assert _fake_wheel == [[str(python)]]
 
 
 def test_mode_2_without_pip_exits(tmp_path: Path) -> None:
@@ -63,14 +64,13 @@ def test_mode_2_without_pip_exits(tmp_path: Path) -> None:
         itl.mode_2_venv(str(tmp_path), None, False, True, False)
 
 
-def test_mode_3_queries_site_packages_through_conda(_fake_wheel: list[list[str]]) -> None:
+def test_mode_3_queries_site_packages_through_conda() -> None:
     t = itl.mode_3_conda("myenv", None, False, True, False)
     conda = ["conda", "run", "-n", "myenv"]
-    assert t.pip_args == [*conda, "pip", "install", *_PIP_TAIL]
+    assert t.pip_args == [*conda, "pip", "install", *_pip_tail([*conda, "python"])]
     assert t.site_query == [*conda, "python", "-c", itl._SITE_PKGS_QUERY]
     assert t.site_packages is None and t.receiver_python is None
     assert "conda" in t.missing_site_hint[0]
-    assert _fake_wheel == [[*conda, "python"]]
 
 
 def test_mode_4_accepts_a_folder_and_sets_the_receiver(tmp_path: Path) -> None:
@@ -79,15 +79,14 @@ def test_mode_4_accepts_a_folder_and_sets_the_receiver(tmp_path: Path) -> None:
     t = itl.mode_4_system_python(str(tmp_path), None, False, True, False)
     python = t.receiver_python
     assert python in candidates
-    assert t.pip_args == [str(python), "-m", "pip", "install", *_PIP_TAIL]
+    assert t.pip_args == [str(python), "-m", "pip", "install", *_pip_tail([str(python)])]
     assert t.site_query == [str(python), "-c", itl._SITE_PKGS_QUERY]
-    assert t.receiver_python == python
 
 
 def test_mode_5_is_td_python(tmp_path: Path) -> None:
     python = _file(tmp_path / "python.exe")
     t = itl.mode_5_td_python(str(python), None, False, True, False)
-    assert t.pip_args == [str(python), "-m", "pip", "install", *_PIP_TAIL]
+    assert t.pip_args == [str(python), "-m", "pip", "install", *_pip_tail([str(python)])]
     assert (t.td_python, t.receiver_python, t.site_packages) == (True, None, None)
 
 

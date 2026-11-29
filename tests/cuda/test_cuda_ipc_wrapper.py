@@ -31,7 +31,6 @@ def test_malloc_free(cuda_runtime: object) -> None:
 
     # Allocate
     ptr = cuda_runtime.malloc(size)
-    assert ptr is not None
     assert ptr.value != 0
 
     # Free
@@ -86,7 +85,6 @@ def test_ipc_get_mem_handle(cuda_runtime: object) -> None:
     try:
         # Get IPC handle
         handle = cuda_runtime.ipc_get_mem_handle(ptr)
-        assert handle is not None
         assert len(handle.internal) == 64  # 64-byte handle (CUDA_IPC_HANDLE_SIZE)
 
     finally:
@@ -98,7 +96,6 @@ def test_ipc_event_create_destroy(cuda_runtime: object) -> None:
     """Test IPC event creation and destruction."""
     # Create event
     event = cuda_runtime.create_ipc_event()
-    assert event is not None
     assert event.value != 0
 
     # Destroy event
