@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-11-28
+
+### Fixed
+
+- **Routine `.tox` lines no longer mark healthy operators.** In 2.3.0, `CUDAIPCExtension._log()`
+  logged at WARNING. With no logging handler set, Python writes that record to stderr, and
+  TouchDesigner records stderr written during a callback or a cook as that operator's warning
+  or script error. Lines such as "Extension initialized" and "shm_name changed - reinitializing"
+  then showed on the `slot_meta` Script CHOP and on `parexec1`, where a script error stays until
+  the DAT's text changes. `_log()` prints to stdout again. Only the one-time "cuda_link not
+  ready" notice uses the `cuda_link.td.extension` logger.
+
+### Added
+
+- **`tests/td/fixtures/glue_v2.3.0/`.** The differential test (ADR-0018) now also runs the
+  shipped 2.3.0 `.tox` glue against the current package.
+
 ## [2.3.0] - 2026-11-28
 
 ### Changed
