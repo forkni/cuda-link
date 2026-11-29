@@ -10,6 +10,7 @@ matching the established pattern in tests/core/test_importer.py.
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -98,17 +99,26 @@ def test_torch_backend_wait_no_stream_no_gpu_wait_falls_back_to_cpu_wait() -> No
 
 def test_torch_backend_wait_gpu_wait_active_with_event_uses_current_stream(monkeypatch: pytest.MonkeyPatch) -> None:
     imp = make_connected_importer(with_events=True, dev_ptr_style="mock")
+    imp._spec = dataclasses.replace(imp._spec, device=1)
     imp._gpu_wait_active = True
     conn = imp._conn
     backend = _TorchBackend(imp, stream=None)
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     fake_stream = SimpleNamespace(cuda_stream=0xC0FFEE)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: fake_stream)
+    asked: list[object] = []
+
+    def _current_stream(device: object = None) -> SimpleNamespace:
+        asked.append(device)
+        return fake_stream
+
+    monkeypatch.setattr(torch.cuda, "current_stream", _current_stream)
 
     waited = backend.wait(conn, 0)
 
     assert waited == 0.0
+    # The views live on ImportSpec.device: wait on that device's stream, not the current one.
+    assert asked == [1]
     assert backend._gpu_wait_cs == 0xC0FFEE
     conn.cuda.stream_wait_event.assert_called_once_with(0xC0FFEE, conn.ipc_events[0], 0)
 
@@ -122,7 +132,7 @@ def test_torch_backend_wait_gpu_wait_active_caches_stream_handle(monkeypatch: py
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     current_stream_calls = []
 
-    def _current_stream() -> SimpleNamespace:
+    def _current_stream(device: object = None) -> SimpleNamespace:  # noqa: ARG001
         current_stream_calls.append(1)
         return SimpleNamespace(cuda_stream=0xC0FFEE)
 
@@ -144,7 +154,7 @@ def test_torch_backend_wait_gpu_wait_active_without_event_falls_through_to_cpu_w
     backend = _TorchBackend(imp, stream=None)
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0x1))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=0x1))  # noqa: ARG005
 
     waited = backend.wait(conn, 0)
 
@@ -333,6 +343,7 @@ def test_cupy_backend_wait_no_event_falls_back_to_wait_for_slot() -> None:
 
 def test_cupy_backend_wait_default_stream_uses_get_current_stream() -> None:
     imp = make_connected_importer(with_events=True, dev_ptr_style="mock")
+    imp._spec = dataclasses.replace(imp._spec, device=1)
     conn = imp._conn
     backend = _CupyBackend(imp, stream=None)
 
@@ -343,7 +354,8 @@ def test_cupy_backend_wait_default_stream_uses_get_current_stream() -> None:
         waited = backend.wait(conn, 0)
 
     assert waited == 0.0
-    mock_cp.cuda.get_current_stream.assert_called_once_with()
+    # The views live on ImportSpec.device: ask for that device's stream, not the current one.
+    mock_cp.cuda.get_current_stream.assert_called_once_with(1)
     # Pin the resolved stream's .ptr (0xAAAA), not just "called once" -- a bug
     # that threads the wrong pointer (e.g. 0, or self._stream instead of the
     # resolved current stream) would still satisfy a bare assert_called_once().
