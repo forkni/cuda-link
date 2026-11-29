@@ -17,7 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or script error. Lines such as "Extension initialized" and "shm_name changed - reinitializing"
   then showed on the `slot_meta` Script CHOP and on `parexec1`, where a script error stays until
   the DAT's text changes. `_log()` prints to stdout again. Only the one-time "cuda_link not
-  ready" notice uses the `cuda_link.td.extension` logger.
+  ready" notice uses the `cuda_link.td.extension` logger. This reverts the `_log()` part of
+  the 2.3.0 change "`.tox` Textport lines go to the `cuda_link.td.extension` logger".
+
+### Changed
+
+- **C++ TOPs rebuilt at 2.3.1.** The TOP code did not change. The DLLs in the 2.3.1 wheel
+  carry the 2.3.1 stamp, so the `.tox` Info page does not warn "install the same version of
+  both" when a 2.3.1 install runs them. Install them with the wheel, or with
+  `scripts/install_cpp_top.py`.
 
 ### Added
 
