@@ -74,6 +74,26 @@ def test_torch_buffers_build_bfloat16_uses_uint16_view_and_reinterprets(monkeypa
     mock_tensor.view.assert_called_once_with(torch.bfloat16)
 
 
+@pytest.mark.parametrize(("device", "expected"), [(0, "cuda:0"), (1, "cuda:1")], ids=["device0", "device1"])
+def test_torch_buffers_build_pins_the_ipc_device(monkeypatch: pytest.MonkeyPatch, device: int, expected: str) -> None:
+    """A bare device="cuda" is torch's *current* device: with ImportSpec.device=1 and
+    current device 0, torch would copy each frame to cuda:0 instead of viewing it.
+    The views must name the ordinal the IPC handles were opened on."""
+    conn, _, _ = make_fake_ipc_connection(num_slots=2, dev_ptr_style="c_void_p")
+    fmt = Format.from_overrides((2, 2, 4), "uint8")
+    devices: list[object] = []
+
+    def _as_tensor(wrapper: object, device: object) -> MagicMock:  # noqa: ARG001
+        devices.append(device)
+        return MagicMock()
+
+    monkeypatch.setattr(torch, "as_tensor", _as_tensor)
+
+    TorchBuffers.build(conn, fmt, device)
+
+    assert devices == [expected, expected]
+
+
 # ---------------------------------------------------------------------------
 # CupyBuffers.build()
 # ---------------------------------------------------------------------------

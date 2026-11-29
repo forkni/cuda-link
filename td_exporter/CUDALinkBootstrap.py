@@ -75,7 +75,7 @@ from typing import Any
 # The MINIMUM install version for this COMP's TD glue (ADR-0018): an install of the same
 # major at this version or newer activates, unless its __td_glue_min__ is above this value.
 # A newer minor never ships a second copy of a module: every bare name aliases the install.
-MIRROR_VERSION = "2.3.1"
+MIRROR_VERSION = "2.3.2"
 
 logger = logging.getLogger("cuda_link.td.bootstrap")
 

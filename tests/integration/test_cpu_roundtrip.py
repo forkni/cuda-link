@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import time
+import types
 from ctypes import c_void_p
 from multiprocessing.shared_memory import SharedMemory
 
@@ -304,6 +305,156 @@ def test_real_importer_full_path_no_gpu(temp_shm_name: str, shared_memory_cleanu
             # No new export → no new frame.
             r2 = imp.get_frame_numpy()
             assert r2.outcome is ImportOutcome.NO_FRAME
+        finally:
+            imp.close()
+    finally:
+        exp.close()
+
+
+def _fake_cpu_only_torch() -> types.SimpleNamespace:
+    """Stand-in for a ``torch 2.x+cpu`` wheel: importable, but no CUDA.
+
+    as_tensor(device="cuda") raises the same way the real CPU wheel does, so a
+    TorchBuffers.build() that is not gated on torch.cuda.is_available() fails.
+    """
+
+    def _as_tensor(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Torch not compiled with CUDA enabled")
+
+    return types.SimpleNamespace(
+        __version__="2.11.0+cpu",
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        as_tensor=_as_tensor,
+    )
+
+
+def test_cpu_only_torch_does_not_block_connect(
+    temp_shm_name: str, shared_memory_cleanup: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CPU-only torch build must not stop connect(): numpy consumers get frames,
+    get_frame() raises a clear error, and a format change does not rebuild torch views."""
+    monkeypatch.setattr(_imp_mod, "TORCH_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "torch", _fake_cpu_only_torch())
+    monkeypatch.setattr(_imp_mod, "_TORCH_CUDA", None, raising=False)  # drop any cached probe result
+
+    shared_memory_cleanup.append(temp_shm_name)
+    exp, _ = _open_exporter(temp_shm_name)
+    try:
+        _export_frame(exp)
+
+        imp, _ = _open_importer(temp_shm_name)
+        try:
+            assert imp.is_ready()
+            assert imp._torch is None
+
+            r1 = imp.get_frame_numpy()
+            assert r1.outcome is ImportOutcome.NEW_FRAME
+            assert r1.frame is not None
+            assert r1.frame.shape == (8, 8, 4)
+
+            with pytest.raises(RuntimeError, match=r"CUDA build of torch.*2\.11\.0\+cpu"):
+                imp.get_frame()
+            assert imp._torch_backend is None
+
+            new_fmt = dataclasses.replace(imp._format, shape=(4, 4, 4))
+            imp._apply_format_change(new_fmt)
+            assert imp._torch is None
+            assert imp._format.shape == (4, 4, 4)
+        finally:
+            imp.close()
+    finally:
+        exp.close()
+
+
+def _fake_cupy_without_device() -> types.SimpleNamespace:
+    """Stand-in for a cupy wheel that imports but cannot reach a CUDA device
+    (no GPU, or a driver too old for the wheel).
+
+    Every CUDA call raises, so a CupyBuffers.build() that is not gated on a
+    device probe fails inside connect().
+    """
+
+    def _no_device(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("cudaErrorInsufficientDriver: CUDA driver version is insufficient")
+
+    return types.SimpleNamespace(
+        dtype=lambda name: name,
+        cuda=types.SimpleNamespace(
+            runtime=types.SimpleNamespace(getDeviceCount=_no_device),
+            UnownedMemory=_no_device,
+            MemoryPointer=_no_device,
+        ),
+        ndarray=_no_device,
+    )
+
+
+def test_cupy_without_device_does_not_block_connect(
+    temp_shm_name: str, shared_memory_cleanup: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cupy that cannot reach a CUDA device must not stop connect(): numpy
+    consumers get frames, get_frame_cupy() raises a clear error, and a format
+    change does not rebuild CuPy views."""
+    monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "cp", _fake_cupy_without_device())
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", None, raising=False)  # drop any cached probe result
+
+    shared_memory_cleanup.append(temp_shm_name)
+    exp, _ = _open_exporter(temp_shm_name)
+    try:
+        _export_frame(exp)
+
+        imp, _ = _open_importer(temp_shm_name)
+        try:
+            assert imp.is_ready()
+            assert imp._cupy is None
+
+            r1 = imp.get_frame_numpy()
+            assert r1.outcome is ImportOutcome.NEW_FRAME
+            assert r1.frame is not None
+            assert r1.frame.shape == (8, 8, 4)
+
+            with pytest.raises(RuntimeError, match=r"get_frame_cupy\(\) needs cupy to reach a CUDA device"):
+                imp.get_frame_cupy()
+            assert imp._cupy_backend is None
+
+            new_fmt = dataclasses.replace(imp._format, shape=(4, 4, 4))
+            imp._apply_format_change(new_fmt)
+            assert imp._cupy is None
+        finally:
+            imp.close()
+    finally:
+        exp.close()
+
+
+def test_torch_views_are_built_on_the_spec_device(
+    temp_shm_name: str, shared_memory_cleanup: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_connect() and a format change must build the torch views on ImportSpec.device,
+    not on torch's current device (a hidden per-frame copy on a multi-GPU host)."""
+    devices: list[int] = []
+
+    def _spy_build(cls: type, conn: object, fmt: object, device: int = 0) -> object:  # noqa: ARG001
+        devices.append(device)
+        return types.SimpleNamespace(tensors=[None] * 3, wrappers=[])
+
+    fake_torch = types.SimpleNamespace(
+        __version__="2.11.0+cu128", cuda=types.SimpleNamespace(is_available=lambda: True)
+    )
+    monkeypatch.setattr(_imp_mod, "TORCH_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "torch", fake_torch)
+    monkeypatch.setattr(_imp_mod, "_TORCH_CUDA", None, raising=False)
+    monkeypatch.setattr(_imp_mod.TorchBuffers, "build", classmethod(_spy_build))
+
+    shared_memory_cleanup.append(temp_shm_name)
+    exp, _ = _open_exporter(temp_shm_name)
+    try:
+        _export_frame(exp)
+        spec = ImportSpec(shm_name=temp_shm_name, device=1)
+        imp = Importer.open(spec, policy=ImportPolicy.for_testing(), cuda=FakeCUDAAdapter(device=1))
+        try:
+            assert devices == [1]
+            imp._apply_format_change(dataclasses.replace(imp._format, shape=(4, 4, 4)))
+            assert devices == [1, 1]
         finally:
             imp.close()
     finally:

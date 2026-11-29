@@ -189,7 +189,12 @@ def test_get_frame_raises_when_torch_unavailable(monkeypatch: pytest.MonkeyPatch
         imp.get_frame()
 
 
-def test_get_frame_builds_backend_lazily_then_reuses_and_updates_stream() -> None:
+def test_get_frame_builds_backend_lazily_then_reuses_and_updates_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    import cuda_link.importer as _imp_mod
+
+    # Pin "torch with CUDA" so the caching contract holds on CPU-only torch hosts too.
+    monkeypatch.setattr(_imp_mod, "TORCH_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_TORCH_CUDA", (_imp_mod.torch, True))
     imp = make_connected_importer(with_events=False, dev_ptr_style="mock")
     imp._torch = SimpleNamespace(tensors=[object()])
     assert imp._torch_backend is None
@@ -306,6 +311,7 @@ def test_apply_format_change_rebuilds_cupy_buffers_when_present(monkeypatch: pyt
     build = MagicMock(return_value=new_cupy)
     monkeypatch.setattr(CupyBuffers, "build", build)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
     new_fmt = Format.from_overrides((4, 4, 4), "int16")
 
     imp._apply_format_change(new_fmt)
@@ -321,6 +327,7 @@ def test_apply_format_change_drops_cupy_buffers_for_unsupported_dtype(
     views are dropped (None) and the change is logged instead of propagating."""
     imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8", cupy=MagicMock(name="old_cupy"))
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
     new_fmt = Format.from_overrides((4, 4, 4), "bfloat16")
 
     with caplog.at_level(logging.WARNING, logger="cuda_link.importer"):
@@ -344,6 +351,7 @@ def test_apply_format_change_restores_cupy_after_unsupported_dtype(monkeypatch: 
 
     monkeypatch.setattr(CupyBuffers, "build", build)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
 
     imp._apply_format_change(Format.from_overrides((4, 4, 4), "bfloat16"))
     assert imp._cupy is None
