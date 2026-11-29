@@ -302,7 +302,8 @@ def test_notify_library_unavailable_detail_logs_both_bootstrap_and_library_error
     monkeypatch.setattr("builtins.print", lambda *a, **k: printed.append(" ".join(str(x) for x in a)))
 
     ext = ext_module.CUDAIPCExtension(None, host=_degraded_host())
-    caplog.clear()  # drop the "Extension initialized" log line emitted by __init__
+    printed.clear()  # drop the "Extension initialized" line __init__ prints: only the notice is checked
+    caplog.clear()
 
     with caplog.at_level("WARNING", logger="cuda_link.td.extension"):
         ext._notify_library_unavailable()
@@ -403,14 +404,19 @@ def test_glue_too_old_default_text_names_the_install(monkeypatch: object) -> Non
     assert "update this component" in msg
 
 
-def test_log_lines_go_to_the_logger_not_print(monkeypatch: object, caplog: pytest.LogCaptureFixture) -> None:
+def test_routine_log_lines_print_and_never_reach_the_logger(
+    monkeypatch: object, caplog: pytest.LogCaptureFixture
+) -> None:
+    """2.3.1: _log() prints to stdout. A WARNING record goes to stderr with no handler set, and
+    TD shows stderr written during a callback or cook as that operator's warning or script error."""
     printed: list[str] = []
     monkeypatch.setattr("builtins.print", lambda *a, **k: printed.append(" ".join(str(x) for x in a)))
     ext = ext_module.CUDAIPCExtension(None, host=_degraded_host())
-    with caplog.at_level("WARNING", logger="cuda_link.td.extension"):
+    with caplog.at_level("DEBUG", logger="cuda_link.td.extension"):
+        caplog.clear()
         ext._log("hello", force=True)
-    assert any("hello" in r.getMessage() for r in caplog.records)
-    assert printed == []
+    assert any("hello" in line for line in printed)
+    assert caplog.records == []
 
 
 @pytest.mark.parametrize(

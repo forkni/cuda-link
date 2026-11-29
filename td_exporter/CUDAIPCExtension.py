@@ -243,9 +243,11 @@ __all__ = [
     "FLAGS_BFLOAT16",
 ]
 
-#: Textport notices and _log() lines (ADR-0018). A host attaches its own handler to it, or to
-#: the root logger; with no handler at all, Python's last-resort handler writes WARNING records
-#: to stderr, which TouchDesigner shows in the Textport.
+#: The one-time "cuda_link not ready" notice only (ADR-0018). A host attaches its own handler to
+#: it, or to the root logger; with no handler at all, Python's last-resort handler writes WARNING
+#: records to stderr, which TouchDesigner shows in the Textport. Routine _log() lines do not use
+#: it: TD records stderr written during a callback or a cook as that operator's warning or script
+#: error, so "Extension initialized" and similar lines would mark healthy operators.
 _LOGGER = logging.getLogger("cuda_link.td.extension")
 
 #: Optional host-owned Table DAT next to this extension: ``key | text`` Status overrides.
@@ -764,7 +766,7 @@ class CUDAIPCExtension:
     def _log(self, msg: str, force: bool = False) -> None:
         prefix = f"[CUDAIPCExtension:{self._mode}]"
         if force or self._runtime_state.verbose:
-            _LOGGER.warning("%s %s", prefix, msg)
+            print(f"{prefix} {msg}")  # stdout: never marks the cooking operator (see _LOGGER)
 
     # ------------------------------------------------------------------
     # Public API — all delegate to engine
