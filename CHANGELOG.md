@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   torch's current device. On a multi-GPU host with `ImportSpec(device=1)` and current device 0,
   torch copied each frame to `cuda:0` instead of giving a zero-copy view. The views now name
   `cuda:<ImportSpec.device>`.
+- **A CuPy that cannot reach a CUDA device no longer stops `Importer` from connecting.** CuPy
+  imports fine on a host with no GPU, or with a driver too old for the CuPy wheel. The importer
+  built its CuPy views at connect time, and the CUDA error from that build stopped numpy and
+  torch consumers from connecting. The importer now builds the CuPy views only when
+  `cupy.cuda.runtime.getDeviceCount()` is above 0. `get_frame_cupy()` raises a clear
+  `RuntimeError` in that case.
 
 ## [2.3.1] - 2026-11-28
 
