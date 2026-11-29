@@ -165,7 +165,7 @@ def make_importer_open_safe(*, using_fake: bool) -> list[str]:
         importer_module.TORCH_AVAILABLE = False
         notes.append(
             "torch is installed but has no working CUDA — disabled torch zero-copy "
-            "buffers so Importer.open() survives (see examples/README.md)."
+            "buffers (needed only with older cuda-link releases; see examples/README.md)."
         )
     if importer_module.CUPY_AVAILABLE and not cupy_cuda_ready():
         importer_module.CUPY_AVAILABLE = False
