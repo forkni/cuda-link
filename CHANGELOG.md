@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A CPU-only torch no longer stops `Importer` from connecting.** A `torch 2.x+cpu` wheel
+  imports fine, so the importer built its zero-copy torch views at connect time, and
+  `torch.as_tensor(..., device="cuda")` raised. Numpy and CuPy consumers then could not connect.
+  The importer now builds the torch views only when `torch.cuda.is_available()` is True.
+  `get_frame()` raises a clear `RuntimeError` on a torch build without CUDA.
+- **Torch views are built on `ImportSpec.device`.** The views used `device="cuda"`, which is
+  torch's current device. On a multi-GPU host with `ImportSpec(device=1)` and current device 0,
+  torch copied each frame to `cuda:0` instead of giving a zero-copy view. The views now name
+  `cuda:<ImportSpec.device>`.
+
 ## [2.3.1] - 2026-11-28
 
 ### Fixed

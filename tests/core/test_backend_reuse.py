@@ -158,7 +158,7 @@ def test_stream_backend_cached_and_stream_refreshed(
     monkeypatch.setattr(importer_mod, flag, True)
     if flag == "TORCH_AVAILABLE":
         # get_frame() also needs a CUDA torch build; pin the cached probe result.
-        monkeypatch.setattr(importer_mod, "_TORCH_CUDA", True)
+        monkeypatch.setattr(importer_mod, "_TORCH_CUDA", (importer_mod.torch, True))
     else:
         # get_frame_cupy() also needs cupy to reach a device; pin the probe result.
         monkeypatch.setattr(importer_mod, "_CUPY_CUDA", (importer_mod.cp, True))

@@ -426,6 +426,41 @@ def test_cupy_without_device_does_not_block_connect(
         exp.close()
 
 
+def test_torch_views_are_built_on_the_spec_device(
+    temp_shm_name: str, shared_memory_cleanup: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_connect() and a format change must build the torch views on ImportSpec.device,
+    not on torch's current device (a hidden per-frame copy on a multi-GPU host)."""
+    devices: list[int] = []
+
+    def _spy_build(cls: type, conn: object, fmt: object, device: int = 0) -> object:  # noqa: ARG001
+        devices.append(device)
+        return types.SimpleNamespace(tensors=[None] * 3, wrappers=[])
+
+    fake_torch = types.SimpleNamespace(
+        __version__="2.11.0+cu128", cuda=types.SimpleNamespace(is_available=lambda: True)
+    )
+    monkeypatch.setattr(_imp_mod, "TORCH_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "torch", fake_torch)
+    monkeypatch.setattr(_imp_mod, "_TORCH_CUDA", None, raising=False)
+    monkeypatch.setattr(_imp_mod.TorchBuffers, "build", classmethod(_spy_build))
+
+    shared_memory_cleanup.append(temp_shm_name)
+    exp, _ = _open_exporter(temp_shm_name)
+    try:
+        _export_frame(exp)
+        spec = ImportSpec(shm_name=temp_shm_name, device=1)
+        imp = Importer.open(spec, policy=ImportPolicy.for_testing(), cuda=FakeCUDAAdapter(device=1))
+        try:
+            assert devices == [1]
+            imp._apply_format_change(dataclasses.replace(imp._format, shape=(4, 4, 4)))
+            assert devices == [1, 1]
+        finally:
+            imp.close()
+    finally:
+        exp.close()
+
+
 # ---------------------------------------------------------------------------
 # Section B — Producer restart / version change
 # ---------------------------------------------------------------------------
