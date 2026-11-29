@@ -169,7 +169,7 @@ def make_importer_open_safe(*, using_fake: bool) -> list[str]:
         importer_module.CUPY_AVAILABLE = False
         notes.append(
             "cupy is installed but cannot reach a CUDA device — disabled cupy "
-            "zero-copy buffers so Importer.open() survives (see examples/README.md)."
+            "zero-copy buffers (needed only with older cuda-link releases; see examples/README.md)."
         )
     return notes
 
