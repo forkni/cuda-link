@@ -7,7 +7,9 @@ Generated inputs for the code the hand-picked tables cover by example:
 - classify_frame_step: the rules in the FrameStep docstring, each as an invariant, plus invariance
   under shifting both write_idx values by the same amount (the counter wraps at 2^32);
 - GpuFrame: every value in a slot meta field's range is accepted and kept, every value outside it
-  raises ValueError.
+  raises ValueError;
+- running_sender_pid (Phase K3): the sender pid of any complete, open segment, cut to any length,
+  and 0 for a cut segment, a set shutdown flag, any other magic or any invalid slot count.
 
 Expected values come from the documented contracts, not from the code under test. Run under
 ``--hypothesis-profile=ci`` for a derandomized, repeatable verdict (tests/conftest.py).
@@ -23,6 +25,11 @@ from hypothesis import strategies as st
 
 from cuda_link import GpuFrame
 from cuda_link.shm_protocol import (
+    MAGIC_OFFSET,
+    NUM_SLOTS_OFFSET,
+    PROTOCOL_MAGIC,
+    PROTOCOL_MAGIC_V05,
+    SHM_HEADER_SIZE,
     FrameStep,
     SHMLayout,
     SlotMeta,
@@ -30,6 +37,7 @@ from cuda_link.shm_protocol import (
     acquire_slot,
     classify_frame_step,
     publish_frame,
+    running_sender_pid,
 )
 
 U32_LIMIT = 1 << 32
@@ -214,3 +222,67 @@ def test_gpuframe_rejects_every_out_of_range_slot_meta_value(
     value = data.draw(st.one_of(st.integers(max_value=-1), st.integers(min_value=limit)), label=field)
     with pytest.raises(ValueError, match=re.escape(f"GpuFrame.{field} must be in {documented_range}")):
         GpuFrame(ptr=0, size=4, **{field: value})
+
+
+# ---------------------------------------------------------------------------
+# running_sender_pid (second-sender check)
+# ---------------------------------------------------------------------------
+
+
+@st.composite
+def _sender_segments(draw: st.DrawFn) -> tuple[bytearray, int, int, int]:
+    """A segment image as a sender leaves it, cut to any length: (image, pid, shutdown flag, offset)."""
+    layout = SHMLayout(draw(st.integers(min_value=1, max_value=MAX_NUM_SLOTS), label="num_slots"))
+    pid = draw(u32, label="sender_pid")
+    image = layout.build_buffer(sender_pid=pid)
+    # 0 (open) and 1 (what set_shutdown writes) are the values a real sender leaves.
+    shutdown = draw(st.one_of(st.sampled_from([0, 1]), st.integers(min_value=0, max_value=255)), label="shutdown_flag")
+    image[layout.shutdown_offset] = shutdown
+    # The cut points next to the header end and the shutdown flag are where an off-by-one lives;
+    # a uniform draw over a few hundred bytes would rarely land on them.
+    edges = [SHM_HEADER_SIZE - 1, SHM_HEADER_SIZE, layout.shutdown_offset, layout.shutdown_offset + 1]
+    size = draw(
+        st.one_of(st.sampled_from(edges), st.integers(min_value=0, max_value=len(image))),
+        label="size",
+    )
+    return image[:size], pid, shutdown, layout.shutdown_offset
+
+
+@given(segment=_sender_segments())
+def test_running_sender_pid_names_the_sender_only_of_a_complete_open_segment(
+    segment: tuple[bytearray, int, int, int],
+) -> None:
+    """The docstring's contract: the pid, or 0 for a segment too short to hold its shutdown flag,
+    one whose sender set that flag, and one with no sender pid."""
+    image, pid, shutdown, shutdown_offset = segment
+    holds_flag = len(image) > shutdown_offset
+    expected = pid if holds_flag and shutdown == 0 else 0
+
+    assert running_sender_pid(memoryview(image)) == expected
+
+
+@given(
+    num_slots=st.one_of(st.just(0), st.integers(min_value=MAX_NUM_SLOTS + 1, max_value=U32_LIMIT - 1)),
+    pid=st.integers(min_value=1, max_value=U32_LIMIT - 1),
+)
+def test_running_sender_pid_is_zero_for_any_invalid_slot_count(num_slots: int, pid: int) -> None:
+    image = SHMLayout(2).build_buffer(sender_pid=pid)
+    image[NUM_SLOTS_OFFSET : NUM_SLOTS_OFFSET + 4] = num_slots.to_bytes(4, "little")
+
+    assert running_sender_pid(memoryview(image)) == 0
+
+
+# The neighbours on both sides of the v0.6 magic and the v0.5 magic, then any other u32.
+_other_magics = st.one_of(
+    st.sampled_from([0, PROTOCOL_MAGIC - 1, PROTOCOL_MAGIC + 1, PROTOCOL_MAGIC_V05, U32_LIMIT - 1]),
+    u32.filter(lambda m: m != PROTOCOL_MAGIC),
+)
+
+
+@given(magic=_other_magics, pid=st.integers(min_value=1, max_value=U32_LIMIT - 1))
+def test_running_sender_pid_is_zero_for_any_other_magic(magic: int, pid: int) -> None:
+    """A segment of another protocol names no sender, even with a valid layout behind the magic."""
+    image = SHMLayout(2).build_buffer(sender_pid=pid)
+    image[MAGIC_OFFSET : MAGIC_OFFSET + 4] = magic.to_bytes(4, "little")
+
+    assert running_sender_pid(memoryview(image)) == 0
