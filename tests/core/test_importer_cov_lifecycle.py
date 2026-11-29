@@ -189,7 +189,12 @@ def test_get_frame_raises_when_torch_unavailable(monkeypatch: pytest.MonkeyPatch
         imp.get_frame()
 
 
-def test_get_frame_builds_backend_lazily_then_reuses_and_updates_stream() -> None:
+def test_get_frame_builds_backend_lazily_then_reuses_and_updates_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    import cuda_link.importer as _imp_mod
+
+    # Pin "torch with CUDA" so the caching contract holds on CPU-only torch hosts too.
+    monkeypatch.setattr(_imp_mod, "TORCH_AVAILABLE", True)
+    monkeypatch.setattr(_imp_mod, "_TORCH_CUDA", (_imp_mod.torch, True))
     imp = make_connected_importer(with_events=False, dev_ptr_style="mock")
     imp._torch = SimpleNamespace(tensors=[object()])
     assert imp._torch_backend is None

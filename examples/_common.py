@@ -137,8 +137,12 @@ def make_importer_open_safe(*, using_fake: bool) -> list[str]:
 
       * FakeCUDAAdapter: the IPC "pointers" are fabricated integers; wrapping
         them in a real torch/cupy GPU array is undefined behaviour.
-      * A CPU-only torch (or broken cupy) install: ``device="cuda"`` raises
+      * A cupy install that cannot reach a CUDA device: the view build raises
         even though your intent was the numpy path.
+
+    A CPU-only torch no longer needs this: the importer gates its torch views
+    on torch.cuda.is_available(). The torch check below stays harmless and
+    keeps these examples working with older cuda-link releases.
 
     The fix mirrors tests/integration/test_cpu_roundtrip.py: flip the importer
     module's TORCH_AVAILABLE / CUPY_AVAILABLE flags to False *before* open().
@@ -161,7 +165,7 @@ def make_importer_open_safe(*, using_fake: bool) -> list[str]:
         importer_module.TORCH_AVAILABLE = False
         notes.append(
             "torch is installed but has no working CUDA — disabled torch zero-copy "
-            "buffers so Importer.open() survives (see examples/README.md)."
+            "buffers (needed only with older cuda-link releases; see examples/README.md)."
         )
     if importer_module.CUPY_AVAILABLE and not cupy_cuda_ready():
         importer_module.CUPY_AVAILABLE = False

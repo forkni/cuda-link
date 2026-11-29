@@ -90,12 +90,14 @@ on you — two producers on one name corrupt each other's ring.
 This is the one real landmine. `Importer.open()` **eagerly** builds per-slot
 zero-copy torch/cupy GPU views whenever those packages are merely *importable* —
 it calls `torch.as_tensor(wrapper, device="cuda")` regardless of which adapter
-you passed or which `get_frame*()` method you intend to call. Two setups break:
+you passed or which `get_frame*()` method you intend to call. The setups that break:
 
-- **CPU-only torch installed** → `device="cuda"` raises, even though your code
-  never touches torch.
 - **`FakeCUDAAdapter`** → the fake's fabricated IPC "pointers" must never reach
   real torch/cupy.
+- **CuPy installed but unable to reach a CUDA device** → the CuPy view build raises.
+
+A CPU-only torch (`torch.cuda.is_available()` is False) no longer breaks
+`open()`: the importer skips the torch views, and only `get_frame()` raises.
 
 Fix: flip the importer module's availability flags **before** `open()`, in
 *every process* that opens an Importer (module state doesn't cross a spawn):

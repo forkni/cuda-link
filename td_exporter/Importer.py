@@ -10,7 +10,8 @@ typed to the backend (torch.Tensor, np.ndarray, cp.ndarray).
 Value objects (moved from cuda_ipc_importer.py, interface unchanged):
     Format          — parsed frame geometry + dtype; from_shm / from_overrides.
     IPCConnection   — live CUDA IPC connection (SHM handle, per-slot ptrs + events).
-    TorchBuffers    — per-slot zero-copy torch.Tensor views (built eagerly).
+    TorchBuffers    — per-slot zero-copy torch.Tensor views (built eagerly when
+                      torch has CUDA; skipped for a CPU-only torch build).
     CupyBuffers     — per-slot zero-copy CuPy array views (built eagerly).
     NumpyBuffers    — pinned host buffer + D2H streams (built lazily).
 """
@@ -180,6 +181,30 @@ try:
 except ImportError:
     torch = None  # type: ignore[assignment]
     TORCH_AVAILABLE = False
+
+# Cached (torch module, usable) pair; keyed on the module so a swapped-in torch re-probes.
+_TORCH_CUDA: tuple[object, bool] | None = None
+
+
+def _torch_cuda_usable() -> bool:
+    """Return True when torch is importable AND it is a CUDA build with a device.
+
+    A CPU-only torch wheel (e.g. ``torch 2.x+cpu``) imports fine, so
+    TORCH_AVAILABLE alone is not enough: ``torch.as_tensor(..., device="cuda")``
+    raises on it, which would fail connect() for numpy/CuPy consumers too.
+    """
+    global _TORCH_CUDA
+    if not TORCH_AVAILABLE:
+        return False
+    if _TORCH_CUDA is None or _TORCH_CUDA[0] is not torch:
+        try:
+            usable = bool(torch.cuda.is_available())
+        except Exception as e:  # broken/partial torch install: treat as no CUDA
+            logger.warning("torch.cuda.is_available() raised; torch views disabled: %s", e)
+            usable = False
+        _TORCH_CUDA = (torch, usable)
+    return _TORCH_CUDA[1]
+
 
 try:
     import numpy as np
@@ -399,8 +424,12 @@ class TorchBuffers:
     wrappers: list  # GC keep-alive refs for __cuda_array_interface__ wrappers
 
     @classmethod
-    def build(cls, conn: IPCConnection, fmt: Format) -> TorchBuffers:
+    def build(cls, conn: IPCConnection, fmt: Format, device: int = 0) -> TorchBuffers:
         """Create one zero-copy tensor view per slot via __cuda_array_interface__.
+
+        device: the CUDA ordinal the IPC handles were opened on (ImportSpec.device).
+        A bare device="cuda" means torch's *current* device, so on a multi-GPU host
+        with device != current, torch would copy every frame to the wrong GPU.
 
         bfloat16: the CAI protocol has no bfloat16 typestr, so we use a uint16
         backing view ("<u2") and reinterpret with tensor.view(torch.bfloat16).
@@ -427,7 +456,7 @@ class TorchBuffers:
             }
 
             wrapper = CUDAArrayWrapper(cuda_array_interface)
-            tensor = torch.as_tensor(wrapper, device="cuda")
+            tensor = torch.as_tensor(wrapper, device=f"cuda:{device}")
             if fmt.dtype_str == "bfloat16":
                 tensor = tensor.view(torch.bfloat16)
             wrappers.append(wrapper)
@@ -993,7 +1022,9 @@ class _TorchBackend:
 
             if torch.cuda.is_available():
                 if self._gpu_wait_cs is None:
-                    self._gpu_wait_cs = torch.cuda.current_stream().cuda_stream
+                    # The views live on ImportSpec.device; a bare current_stream() is the
+                    # current device's stream, which would not order work on the views.
+                    self._gpu_wait_cs = torch.cuda.current_stream(self._imp._spec.device).cuda_stream
                 cs = self._gpu_wait_cs
                 if evt:
                     conn.cuda.stream_wait_event(cs, evt, 0)
@@ -1120,7 +1151,8 @@ class _CupyBackend:
             return self._imp._wait_for_slot(read_slot)
         stream = self._stream
         if stream is None:
-            stream = cp.cuda.get_current_stream()
+            # The views live on ImportSpec.device, not necessarily the current device.
+            stream = cp.cuda.get_current_stream(self._imp._spec.device)
         elif not isinstance(stream, cp.cuda.Stream):
             cuda_stream_ptr = self._imp._resolve_stream(stream)
             stream = cp.cuda.ExternalStream(cuda_stream_ptr)
@@ -1375,7 +1407,8 @@ class Importer:
         try:
             fmt, provisional = self._resolve_format(shm, num_slots)
             conn = self._open_ipc_slots(shm, num_slots, ipc_version, fmt)
-            torch_bufs = TorchBuffers.build(conn, fmt) if TORCH_AVAILABLE else None
+            # CPU-only torch: skip the views; get_frame() raises, numpy/CuPy still work.
+            torch_bufs = TorchBuffers.build(conn, fmt, self._spec.device) if _torch_cuda_usable() else None
             cupy_bufs = _build_cupy_views(conn, fmt)
         except BaseException:
             # shm is still ours here — _open_ipc_slots only rolls back the
@@ -1995,6 +2028,11 @@ class Importer:
             ImportResult[torch.Tensor] with outcome NEW_FRAME, NO_FRAME,
             SHUTDOWN, RECONNECTING, or TIMEOUT.
 
+        Raises:
+            RuntimeError: torch is not installed, or torch has no usable CUDA
+                (a CPU-only wheel, no CUDA device, or a failed CUDA probe).
+                Use get_frame_numpy() or get_frame_cupy() in those cases.
+
         Frame lifetime:
             The tensor is a view of one slot of the producer's ring buffer, not a
             copy. The producer starts to write that slot again during its
@@ -2009,6 +2047,12 @@ class Importer:
         """
         if not TORCH_AVAILABLE:
             raise RuntimeError("torch is required for get_frame(). Use get_frame_numpy() instead.")
+        if not _torch_cuda_usable():
+            raise RuntimeError(
+                f"get_frame() needs a CUDA build of torch, but torch {getattr(torch, '__version__', '?')} "
+                "has no usable CUDA (CPU-only wheel, no CUDA device, or a failed CUDA probe). "
+                "Install a CUDA torch build, or use get_frame_numpy() / get_frame_cupy() instead."
+            )
         if self._torch_backend is None:
             self._torch_backend = _TorchBackend(self, stream)
         else:
@@ -2107,8 +2151,9 @@ class Importer:
                 self._numpy = None
 
         self._format = new_fmt
+        # Gated on the views _connect() built: None for a CPU-only torch build.
         if self._torch is not None:
-            self._torch = TorchBuffers.build(self._conn, new_fmt)
+            self._torch = TorchBuffers.build(self._conn, new_fmt, self._spec.device)
         # The old arrays wrap the previous dev_ptrs (unmapped after a reinitialize)
         # and the previous geometry — rebuild them like the torch views above. Gated
         # on CuPy, not on self._cupy, so views dropped for an unsupported dtype come
