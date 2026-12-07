@@ -250,6 +250,8 @@ cpp_top/build_ninja/
 cpp_top/build_msvc/
 # Core-only tree from the core-only preset (protocol core + topcore_tests)
 cpp_top/build_core/
+# PTX-only resize_convert_tests tree from scripts/gpu_gate.ps1 (forced-JIT run)
+cpp_top/build_gpu_jit/
 
 # CUDA_Link_Example numbered snapshots (auto-created and moved to Backup/ by TD on save)
 # Only CUDA_Link_Example.toe (unnumbered main file) is always tracked.
