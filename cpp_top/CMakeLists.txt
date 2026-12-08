@@ -99,7 +99,7 @@ set(TD_VENDOR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/td/2025")
 
 # CUDA language for the Common page resize/convert kernel (resize_convert.cu), from the same
 # toolkit as CUDA::cudart. Real SASS for Pascal..Ada (and Blackwell from CUDA 12.8, the first
-# toolkit with sm_120), plus PTX of the newest one for later GPUs. CI uses CUDA 12.6.
+# toolkit with sm_120), plus PTX of the newest one for later GPUs. CI and release use CUDA 12.8.0.
 if(NOT DEFINED CMAKE_CUDA_COMPILER)
     set(CMAKE_CUDA_COMPILER "${CUDAToolkit_NVCC_EXECUTABLE}")
 endif()

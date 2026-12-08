@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or a commit GitHub doesn't have. Nothing in CI requires the status yet; TESTING_GUIDE.md
   "GPU gate" shows the optional merge and release checks.
 
+### Changed
+
+- **CI and release build the Custom TOP DLLs with CUDA 12.8.0 (was 12.6.2).** The next release adds
+  native code for RTX 50xx (sm_120). With 12.6.2 those GPUs compiled the kernel from compute_89
+  PTX at run time.
+
 ## [2.3.2] - 2026-11-28
 
 ### Fixed
