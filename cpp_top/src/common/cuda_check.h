@@ -45,7 +45,7 @@ inline bool isStickyCudaError(cudaError_t status) {
         case cudaErrorUnknown:             // 999
             return true;
         // Same "inconsistent state" text in the CUDA 12.8 driver_types.h. Numbers, not names:
-        // CI builds with CUDA 12.6, whose headers may not have every name.
+        // a CUDA 12.x toolkit older than 12.8 may not have every name.
         case static_cast<cudaError_t>(226): // cudaErrorContained
         case static_cast<cudaError_t>(721): // cudaErrorTensorMemoryLeak
         case static_cast<cudaError_t>(911): // cudaErrorExternalDevice
