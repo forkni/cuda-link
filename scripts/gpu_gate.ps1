@@ -262,7 +262,8 @@ print(json.dumps(info))
     }
     $py = ($probeOut | Select-Object -Last 1) | ConvertFrom-Json
     $pkgPath = [IO.Path]::GetFullPath($py.path)
-    $rootPath = [IO.Path]::GetFullPath($root)
+    # With the trailing separator, a sibling folder such as <root>-wt does not match.
+    $rootPath = [IO.Path]::GetFullPath($root).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
     if (-not $pkgPath.StartsWith($rootPath, [StringComparison]::OrdinalIgnoreCase)) {
         Fail "preflight" "The venv imports cuda_link from $pkgPath, not this checkout. Reinstall it editable here (uv pip install -e .)."
     }
@@ -278,6 +279,14 @@ print(json.dumps(info))
     $info.cudart = $py.cudart
     $info.torch = $py.torch
     Step "cuda_link $($py.cuda_link) from this checkout, cudart $($py.cudart), torch $($py.torch), native waiter built"
+
+    # Build tools are checked here, so a missing tool posts nothing on the commit.
+    if (-not $SkipKernel) {
+        Import-MsvcEnvironment
+        # Checked after the MSVC environment loads: VS 2022 ships its own cmake and ninja.
+        $missing = @(@("cmake", "ctest", "ninja") | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
+        if ($missing.Count -gt 0) { Fail "preflight" "Not on PATH: $($missing -join ', ')." }
+    }
 
     $stamp = Get-Date -Format "yyyy-MM-dd_HHmmss"
     $outDir = Join-Path $root "benchmarks\results\gpu_gate\$stamp"   # benchmarks/ is gitignored
@@ -313,10 +322,6 @@ print(json.dumps(info))
     # ---------------------------------------------------------------- kernel
     $nvcc = "skipped"
     if (-not $SkipKernel) {
-        Import-MsvcEnvironment
-        # Checked after the MSVC environment loads: VS 2022 ships its own cmake and ninja.
-        $missing = @(@("cmake", "ctest", "ninja") | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
-        if ($missing.Count -gt 0) { Fail "kernel" "Not on PATH: $($missing -join ', ')." }
         $tkArg = @()
         if ($CudaToolkitRoot) { $tkArg = @("-DCUDAToolkit_ROOT=$CudaToolkitRoot") }
 

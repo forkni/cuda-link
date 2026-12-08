@@ -71,7 +71,7 @@ What it checks, in order. Any failure stops the run with a non-zero exit:
 
 | Stage | Pass condition |
 |-------|----------------|
-| Preflight | Clean tree; GitHub has HEAD; `nvidia-smi` shows a GPU named `RTX 4090` with compute 8.9 (with more than one GPU, `CUDA_VISIBLE_DEVICES` must be set); the venv imports *this checkout's* `cuda_link`, its `_native_waiter`, and a torch that sees the 4090 |
+| Preflight | Clean tree; GitHub has HEAD; `nvidia-smi` shows a GPU named `RTX 4090` with compute 8.9 (with more than one GPU, `CUDA_VISIBLE_DEVICES` must be set); the venv imports *this checkout's* `cuda_link`, its `_native_waiter`, and a torch that sees the 4090; the VS 2022 C++ tools, `cmake`, `ctest` and `ninja` are available (not checked with `-SkipKernel`) |
 | pytest | `uv run --no-sync pytest tests/ -m "requires_cuda or requires_native"` exits 0 with **0 skipped**. These tests skip quietly when CUDA or the native waiter is missing, so a skip counts as a failure |
 | C++ | In `cpp_top/`: `cmake --fresh --preset ninja-tooling -B build_gpu_gate`, build, `ctest`. The toolkit is the one that `cpp_top/CMakeLists.txt` selects (v12.8, the release version). Use `-CudaToolkitRoot` to override. Your own `build/` is not touched |
 | Kernel | `resize_convert_tests.exe` exits 0 on the native `sm_89` SASS. Exit 77 (no CUDA device, which CTest counts as a skip) fails the gate |
@@ -98,7 +98,7 @@ gate. Keep that token out of the repo and out of shell profiles that are synced 
 Nothing in CI reads `gpu/4090` yet. Two places can, as separate changes:
 
 1. **Before the dev to master merge.** In `merge-development-to-master.yml`, add `statuses: read`
-   to the job's `permissions` and this step before "Perform merge":
+   to the job's `permissions` and this step before "Create backup tag":
 
    ```yaml
          - name: Require gpu/4090 on development HEAD
