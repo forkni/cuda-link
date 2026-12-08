@@ -123,9 +123,11 @@ def test_pipelined_priming_issues_async_copy_to_back() -> None:
     backend.materialize(conn, 0)
 
     # The copy should have been issued to the back buffer (buf_b)
-    call_args = nb.cuda.memcpy_async.call_args
-    assert call_args is not None, "memcpy_async must be called during priming"
-    assert call_args.kwargs.get("dst", call_args.args[0] if call_args.args else None) is not None
+    nb.cuda.memcpy_async.assert_called_once()
+    kwargs = nb.cuda.memcpy_async.call_args.kwargs
+    assert kwargs["dst"].value == buf_b.ctypes.data, "the priming copy must go to the back buffer"
+    assert kwargs["src"].value == 0x1000  # the slot's device pointer
+    assert kwargs["count"] == buf_b.nbytes
 
 
 def test_pipelined_priming_rotates_front_back() -> None:

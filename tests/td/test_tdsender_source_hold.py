@@ -11,7 +11,8 @@ TD 2025.33230, 2026-11-23). So:
 - Async export (CUDALINK_EXPORT_SYNC=0): the ref is held until Exporter.slot_copy_done() says
   the queued copy has completed, with one entry per ring slot as the cap.
 
-GPU-free harness: Exporter.open is patched to a fake that records the calls.
+GPU-free harness: Exporter.open is patched to a fake that records the calls, and the retry of a
+stopped Sender runs on a fake clock: no test depends on how fast it runs.
 """
 
 from __future__ import annotations
@@ -118,7 +119,20 @@ class _OwnerTOP(FakeTOPHandle):
         return cm
 
 
-def _setup(export_sync: bool | None) -> tuple[TDSenderEngine, _OwnerTOP]:
+class _Clock:
+    """Monotonic seconds that move only when a test calls advance()."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float = TDSender._HOLD_RETRY_S) -> None:
+        self.now += seconds
+
+
+def _setup(export_sync: bool | None, clock: _Clock | None = None) -> tuple[TDSenderEngine, _OwnerTOP]:
     top = _OwnerTOP(
         pixel_format="32-bit float (RGBA)",
         pixel_format_name="rgba32float",
@@ -138,6 +152,7 @@ def _setup(export_sync: bool | None) -> tuple[TDSenderEngine, _OwnerTOP]:
         device=0,
         shm_name=f"test_hold_{uuid.uuid4().hex[:8]}",
         verbose=False,
+        clock=clock or _Clock(),
     )
     assert engine.export_frame() is False  # lazy-init probe opens the fake Exporter
     return engine, top
@@ -188,9 +203,9 @@ def test_async_release_is_in_order(fake_exporter_open: None) -> None:
     assert engine.export_frame() is True  # slot 1
 
     engine._exporter.pending.discard(1)  # only the later one reports done
-    engine._release_done_sources()
+    assert engine.export_frame() is True  # slot 2: the release before it stops at slot 0
 
-    assert [slot for slot, _ in engine._held_sources] == [0, 1]
+    assert [slot for slot, _ in engine._held_sources] == [0, 1, 2]
 
 
 def test_async_export_drains_at_the_cap(fake_exporter_open: None) -> None:
@@ -300,7 +315,8 @@ def test_check_error_that_clears_costs_no_frame(fake_exporter_open: None) -> Non
 def test_check_error_that_stays_stops_the_sender_with_the_owners_held(fake_exporter_open: None) -> None:
     """export_frame() must not raise into the cook callback: it logs and sets the error
     status one time, keeps the blocks held and returns False."""
-    engine, top = _setup(export_sync=False)
+    clock = _Clock()
+    engine, top = _setup(export_sync=False, clock=clock)
     logs: list[str] = []
     engine._log = lambda msg, force=False: logs.append(msg)
     first = len(top.owner_refs)
@@ -309,6 +325,7 @@ def test_check_error_that_stays_stops_the_sender_with_the_owners_held(fake_expor
     engine._exporter.recover_code = 2  # out of memory: not permanent
 
     assert engine.export_frame() is False
+    clock.advance(TDSender._HOLD_RETRY_S * 0.99)
     assert engine.export_frame() is False  # inside the retry interval: no CUDA call
 
     assert engine._exporter.recover_calls == 1
@@ -319,7 +336,8 @@ def test_check_error_that_stays_stops_the_sender_with_the_owners_held(fake_expor
 
 
 def test_stopped_sender_recovers_alone_when_the_error_clears(fake_exporter_open: None) -> None:
-    engine, top = _setup(export_sync=False)
+    clock = _Clock()
+    engine, top = _setup(export_sync=False, clock=clock)
     first = len(top.owner_refs)
     assert engine.export_frame() is True
     _check_raises(engine)
@@ -327,12 +345,12 @@ def test_stopped_sender_recovers_alone_when_the_error_clears(fake_exporter_open:
     assert engine.export_frame() is False
     del engine._exporter.slot_copy_done  # the check works again
 
-    engine._hold_next_try = 0.0  # the retry interval has passed
+    clock.advance()  # the retry interval has passed
     assert engine.export_frame() is False, "The error is still latched: stay stopped."
     assert engine._exporter.recover_calls == 2
 
     engine._exporter.recover_code = 0  # memory is free again
-    engine._hold_next_try = 0.0
+    clock.advance()
     assert engine.export_frame() is True
 
     assert engine._hold_fault_code is None
@@ -341,13 +359,14 @@ def test_stopped_sender_recovers_alone_when_the_error_clears(fake_exporter_open:
 
 def test_permanent_error_is_not_tried_again(fake_exporter_open: None) -> None:
     """719 is one of the codes that the CUDA header marks 'the process must be relaunched'."""
-    engine, _top = _setup(export_sync=False)
+    clock = _Clock()
+    engine, _top = _setup(export_sync=False, clock=clock)
     assert engine.export_frame() is True
     _check_raises(engine)
     engine._exporter.recover_code = 719
 
     assert engine.export_frame() is False
-    assert engine._hold_next_try == float("inf")
+    clock.advance(1e9)  # any wait: a permanent error is not tried again
     assert [engine.export_frame() for _ in range(5)] == [False] * 5
 
     assert engine._exporter.recover_calls == 1
@@ -390,7 +409,6 @@ def test_reopen_without_proof_keeps_the_owners(fake_exporter_open: None) -> None
     first = len(top.owner_refs)
     assert engine.export_frame() is True  # slot 0, copy queued
     old = engine._exporter
-    engine._release_done_sources = lambda: None  # go straight to the reopen
     old.recover_code = 719
 
     top._pixel_format = "8-bit fixed (RGBA)"
@@ -431,12 +449,14 @@ def test_async_failed_export_recovers_before_the_release(fake_exporter_open: Non
 
 
 def test_async_failed_export_keeps_the_owner_when_the_error_stays(fake_exporter_open: None) -> None:
-    engine, top = _setup(export_sync=False)
+    clock = _Clock()
+    engine, top = _setup(export_sync=False, clock=clock)
     first = len(top.owner_refs)
     engine._exporter.export = lambda frame: FrameOutcome.FAILED
     engine._exporter.recover_code = 719
 
     assert engine.export_frame() is False
+    clock.advance(1e9)
     assert engine.export_frame() is False  # stopped: no new cudaMemory() call
 
     assert len(top.owner_refs) == first + 1
@@ -463,13 +483,15 @@ def test_blocking_failed_export_consumes_the_latched_error(fake_exporter_open: N
 
 
 def test_blocking_error_that_stays_stops_then_recovers_alone(fake_exporter_open: None) -> None:
-    engine, top = _setup(export_sync=None)
+    clock = _Clock()
+    engine, top = _setup(export_sync=None, clock=clock)
     real_export = engine._exporter.export
     engine._exporter.export = lambda frame: FrameOutcome.FAILED
     engine._exporter.recover_code = 2
 
     assert engine.export_frame() is False
     calls = len(top.owner_refs)
+    clock.advance(TDSender._HOLD_RETRY_S * 0.99)
     assert engine.export_frame() is False  # stopped, and the next attempt is one second away
 
     assert len(top.owner_refs) == calls, "A stopped Sender makes no cudaMemory() call."
@@ -479,18 +501,19 @@ def test_blocking_error_that_stays_stops_then_recovers_alone(fake_exporter_open:
 
     engine._exporter.export = real_export
     engine._exporter.recover_code = 0
-    engine._hold_next_try = 0.0
+    clock.advance()
     assert engine.export_frame() is True
     assert engine._hold_fault_code is None
 
 
 def test_blocking_permanent_error_is_not_tried_again(fake_exporter_open: None) -> None:
-    engine, _top = _setup(export_sync=None)
+    clock = _Clock()
+    engine, _top = _setup(export_sync=None, clock=clock)
     engine._exporter.export = lambda frame: FrameOutcome.FAILED
     engine._exporter.recover_code = 719
 
     assert engine.export_frame() is False
-    assert engine._hold_next_try == float("inf"), "No next attempt: not only the one-second wait."
+    clock.advance(1e9)  # no next attempt: not only the one-second wait
     assert [engine.export_frame() for _ in range(4)] == [False] * 4
 
     assert engine._exporter.recover_calls == 1
@@ -500,12 +523,13 @@ def test_blocking_permanent_error_is_not_tried_again(fake_exporter_open: None) -
 
 def test_blocking_one_stream_restart_per_fault(fake_exporter_open: None) -> None:
     """The new stream gets the fault before it publishes a frame: no second restart."""
-    engine, _top = _setup(export_sync=None)
+    clock = _Clock()
+    engine, _top = _setup(export_sync=None, clock=clock)
     old = engine._exporter
     old.export = lambda frame: FrameOutcome.FAILED
     old.recover_code = 400
     for _ in range(TDSender._HOLD_RESTART_AFTER):
-        engine._hold_next_try = 0.0
+        clock.advance()
         assert engine.export_frame() is False
     assert engine._exporter is None
     assert engine.export_frame() is False  # lazy init opens the new Exporter
@@ -514,7 +538,7 @@ def test_blocking_one_stream_restart_per_fault(fake_exporter_open: None) -> None
     new.recover_code = 400
 
     for _ in range(TDSender._HOLD_RESTART_AFTER + 3):
-        engine._hold_next_try = 0.0
+        clock.advance()
         assert engine.export_frame() is False
 
     assert engine._exporter is new and not new.closed
@@ -522,13 +546,14 @@ def test_blocking_one_stream_restart_per_fault(fake_exporter_open: None) -> None
 
 
 def test_blocking_error_that_stays_restarts_the_stream(fake_exporter_open: None) -> None:
-    engine, _top = _setup(export_sync=None)
+    clock = _Clock()
+    engine, _top = _setup(export_sync=None, clock=clock)
     old = engine._exporter
     old.export = lambda frame: FrameOutcome.FAILED
     old.recover_code = 400
 
     for _ in range(TDSender._HOLD_RESTART_AFTER):
-        engine._hold_next_try = 0.0
+        clock.advance()
         assert engine.export_frame() is False
 
     assert old.closed and engine._exporter is None
@@ -541,24 +566,25 @@ def test_blocking_error_that_stays_restarts_the_stream(fake_exporter_open: None)
     assert engine._stream_restarted is False
 
 
-def _fault_until_restart(engine: TDSenderEngine, code: int = 400) -> _FakeExporter:
+def _fault_until_restart(engine: TDSenderEngine, clock: _Clock, code: int = 400) -> _FakeExporter:
     """Stop the Sender on an error that stays, then run attempts until the stream restart."""
     assert engine.export_frame() is True  # slot 0 held
     old = engine._exporter
     _check_raises(engine)
     old.recover_code = code
     for _ in range(TDSender._HOLD_RESTART_AFTER):
-        engine._hold_next_try = 0.0
+        clock.advance()
         assert engine.export_frame() is False
     return old
 
 
 def test_error_that_stays_restarts_the_stream_after_the_attempt_limit(fake_exporter_open: None) -> None:
     """400 (a handle that is not valid) never clears on the same stream. A new stream fixes it."""
-    engine, top = _setup(export_sync=False)
+    clock = _Clock()
+    engine, top = _setup(export_sync=False, clock=clock)
     first = len(top.owner_refs)
 
-    old = _fault_until_restart(engine)
+    old = _fault_until_restart(engine, clock)
 
     assert old.closed and engine._exporter is None
     assert old.recover_calls == TDSender._HOLD_RESTART_AFTER + 1, "Each attempt, and one before the close."
@@ -574,15 +600,16 @@ def test_error_that_stays_restarts_the_stream_after_the_attempt_limit(fake_expor
 
 def test_one_stream_restart_per_fault(fake_exporter_open: None) -> None:
     """The new stream gets the fault before it publishes a frame: no second restart."""
-    engine, _top = _setup(export_sync=False)
-    _fault_until_restart(engine)
+    clock = _Clock()
+    engine, _top = _setup(export_sync=False, clock=clock)
+    _fault_until_restart(engine, clock)
     assert engine.export_frame() is False  # lazy init
     new = engine._exporter
     new.export = lambda frame: FrameOutcome.FAILED
     new.recover_code = 400
 
     for _ in range(TDSender._HOLD_RESTART_AFTER + 3):
-        engine._hold_next_try = 0.0
+        clock.advance()
         assert engine.export_frame() is False
 
     assert engine._exporter is new and not new.closed
@@ -592,8 +619,9 @@ def test_one_stream_restart_per_fault(fake_exporter_open: None) -> None:
 def test_stream_restart_that_cannot_open_stops_until_cleanup(
     fake_exporter_open: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    engine, _top = _setup(export_sync=False)
-    _fault_until_restart(engine)
+    clock = _Clock()
+    engine, _top = _setup(export_sync=False, clock=clock)
+    _fault_until_restart(engine, clock)
     opens: list[int] = []
 
     def failing_open(spec, *, policy=None, cuda=None, barrier=None):

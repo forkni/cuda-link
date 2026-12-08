@@ -29,7 +29,6 @@ def _verbs() -> list[str]:
     ids=["sender", "receiver", "null"],
 )
 def test_every_engine_has_every_verb(engine: type) -> None:
-    assert len(_verbs()) == 16
     missing = [name for name in _verbs() if not callable(getattr(engine, name, None))]
     assert missing == []
 

@@ -54,10 +54,13 @@ def test_layout_magic_version_roundtrip() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_open_or_create_creates_on_missing() -> None:
+def test_open_or_create_creates_on_missing(isolated_barrier_shm: str) -> None:
     shm = open_or_create(create=True)
-    assert shm is not None
-    shm.close()
+    try:
+        assert shm.name.lstrip("/") == isolated_barrier_shm
+        assert shm.size >= SHM_SIZE
+    finally:
+        shm.close()
 
 
 def test_open_or_create_opens_existing() -> None:
@@ -65,8 +68,10 @@ def test_open_or_create_opens_existing() -> None:
     shm1 = open_or_create(create=True)
     try:
         shm2 = open_or_create(create=False)
-        assert shm2 is not None
-        shm2.close()
+        try:
+            assert shm2.name == shm1.name
+        finally:
+            shm2.close()
     finally:
         shm1.close()
 

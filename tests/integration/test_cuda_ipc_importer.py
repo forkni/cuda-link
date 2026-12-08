@@ -55,22 +55,6 @@ def test_connect_idempotent() -> None:
     assert imp._initialized == connected_state
 
 
-def test_torch_available_check() -> None:
-    """Test torch availability detection."""
-    from cuda_link.cuda_ipc_importer import TORCH_AVAILABLE
-
-    # Either torch is available or not - both cases are valid
-    assert isinstance(TORCH_AVAILABLE, bool)
-
-
-def test_numpy_available_check() -> None:
-    """Test numpy availability detection."""
-    from cuda_link.cuda_ipc_importer import NUMPY_AVAILABLE
-
-    # Either numpy is available or not - both cases are valid
-    assert isinstance(NUMPY_AVAILABLE, bool)
-
-
 def test_get_frame_on_unconnected_importer_returns_none() -> None:
     """Deprecated CUDAIPCImporter.get_frame() degrades gracefully when unconnected.
 

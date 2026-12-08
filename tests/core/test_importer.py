@@ -411,7 +411,6 @@ def test_format_from_shm_all_dtypes() -> None:
         ).pack_into(buf, layout)
 
         fmt = Format.from_shm(buf, 2)
-        assert fmt is not None
         assert fmt.dtype_str == dtype, f"Mismatch for {dtype}: got {fmt.dtype_str}"
         assert fmt.frame_nbytes == w * h * c * itemsize
 
@@ -427,7 +426,6 @@ def test_torch_buffers_int8_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
     # Patch out as_tensor to avoid actual GPU call
     monkeypatch.setattr("cuda_link.importer.torch.as_tensor", lambda *a, **kw: torch.zeros(4, 4, 4, dtype=torch.int8))
     tb = TorchBuffers.build(conn, fmt)
-    assert tb is not None
     assert len(tb.tensors) == 1
 
 

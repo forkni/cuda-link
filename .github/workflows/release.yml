@@ -16,7 +16,7 @@ jobs:
   # wheels so end users never need a local compiler -- see scripts/install_td_library.py, which
   # downloads whichever of these assets matches its target. The cp311 wheel also carries the
   # TouchDesigner Custom TOP DLLs (cuda_link/td_plugins/, docs/CPP_TOP.md "Install: from the wheel").
-  # windows-2022, not windows-latest: the CUDA 12.6 nvcc that builds the DLLs rejects the
+  # windows-2022, not windows-latest: the CUDA 12.x nvcc that builds the DLLs rejects the
   # VS 18 toolchain of windows-latest (same reason as cpp-top.yml).
   build-wheels:
     name: Build wheels (Windows)
@@ -48,7 +48,7 @@ jobs:
         id: cuda-toolkit
         uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d  # v0.2.36
         with:
-          cuda: '12.6.2'
+          cuda: '12.8.0'
           sub-packages: '["cudart","nvcc"]'
           method: network
 
@@ -148,7 +148,7 @@ jobs:
       - name: Create GitHub Release with binary assets
         # Kept over a `gh release` script for now; swapping it is a release-flow change.
         # zizmor: ignore[superfluous-actions]
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
           name: ${{ github.ref_name }}
           body_path: RELEASE_NOTES.md

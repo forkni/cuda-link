@@ -61,14 +61,21 @@ def test_any_wheel_must_not_carry_dlls(tmp_path: Path) -> None:
     assert problems == [f"{_ANY}: a py3-none-any wheel must not carry {cwp.PLUGIN_PREFIX}"]
 
 
+_EXPECTED_ENTRIES = sorted((*cwp.DLL_NAMES, cwp.BUILD_INFO))
+
+
+def _entries_problem(held: list[str]) -> str:
+    return f"{_PLATFORM}: {cwp.PLUGIN_PREFIX} holds {sorted(held)}, expected {_EXPECTED_ENTRIES}"
+
+
 def test_one_dll_missing_fails(tmp_path: Path) -> None:
     wheel = _wheel(tmp_path, _PLATFORM, {"CudaLinkOutTOP.dll": _dll()})
-    assert "expected" in cwp.check_wheel(wheel)[0]
+    assert cwp.check_wheel(wheel) == [_entries_problem(["CudaLinkOutTOP.dll"])]
 
 
 def test_extra_file_fails(tmp_path: Path) -> None:
     wheel = _wheel(tmp_path, _PLATFORM, {**_both(), "cudart64_12.dll": b"x"})
-    assert "expected" in cwp.check_wheel(wheel)[0]
+    assert cwp.check_wheel(wheel) == [_entries_problem([*_EXPECTED_ENTRIES, "cudart64_12.dll"])]
 
 
 def test_dll_of_another_version_fails(tmp_path: Path) -> None:
@@ -79,13 +86,19 @@ def test_dll_of_another_version_fails(tmp_path: Path) -> None:
 
 def test_version_must_be_a_whole_string(tmp_path: Path) -> None:
     # A "2.0.0.dev0" stamp in a 2.0.0 wheel fails (both DLLs and BUILD_INFO.txt) ...
-    wheel = _wheel(tmp_path, "cuda_link-2.0.0-cp311-cp311-win_amd64.whl", _both())
-    assert len(cwp.check_wheel(wheel)) == 3
+    name = "cuda_link-2.0.0-cp311-cp311-win_amd64.whl"
+    assert cwp.check_wheel(_wheel(tmp_path, name, _both())) == [
+        *(f"{name}: {dll} does not carry version 2.0.0" for dll in cwp.DLL_NAMES),
+        f"{name}: {cwp.BUILD_INFO} is not for version 2.0.0",
+    ]
 
 
 def test_version_must_be_a_whole_string_other_way(tmp_path: Path) -> None:
     # ... and a "2.0.0" stamp in a 2.0.0.dev0 wheel fails too.
-    assert len(cwp.check_wheel(_wheel(tmp_path, _PLATFORM, _both("2.0.0")))) == 3
+    assert cwp.check_wheel(_wheel(tmp_path, _PLATFORM, _both("2.0.0"))) == [
+        *(f"{_PLATFORM}: {dll} does not carry version {_VERSION}" for dll in cwp.DLL_NAMES),
+        f"{_PLATFORM}: {cwp.BUILD_INFO} is not for version {_VERSION}",
+    ]
 
 
 def test_raw_package_version_wins_over_the_file_name(tmp_path: Path) -> None:
@@ -125,7 +138,7 @@ def test_bad_file_name_raises(tmp_path: Path) -> None:
 
 def test_missing_build_info_fails(tmp_path: Path) -> None:
     plugins = {n: _dll() for n in cwp.DLL_NAMES}
-    assert "expected" in cwp.check_wheel(_wheel(tmp_path, _PLATFORM, plugins))[0]
+    assert cwp.check_wheel(_wheel(tmp_path, _PLATFORM, plugins)) == [_entries_problem(list(cwp.DLL_NAMES))]
 
 
 def test_build_info_of_another_version_fails(tmp_path: Path) -> None:
