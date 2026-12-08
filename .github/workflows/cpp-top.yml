@@ -26,9 +26,8 @@ jobs:
   build-lint:
     name: format + build + test + tidy
     # windows-2022, not windows-latest: windows-latest ships VS 18 (MSVC 14.51), and the
-    # CUDA 12.6 nvcc rejects it (host_config.h #error; with -allow-unsupported-compiler,
-    # cudafe++ crashes on its headers). The TOPs stay on the cudart 12 major that TD ships,
-    # so CI keeps CUDA 12.x and the VS 2022 toolchain that local builds use.
+    # CUDA 12.x nvcc rejects it (host_config.h #error). The TOPs stay on the cudart 12 major
+    # that TD ships, so CI keeps CUDA 12.x and the VS 2022 toolchain that local builds use.
     runs-on: windows-2022
 
     steps:
@@ -55,14 +54,13 @@ jobs:
       # Only headers + cudart.lib/nvcc are needed to compile/link CudaLinkInTOP.dll,
       # CudaLinkOutTOP.dll and the Common page kernel (cpp_top/src/common/resize_convert.cu)
       # -- no GPU/driver required (resize_convert_tests skips with code 77 without a GPU).
-      # 12.6.2 (not 12.8.x, the local dev target -- see cpp_top/CMakeLists.txt) is the
-      # newest 12.x this pinned action version (v0.2.19) can install on Windows;
-      # CMakeLists.txt only checks the CUDA *major* version, so this is compatible.
+      # 12.8.0 is the local dev toolkit (see cpp_top/CMakeLists.txt) and the first one with
+      # sm_120, so the DLLs get native code for Blackwell. Keep release.yml on the same version.
       - name: Install CUDA toolkit (cudart + nvcc only)
         id: cuda-toolkit
         uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d  # v0.2.36
         with:
-          cuda: '12.6.2'
+          cuda: '12.8.0'
           sub-packages: '["cudart","nvcc"]'
           method: network
 
