@@ -346,8 +346,8 @@ pytest tests/ -v -m "not slow"
 ```
 
 CI runs no GPU tests. On the RTX 4090 box, `scripts/gpu_gate.ps1` runs every `requires_cuda` and
-`requires_native` test plus the resize/convert kernel (native and forced PTX JIT), then marks the
-commit with a `gpu/4090` status. See [TESTING_GUIDE.md](TESTING_GUIDE.md#gpu-gate-scriptsgpu_gateps1).
+`requires_native` test plus the resize/convert kernel, then marks the commit with a `gpu/4090`
+status. See [TESTING_GUIDE.md](TESTING_GUIDE.md#gpu-gate-scriptsgpu_gateps1).
 
 ### Randomized ordering
 

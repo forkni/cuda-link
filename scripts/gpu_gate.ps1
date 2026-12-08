@@ -12,12 +12,10 @@
          the venv imports this checkout's cuda_link with the native waiter and a CUDA torch;
       2. runs pytest -m "requires_cuda or requires_native" (any skip counts as a failure: the
          GPU tests skip quietly when CUDA is missing);
-      3. builds cpp_top (ninja-tooling preset), runs its CTest suite, and runs
-         resize_convert_tests on the native sm_89 code (exit 77 = skipped counts as a failure);
-      4. builds resize_convert_tests a second time with PTX only (compute_89, the virtual arch the
-         CUDA 12.6 release DLLs embed) and runs it with CUDA_FORCE_PTX_JIT=1 and
-         CUDA_CACHE_DISABLE=1: the JIT path RTX 50xx (sm_120) users take with today's release DLLs;
-      5. posts a commit status (context gpu/4090) on HEAD: success with the GPU, driver and CUDA
+      3. builds cpp_top (ninja-tooling preset, fresh, in cpp_top/build_gpu_gate/), runs its CTest
+         suite, and runs resize_convert_tests on the native sm_89 code (exit 77 = skipped counts as
+         a failure). The sm_120 code in the DLLs needs an RTX 50xx and is not tested here;
+      4. posts a commit status (context gpu/4090) on HEAD: success with the GPU, driver and CUDA
          versions in the description, or failure if a test stage failed.
 
     Run it as its own process so the MSVC environment it loads does not stay in your shell:
@@ -40,11 +38,11 @@
     owner/name to post to. Default: parsed from the origin remote.
 
 .PARAMETER CudaToolkitRoot
-    CUDA toolkit for the cpp_top builds. Default: $env:CUDA_PATH, else cpp_top/CMakeLists.txt's
-    default (v12.8).
+    CUDA toolkit for the cpp_top build. Default: cpp_top/CMakeLists.txt's default (v12.8), the
+    version the release DLLs are built with. $env:CUDA_PATH is not used.
 
 .PARAMETER SkipKernel
-    Skip the cpp_top build and kernel runs. Implies -NoPost: a gpu/4090 mark always means the full gate.
+    Skip the cpp_top build and kernel run. Implies -NoPost: a gpu/4090 mark always means the full gate.
 
 .PARAMETER AllowDirty
     Run on an uncommitted tree. Implies -NoPost.
@@ -74,8 +72,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $PytestMarker = "requires_cuda or requires_native"
-$JitBuildDir = "build_gpu_jit"     # under cpp_top/, gitignored
-$JitArch = "89-virtual"            # compute_89 PTX only: the newest virtual arch the 12.6 release embeds
+$BuildDir = "build_gpu_gate"       # under cpp_top/, gitignored; the user's build/ is left alone
 
 # A gate failure is an exception tagged with the stage that failed (preflight, pytest, kernel, mark).
 function Fail([string]$Stage, [string]$Message) {
@@ -109,10 +106,11 @@ function Get-CMakeCacheValue([string]$CacheFile, [string]$Name) {
 }
 
 function Import-MsvcEnvironment {
-    if (Get-Command cl -ErrorAction SilentlyContinue) { return }
+    # cl.exe on PATH alone is not enough: without INCLUDE and LIB the Ninja build cannot compile.
+    if ((Get-Command cl -ErrorAction SilentlyContinue) -and $env:INCLUDE -and $env:LIB) { return }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     if (-not (Test-Path $vswhere)) {
-        Fail "preflight" "cl.exe is not on PATH and vswhere.exe was not found. Run from a VS 2022 x64 developer shell."
+        Fail "preflight" "No MSVC environment and vswhere.exe was not found. Run from a VS 2022 x64 developer shell."
     }
     # VS 2022 (17.x) only: CUDA 12.x nvcc rejects the VS 18 toolset (see .github/workflows/cpp-top.yml).
     $vs = Get-NativeOutput $vswhere @("-products", "*", "-version", "[17.0,18.0)", "-latest",
@@ -124,7 +122,9 @@ function Import-MsvcEnvironment {
     foreach ($l in $envLines) {
         if ($l -match "^([^=]+)=(.*)$") { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
     }
-    if (-not (Get-Command cl -ErrorAction SilentlyContinue)) { Fail "preflight" "vcvars64.bat did not put cl.exe on PATH." }
+    if (-not (Get-Command cl -ErrorAction SilentlyContinue) -or -not $env:INCLUDE) {
+        Fail "preflight" "vcvars64.bat did not set up cl.exe and INCLUDE."
+    }
 }
 
 function Invoke-KernelTest([string]$Exe, [string]$Label) {
@@ -148,12 +148,11 @@ $script:CanPostFailure = $false
 $info = [ordered]@{}
 
 $savedEnv = @{}
-foreach ($name in @("CUDA_FORCE_PTX_JIT", "CUDA_CACHE_DISABLE", "PATH")) {
+foreach ($name in @("CUDA_FORCE_PTX_JIT", "PATH")) {
     $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
-# A leftover CUDA_FORCE_PTX_JIT in the shell would make the "native" runs JIT too.
+# A leftover CUDA_FORCE_PTX_JIT in the shell would make the "native" run JIT.
 Remove-Item Env:CUDA_FORCE_PTX_JIT -ErrorAction SilentlyContinue
-Remove-Item Env:CUDA_CACHE_DISABLE -ErrorAction SilentlyContinue
 
 $post = -not ($NoPost -or $AllowDirty -or $SkipKernel)
 $exitCode = 0
@@ -214,7 +213,7 @@ try {
     }
     $gpu = $match[0]
     $smi = (Get-NativeOutput "nvidia-smi" @()) -join "`n"
-    $driverCuda = if ($smi -match "CUDA Version:\s*([0-9.]+)") { $Matches[1] } else { "?" }
+    $driverCuda = if ($smi -match "CUDA (?:UMD )?Version:\s*([0-9.]+)") { $Matches[1] } else { "?" }
     $info.gpu = $gpu.Name
     $info.driver = $gpu.Driver
     $info.compute_cap = $gpu.Cap
@@ -318,49 +317,38 @@ print(json.dumps(info))
         # Checked after the MSVC environment loads: VS 2022 ships its own cmake and ninja.
         $missing = @(@("cmake", "ctest", "ninja") | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
         if ($missing.Count -gt 0) { Fail "kernel" "Not on PATH: $($missing -join ', ')." }
-        if (-not $CudaToolkitRoot -and $env:CUDA_PATH) { $CudaToolkitRoot = $env:CUDA_PATH }
         $tkArg = @()
         if ($CudaToolkitRoot) { $tkArg = @("-DCUDAToolkit_ROOT=$CudaToolkitRoot") }
 
         Push-Location (Join-Path $root "cpp_top")
         try {
-            Step "cpp_top: configure + build (ninja-tooling preset)"
-            if ((Invoke-Native "cmake" (@("--preset", "ninja-tooling") + $tkArg)) -ne 0) { Fail "kernel" "cpp_top configure failed." }
-            if ((Invoke-Native "cmake" @("--build", "--preset", "ninja-tooling")) -ne 0) { Fail "kernel" "cpp_top build failed." }
+            Step "cpp_top: configure + build (ninja-tooling preset, $BuildDir)"
+            $configure = @("--fresh", "--preset", "ninja-tooling", "-B", $BuildDir) + $tkArg
+            if ((Invoke-Native "cmake" $configure) -ne 0) { Fail "kernel" "cpp_top configure failed." }
+            if ((Invoke-Native "cmake" @("--build", $BuildDir)) -ne 0) { Fail "kernel" "cpp_top build failed." }
 
-            $cache = Join-Path (Get-Location) "build\CMakeCache.txt"
-            $nvccFull = Get-CMakeCacheValue $cache "CMAKE_CUDA_COMPILER_VERSION"
-            $nvcc = if ($nvccFull -match "^(\d+\.\d+)") { $Matches[1] } else { "?" }
+            $cache = Join-Path (Get-Location) "$BuildDir\CMakeCache.txt"
+            # CMake records the nvcc version in CMakeCUDACompiler.cmake, not in the cache.
+            $compilerFile = Get-ChildItem -Path "$BuildDir\CMakeFiles" -Recurse -Filter "CMakeCUDACompiler.cmake" | Select-Object -First 1
+            $nvccFull = ""
+            if ($compilerFile -and (Get-Content -Raw $compilerFile.FullName) -match 'CMAKE_CUDA_COMPILER_VERSION "([^"]+)"') {
+                $nvccFull = $Matches[1]
+            }
+            $nvcc =if ($nvccFull -match "^(\d+\.\d+)") { $Matches[1] } else { "?" }
             $binDir = Get-CMakeCacheValue $cache "CUDAToolkit_BIN_DIR"
             # The tests link the shared cudart (cudart64_12.dll); put the toolkit's copy first.
             if ($binDir) { $env:PATH = "$binDir;$env:PATH" }
             $info.nvcc = $nvccFull
 
             Step "cpp_top: ctest (resize_convert_tests runs separately below)"
-            if ((Invoke-Native "ctest" @("--preset", "ninja-tooling", "-E", "resize_convert_tests")) -ne 0) { Fail "kernel" "cpp_top CTest failed." }
+            $ctestArgs = @("--test-dir", $BuildDir, "--output-on-failure", "-E", "resize_convert_tests")
+            if ((Invoke-Native "ctest" $ctestArgs) -ne 0) { Fail "kernel" "cpp_top CTest failed." }
 
-            $exe = Get-ChildItem -Path "build" -Recurse -Filter "resize_convert_tests.exe" | Select-Object -First 1
+            $exe = Get-ChildItem -Path $BuildDir -Recurse -Filter "resize_convert_tests.exe" | Select-Object -First 1
             if ($null -eq $exe) { Fail "kernel" "resize_convert_tests.exe was not built." }
             Step "resize_convert_tests (native sm_89 SASS)"
-            Invoke-KernelTest $exe.FullName "resize_convert_tests (native)"
-
-            # Same flags as the ninja-tooling preset, spelled out because -B with a preset is
-            # avoided here; only the CUDA architectures differ: PTX only, no SASS to fall back on.
-            Step "resize_convert_tests (compute_89 PTX, CUDA_FORCE_PTX_JIT=1)"
-            $jitArgs = @("-S", ".", "-B", $JitBuildDir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-                "-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl", "-DCMAKE_CUDA_ARCHITECTURES=$JitArch") + $tkArg
-            if ((Invoke-Native "cmake" $jitArgs) -ne 0) { Fail "kernel" "PTX-only configure failed." }
-            if ((Invoke-Native "cmake" @("--build", $JitBuildDir, "--target", "resize_convert_tests")) -ne 0) { Fail "kernel" "PTX-only build failed." }
-            $jitExe = Get-ChildItem -Path $JitBuildDir -Recurse -Filter "resize_convert_tests.exe" | Select-Object -First 1
-            if ($null -eq $jitExe) { Fail "kernel" "PTX-only resize_convert_tests.exe was not built." }
-            $env:CUDA_FORCE_PTX_JIT = "1"
-            $env:CUDA_CACHE_DISABLE = "1"
-            try { Invoke-KernelTest $jitExe.FullName "resize_convert_tests (PTX JIT)" }
-            finally {
-                Remove-Item Env:CUDA_FORCE_PTX_JIT -ErrorAction SilentlyContinue
-                Remove-Item Env:CUDA_CACHE_DISABLE -ErrorAction SilentlyContinue
-            }
-            $info.kernel = "native + PTX JIT passed"
+            Invoke-KernelTest $exe.FullName "resize_convert_tests"
+            $info.kernel = "native passed"
         } finally {
             Pop-Location
         }
@@ -375,7 +363,7 @@ print(json.dumps(info))
     }
 
     $short = ($gpu.Name -replace "^NVIDIA\s+", "" -replace "^GeForce\s+", "")
-    $kernelText = if ($SkipKernel) { "kernel skipped" } else { "kernel native + PTX JIT" }
+    $kernelText = if ($SkipKernel) { "kernel skipped" } else { "kernel native" }
     $desc = "$short, driver $($gpu.Driver) (CUDA $driverCuda), cudart $($py.cudart), nvcc ${nvcc}: $total GPU tests + $kernelText pass"
     $info.result = "success"
     $info.description = $desc

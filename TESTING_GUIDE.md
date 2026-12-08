@@ -65,7 +65,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\gpu_gate.ps1 -AllowD
 ```
 
 Run it as its own process (`-File`): it loads the VS 2022 x64 environment through `vswhere` and
-`vcvars64.bat` when `cl.exe` isn't already on `PATH`.
+`vcvars64.bat` unless `cl.exe`, `INCLUDE` and `LIB` are already set.
 
 What it checks, in order. Any failure stops the run with a non-zero exit:
 
@@ -73,19 +73,15 @@ What it checks, in order. Any failure stops the run with a non-zero exit:
 |-------|----------------|
 | Preflight | Clean tree; GitHub has HEAD; `nvidia-smi` shows a GPU named `RTX 4090` with compute 8.9 (with more than one GPU, `CUDA_VISIBLE_DEVICES` must be set); the venv imports *this checkout's* `cuda_link`, its `_native_waiter`, and a torch that sees the 4090 |
 | pytest | `uv run --no-sync pytest tests/ -m "requires_cuda or requires_native"` exits 0 with **0 skipped**. These tests skip quietly when CUDA or the native waiter is missing, so a skip counts as a failure |
-| C++ | `cmake --preset ninja-tooling`, build, `ctest --preset ninja-tooling` in `cpp_top/` |
-| Kernel, native | `resize_convert_tests.exe` exits 0 on the native `sm_89` SASS. Exit 77 (no CUDA device, which CTest counts as a skip) fails the gate |
-| Kernel, PTX JIT | `resize_convert_tests` rebuilt in `cpp_top/build_gpu_jit/` with `CMAKE_CUDA_ARCHITECTURES=89-virtual` and run with `CUDA_FORCE_PTX_JIT=1` and `CUDA_CACHE_DISABLE=1` |
+| C++ | In `cpp_top/`: `cmake --fresh --preset ninja-tooling -B build_gpu_gate`, build, `ctest`. The toolkit is the one that `cpp_top/CMakeLists.txt` selects (v12.8, the release version). Use `-CudaToolkitRoot` to override. Your own `build/` is not touched |
+| Kernel | `resize_convert_tests.exe` exits 0 on the native `sm_89` SASS. Exit 77 (no CUDA device, which CTest counts as a skip) fails the gate |
 | Mark | HEAD and the tree are unchanged since the start; then `gh api` posts `gpu/4090` = `success` |
 
-The PTX JIT run is the closest the 4090 gets to an RTX 50xx: release DLLs built with CUDA 12.6
-carry no `sm_120` SASS, so Blackwell drivers JIT-compile the `compute_89` PTX. The local build
-compiles that PTX with your local nvcc, which may be newer than the release's 12.6, so this
-exercises the JIT path, not the release binary itself.
+The gate does not test the `sm_120` code that the DLLs carry for RTX 50xx. That needs an RTX 50xx.
 
 The status description records the GPU, driver, the driver's CUDA version, the cudart the tests
 loaded and the nvcc that built the kernel, for example
-`RTX 4090, driver <x> (CUDA <y>), cudart <z>, nvcc <w>: <n> GPU tests + kernel native + PTX JIT pass`.
+`RTX 4090, driver <x> (CUDA <y>), cudart <z>, nvcc <w>: <n> GPU tests + kernel native pass`.
 If a test stage fails, the gate posts `gpu/4090` = `failure` instead, which also replaces an
 earlier success on the same commit (rerun it after a driver update, per ADR-0004). Preflight
 problems post nothing. `-NoPost`, `-AllowDirty` and `-SkipKernel` never post. Logs (`pytest.xml`,
