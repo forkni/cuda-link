@@ -9,8 +9,9 @@ when they do.
 - Config: single source of truth in `pyproject.toml` (`[tool.pytest.ini_options]`,
   `[tool.coverage.*]`). No `pytest.ini`, no `sys.path` hacks in `conftest.py`.
 - GPU (`requires_cuda`) tests are **deliberately local-only** — this is a public repo
-  and self-hosted GPU runners are excluded by policy. Native (`requires_native`) tests
-  need only the compiled extension: `native-build.yml` runs
+  and self-hosted GPU runners are excluded by policy. `scripts/gpu_gate.ps1` runs them on the
+  local RTX 4090 and marks the commit `gpu/4090` (see [GPU gate](#gpu-gate-scriptsgpu_gateps1)).
+  Native (`requires_native`) tests need only the compiled extension: `native-build.yml` runs
   `tests/core/test_native_state_machine.py -m requires_native` on Windows when the C++
   sources change. The `ci.yml` test job runs the deselected suite on ubuntu
   (Python 3.9-3.12) and windows-2025 (Python 3.11/3.12).
@@ -48,6 +49,81 @@ sys.meta_path[:] = [f for f in sys.meta_path if "_editable_skbc" not in type(f).
 
 and pass the venv interpreter as an **absolute** path in `--test-command`, since the command runs
 inside the worktree.
+
+## GPU gate (`scripts/gpu_gate.ps1`)
+
+CI deselects every `requires_cuda` and `requires_native` test and never runs the resize/convert
+kernel on a GPU. The GPU gate covers that on the local RTX 4090 and records the result on the
+commit as a `gpu/4090` commit status, so a merge or a release can check for it.
+
+```powershell
+# From the repo root, on a clean tree whose HEAD is pushed:
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\gpu_gate.ps1
+
+# Try it on uncommitted work (runs everything, posts nothing):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\gpu_gate.ps1 -AllowDirty
+```
+
+Run it as its own process (`-File`): it loads the VS 2022 x64 environment through `vswhere` and
+`vcvars64.bat` unless `cl.exe`, `INCLUDE` and `LIB` are already set.
+
+What it checks, in order. Any failure stops the run with a non-zero exit:
+
+| Stage | Pass condition |
+|-------|----------------|
+| Preflight | Clean tree; GitHub has HEAD; `nvidia-smi` shows a GPU named `RTX 4090` with compute 8.9 (with more than one GPU, `CUDA_VISIBLE_DEVICES` must be set); the venv imports *this checkout's* `cuda_link`, its `_native_waiter`, and a torch that sees the 4090; the VS 2022 C++ tools, `cmake`, `ctest` and `ninja` are available (not checked with `-SkipKernel`) |
+| pytest | `uv run --no-sync pytest tests/ -m "requires_cuda or requires_native"` exits 0 with **0 skipped**. These tests skip quietly when CUDA or the native waiter is missing, so a skip counts as a failure |
+| C++ | In `cpp_top/`: `cmake --fresh --preset ninja-tooling -B build_gpu_gate`, build, `ctest`. The toolkit is the one that `cpp_top/CMakeLists.txt` selects (v12.8, the release version). Use `-CudaToolkitRoot` to override. Your own `build/` is not touched |
+| Kernel | `resize_convert_tests.exe` exits 0 on the native `sm_89` SASS. Exit 77 (no CUDA device, which CTest counts as a skip) fails the gate |
+| Mark | HEAD and the tree are unchanged since the start; then `gh api` posts `gpu/4090` = `success` |
+
+The gate does not test the `sm_120` code that the DLLs carry for RTX 50xx. That needs an RTX 50xx.
+
+The status description records the GPU, driver, the driver's CUDA version, the cudart the tests
+loaded and the nvcc that built the kernel, for example
+`RTX 4090, driver <x> (CUDA <y>), cudart <z>, nvcc <w>: <n> GPU tests + kernel native pass`.
+If a test stage fails, the gate posts `gpu/4090` = `failure` instead, which also replaces an
+earlier success on the same commit (rerun it after a driver update, per ADR-0004). Preflight
+problems post nothing. `-NoPost`, `-AllowDirty` and `-SkipKernel` never post. Logs (`pytest.xml`,
+`summary.json`) go to `benchmarks/results/gpu_gate/<timestamp>/`, which is gitignored.
+
+**Auth.** Posting uses the GitHub CLI's own sign-in; the script reads no token and the repo holds
+none. Either `gh auth login` (its default `repo` scope includes commit statuses), or, for least
+privilege, a fine-grained token limited to this repository with **Commit statuses: Read and
+write** (plus the default **Metadata: Read**), exported as `GH_TOKEN` in the shell that runs the
+gate. Keep that token out of the repo and out of shell profiles that are synced or committed.
+
+### Requiring the mark (optional, not enabled)
+
+Nothing in CI reads `gpu/4090` yet. Two places can, as separate changes:
+
+1. **Before the dev to master merge.** In `merge-development-to-master.yml`, add `statuses: read`
+   to the job's `permissions` and this step before "Create backup tag":
+
+   ```yaml
+         - name: Require gpu/4090 on development HEAD
+           if: ${{ inputs.dry_run == false }}
+           env:
+             GH_TOKEN: ${{ github.token }}
+           run: |
+             SHA=$(git rev-parse origin/development)
+             STATE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/status" \
+               --jq '[.statuses[] | select(.context == "gpu/4090")][0].state // "missing"')
+             if [ "$STATE" != "success" ]; then
+               echo "::error::gpu/4090 is '$STATE' on development $SHA. Run scripts/gpu_gate.ps1 on it first."
+               exit 1
+             fi
+   ```
+
+2. **Before a release.** The merge is `--no-ff`, so master's merge commit is a new commit with no
+   `gpu/4090` of its own. Run the gate on master after the merge, then tag. A first job in
+   `release.yml` (with `statuses: read`) runs the same check against `$GITHUB_SHA`.
+
+Don't add `gpu/4090` as a required status check in a branch protection rule or ruleset on
+`master`: the merge workflow pushes that new merge commit directly, and GitHub would refuse the
+push. On `development` it works only if every change arrives through a pull request, since the
+gate needs the commit on GitHub before it can mark it, and a required check refuses a direct push
+of an unmarked commit.
 
 ## Current baseline (2026-11-28, Phase K audit)
 

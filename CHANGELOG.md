@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`scripts/gpu_gate.ps1`, a local GPU gate.** Run on the RTX 4090 box, it runs every
+  `requires_cuda` and `requires_native` test (a skip counts as a failure), builds `cpp_top` with
+  CUDA 12.8 and runs its CTest suite, runs `resize_convert_tests` on the native `sm_89` code, and
+  posts a `gpu/4090` commit status with the GPU, driver and CUDA versions. It refuses a dirty tree
+  or a commit GitHub doesn't have. Nothing in CI requires the status yet; TESTING_GUIDE.md
+  "GPU gate" shows the optional merge and release checks.
+
 ### Changed
 
 - **CI and release build the Custom TOP DLLs with CUDA 12.8.0 (was 12.6.2).** The next release adds
