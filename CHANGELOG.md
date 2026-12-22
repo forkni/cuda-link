@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **Python 3.9 support.** `requires-python` is now `>=3.10`. Current releases of torch, NumPy,
+  CuPy and pytest no longer support 3.9, which blocked dependency updates. The supported
+  TouchDesigner builds use Python 3.11 and are not affected.
+
 ### Added
 
 - **`scripts/gpu_gate.ps1`, a local GPU gate.** Run on the RTX 4090 box, it runs every
