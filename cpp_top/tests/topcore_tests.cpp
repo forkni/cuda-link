@@ -487,6 +487,25 @@ void test_frame_step_classification() {
     CHECK(classify_frame_step(5, 100, 5, 102) == FrameStep::Next);
 }
 
+// The Info CHOP value of a frame counter changes at each frame, also above 2^24.
+void test_info_chop_counter() {
+    g_ctx = "info_chop_counter";
+    // Exact below 2^24, as the plain cast.
+    CHECK(info_chop_counter(0) == 0.0f);
+    CHECK(info_chop_counter(12345) == 12345.0f);
+    CHECK(info_chop_counter(kInfoChopFrameMod - 1) == 16777215.0f);
+    // The wrap: 2^24 is 0 again.
+    CHECK(info_chop_counter(kInfoChopFrameMod) == 0.0f);
+    CHECK(info_chop_counter(kInfoChopFrameMod + 1) == 1.0f);
+    // Two counts in a row give two values, far above 2^24. A plain cast gives one value for
+    // 2^27 and 2^27 + 1 (float32 has a step of 16 there).
+    const uint64_t bases[] = {uint64_t{1} << 25, uint64_t{1} << 27, uint64_t{1} << 40, ~uint64_t{0} - 2};
+    for (const uint64_t base : bases) {
+        CHECK(static_cast<float>(base) == static_cast<float>(base + 1) || base < (uint64_t{1} << 24));
+        CHECK(info_chop_counter(base) != info_chop_counter(base + 1));
+    }
+}
+
 // The In TOP's Framewaitms wait: timeout of the next doorbell wait from the time left.
 void test_frame_wait_slice() {
     // Budget spent (or overrun): no wait.
@@ -773,6 +792,7 @@ int main(int argc, char** argv) {
     test_regression_version_commits_last();
     test_publish_footprint();
     test_frame_step_classification();
+    test_info_chop_counter();
     test_frame_wait_slice();
     test_frame_wait_cadence();
     test_doorbell_event_name();

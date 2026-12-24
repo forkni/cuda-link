@@ -38,7 +38,7 @@ using cudalink::core::PROTOCOL_MAGIC_V05;
 using cudalink::core::SHMLayout;
 using cudalink::core::SlotState;
 using cudalink::core::acquire_slot;
-using cudalink::core::kInfoChopFrameMod;
+using cudalink::core::info_chop_counter;
 using cudalink::core::read_magic;
 using cudalink::core::read_num_slots;
 using cudalink::core::read_sender_pid;
@@ -996,7 +996,7 @@ void CudaLinkInTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, vo
         switch (index) {
             case 0:
                 chan->name->setString("frames");
-                chan->value = static_cast<float>(myFrameCount);
+                chan->value = info_chop_counter(myFrameCount);
                 break;
             case 1:
                 chan->name->setString("cook_us");
@@ -1018,7 +1018,7 @@ void CudaLinkInTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, vo
                 break;
             case 5:
                 chan->name->setString("write_idx");
-                chan->value = static_cast<float>(myLastWriteIdx);
+                chan->value = info_chop_counter(myLastWriteIdx);
                 break;
             case 6:
                 chan->name->setString("read_slot");
@@ -1065,7 +1065,7 @@ void CudaLinkInTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, vo
                 // Sender's TD absolute frame of the shown frame, mod 2^24 (exact in float32; see
                 // kInfoChopFrameMod). Equal across streams = the frames come from one sender cook.
                 chan->name->setString("producer_frame");
-                chan->value = static_cast<float>(myProducerFrame % kInfoChopFrameMod);
+                chan->value = info_chop_counter(myProducerFrame);
                 break;
             case 14:
                 chan->name->setString("stream_id");

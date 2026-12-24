@@ -276,3 +276,21 @@ def test_info_chop_frame_mod_matches_cpp() -> None:
     m = re.search(r"constexpr uint64_t kInfoChopFrameMod = uint64_t\{1\} << (\d+);", src)
     assert m.group(1) == "24"
     assert INFO_CHOP_FRAME_MOD == 16_777_216  # 2**24, as the C++ shift above
+
+
+# A counter that grows by 1 at each frame. A float32 shows each value only below 2^24, so a
+# plain cast stops the channel at 2, 4, 8... frames per step, and a receiver that looks for a
+# change of the value sees a stopped stream (about 26 days at a limit of 0.2 s).
+_FRAME_COUNTERS = ("frames", "write_idx", "producer_frame")
+
+
+@pytest.mark.parametrize(
+    ("path", "cls"),
+    [("in_top/CudaLinkInTOP.cpp", "CudaLinkInTOP"), ("out_top/CudaLinkOutTOP.cpp", "CudaLinkOutTOP")],
+)
+def test_frame_counters_in_the_info_chop_wrap_at_2_24(path: str, cls: str) -> None:
+    src = (_REPO / "cpp_top" / "src" / path).read_text(encoding="utf-8")
+    body = src[src.index(f"void {cls}::getInfoCHOPChan") : src.index(f"bool {cls}::getInfoDATSize")]
+    values = dict(re.findall(r'chan->name->setString\("(\w+)"\);\s*chan->value = ([^;]+);', body))
+    for name in _FRAME_COUNTERS:
+        assert values[name].startswith("info_chop_counter("), f"{cls} {name}: {values[name]}"

@@ -13,6 +13,15 @@ namespace cudalink::core {
 // Info DAT rows carry the full 64-bit value. Python twin: shm_protocol.INFO_CHOP_FRAME_MOD.
 constexpr uint64_t kInfoChopFrameMod = uint64_t{1} << 24;
 
+// The Info CHOP value of a counter that grows by 1 at each frame (frames, write_idx,
+// producer_frame): the counter mod 2^24, exact in float32. A plain cast stops at each step
+// above 2^24: the value then changes only at each 2nd, 4th, 8th... frame, and a receiver that
+// looks for a change of the value sees a stopped stream. At 60 FPS that is after 78 hours,
+// and a rule with a limit of 0.2 s fails after about 26 days.
+constexpr float info_chop_counter(uint64_t count) noexcept {
+    return static_cast<float>(count % kInfoChopFrameMod);
+}
+
 enum class FrameStep : uint8_t {
     First,        // no previous frame on this connection (prev_write_idx == 0)
     Next,         // write_idx step 1 and producer_frame step <= 1 (or not set)
