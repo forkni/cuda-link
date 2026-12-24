@@ -111,8 +111,8 @@ def step(state: dict, pf: list[int], frames: list[int]) -> dict:
 
     frames[s] is the In TOP `frames` channel (copies so far) of stream s. The stream got a
     new frame in this cook when `frames` or the producer_frame changed. Both are checked:
-    `frames` is float32 and stops changing by 1 above 2^24 (about 78 hours at 60 FPS),
-    while producer_frame (mod 2^24) stays exact and differs for every publish.
+    `frames` (mod 2^24) changes at each copy, also at its wrap to 0 (about 78 hours at
+    60 FPS), and producer_frame (mod 2^24) differs for every publish.
     """
     n = len(pf)
     fresh = state["frames"] is None or len(state["frames"]) != n

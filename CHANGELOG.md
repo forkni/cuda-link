@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CuPy and pytest no longer support 3.9, which blocked dependency updates. The supported
   TouchDesigner builds use Python 3.11 and are not affected.
 
+### Fixed
+
+- **The Info CHOP channels `frames` and `write_idx` stay exact after 2^24 frames.** Both TOPs
+  showed them as a plain float32 cast, which is exact only below 2^24. Above it the value
+  changed only at each 2nd, 4th, 8th... frame, so a receiver that finds new frames by a change
+  of `frames` saw a stopped stream: with a limit of 0.2 s, after about 26 days of continuous
+  run, at 30 or 60 FPS. The two channels now show the counter mod 2^24, as `producer_frame`
+  already did, through the new `info_chop_counter()` in `core/frame_step.h`. Compare two values
+  with `(a - b) mod 2^24`.
+
 ### Added
 
 - **`scripts/gpu_gate.ps1`, a local GPU gate.** Run on the RTX 4090 box, it runs every

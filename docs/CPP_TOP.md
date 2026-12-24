@@ -421,12 +421,12 @@ Connect an Info CHOP or an Info DAT to a TOP to read these values.
 
 | Channel | Value |
 |---|---|
-| `frames` | Frames published in this session |
+| `frames` | Frames published in this session, mod 2^24 |
 | `cook_us` | Time of the last cook, in microseconds |
 | `copy_us` | Time of the slot copy, in microseconds |
 | `begin_us` | Time of `beginCUDAOperations()`, in microseconds |
 | `end_us` | Time of `endCUDAOperations()`, in microseconds |
-| `write_idx` | Last published `write_idx` |
+| `write_idx` | Last published `write_idx`, mod 2^24 |
 | `num_slots` | Number of ring slots |
 | `gpu_ipc_us` | GPU time of the slot copy and the event record (0 while `Debug` is off) |
 | `gpu_pass_us` | GPU time of the pass-through copy (0 while `Debug` is off) |
@@ -438,12 +438,12 @@ Connect an Info CHOP or an Info DAT to a TOP to read these values.
 
 | Channel | Value |
 |---|---|
-| `frames` | Frames shown in this session |
+| `frames` | Frames shown in this session, mod 2^24 |
 | `cook_us` | Time of the last cook, in microseconds |
 | `copy_us` | Time of the copy into the output, in microseconds |
 | `begin_us` | Time of `beginCUDAOperations()`, in microseconds |
 | `end_us` | Time of `endCUDAOperations()`, in microseconds |
-| `write_idx` | `write_idx` of the shown frame |
+| `write_idx` | `write_idx` of the shown frame, mod 2^24 |
 | `read_slot` | Ring slot of the shown frame |
 | `num_slots` | Number of ring slots, from the segment header |
 | `event_wait_us` | GPU time of the wait on the sender event (0 while `Debug` is off) |
@@ -478,13 +478,18 @@ frames, and `topcore_tests` tests it. Python has the same rules in
 | `version` | yes: loaded DLL, package version at configure time | yes: loaded DLL, package version at configure time |
 | `build` | yes: loaded DLL, git sha at configure time | yes: loaded DLL, git sha at configure time |
 
-### producer_frame in a CHOP channel
+### Frame counters in a CHOP channel
 
 A CHOP channel is float32. A float32 holds an integer exactly only below 2^24 (16,777,216).
-Thus both Info CHOPs show `producer_frame` mod 2^24 (`INFO_CHOP_FRAME_MOD` in
-`shm_protocol.py`, `kInfoChopFrameMod` in C++). At 60 FPS the value wraps after about
+Thus both Info CHOPs show the three frame counters `frames`, `write_idx` and `producer_frame`
+mod 2^24 (`info_chop_counter()` and `kInfoChopFrameMod` in `core/frame_step.h`,
+`INFO_CHOP_FRAME_MOD` in `shm_protocol.py`). With a plain cast, a counter above 2^24
+changes only at each 2nd, 4th, 8th... frame, and a rule that looks for a change of the value
+to find a new frame sees a stopped stream. At 60 FPS the value wraps after about
 78 hours. To compare two channel values `a` and `b`, use `(a - b) mod 2^24`, not `a - b`.
-For the full value, read the `producer_frame` row of the Info DAT.
+After the wrap, the value is 0 again. This 0 is a new frame: a rule must not take it as
+"no stream".
+The Info DAT has the full value of `producer_frame` only: read its `producer_frame` row.
 
 ## Matching streams on the receiver
 

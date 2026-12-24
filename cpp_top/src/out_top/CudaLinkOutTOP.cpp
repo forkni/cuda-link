@@ -30,7 +30,7 @@ using cudalink::core::SHMLayout;
 using cudalink::core::SlotMeta;
 using cudalink::core::clear_shutdown;
 using cudalink::core::commit_version;
-using cudalink::core::kInfoChopFrameMod;
+using cudalink::core::info_chop_counter;
 using cudalink::core::publish;
 using cudalink::core::read_version;
 using cudalink::core::set_shutdown;
@@ -963,7 +963,7 @@ void CudaLinkOutTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, v
         switch (index) {
             case 0:
                 chan->name->setString("frames");
-                chan->value = static_cast<float>(myFrameCount);
+                chan->value = info_chop_counter(myFrameCount);
                 break;
             case 1:
                 chan->name->setString("cook_us");
@@ -985,7 +985,7 @@ void CudaLinkOutTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, v
                 break;
             case 5:
                 chan->name->setString("write_idx");
-                chan->value = static_cast<float>(myWriteIdx);
+                chan->value = info_chop_counter(myWriteIdx);
                 break;
             case 6:
                 chan->name->setString("num_slots");
@@ -1005,7 +1005,7 @@ void CudaLinkOutTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, v
             case 9:
                 // Last published producer_frame mod 2^24 (exact in float32; see kInfoChopFrameMod).
                 chan->name->setString("producer_frame");
-                chan->value = static_cast<float>(myProducerFrame % kInfoChopFrameMod);
+                chan->value = info_chop_counter(myProducerFrame);
                 break;
             case 10:
                 chan->name->setString("stream_id");
