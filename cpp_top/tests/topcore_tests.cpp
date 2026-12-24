@@ -501,7 +501,7 @@ void test_info_chop_counter() {
     // 2^27 and 2^27 + 1 (float32 has a step of 16 there).
     const uint64_t bases[] = {uint64_t{1} << 25, uint64_t{1} << 27, uint64_t{1} << 40, ~uint64_t{0} - 2};
     for (const uint64_t base : bases) {
-        CHECK(static_cast<float>(base) == static_cast<float>(base + 1));  // the plain cast stops here
+        CHECK(static_cast<float>(base) == static_cast<float>(base + 1)); // the plain cast stops here
         CHECK(info_chop_counter(base) != info_chop_counter(base + 1));
     }
 }
