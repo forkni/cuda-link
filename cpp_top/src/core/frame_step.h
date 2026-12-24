@@ -8,9 +8,10 @@
 
 namespace cudalink::core {
 
-// Info CHOP values are float32, exact for integers only below 2^24. Both TOPs show
-// producer_frame mod 2^24 so it stays exact; compare two values with (a - b) mod 2^24. The
-// Info DAT rows carry the full 64-bit value. Python twin: shm_protocol.INFO_CHOP_FRAME_MOD.
+// Info CHOP values are float32, exact for integers only below 2^24. Both TOPs show the frame
+// counters frames, write_idx and producer_frame mod 2^24 (info_chop_counter() below), so they
+// stay exact; compare two values with (a - b) mod 2^24. Only producer_frame has an Info DAT
+// row with the full 64-bit value. Python twin: shm_protocol.INFO_CHOP_FRAME_MOD.
 constexpr uint64_t kInfoChopFrameMod = uint64_t{1} << 24;
 
 // The Info CHOP value of a counter that grows by 1 at each frame (frames, write_idx,

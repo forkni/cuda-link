@@ -487,6 +487,8 @@ mod 2^24 (`info_chop_counter()` and `kInfoChopFrameMod` in `core/frame_step.h`,
 changes only at each 2nd, 4th, 8th... frame, and a rule that looks for a change of the value
 to find a new frame sees a stopped stream. At 60 FPS the value wraps after about
 78 hours. To compare two channel values `a` and `b`, use `(a - b) mod 2^24`, not `a - b`.
+After the wrap, the value is 0 again. This 0 is a new frame: a rule must not take it as
+"no stream".
 The Info DAT has the full value of `producer_frame` only: read its `producer_frame` row.
 
 ## Matching streams on the receiver
