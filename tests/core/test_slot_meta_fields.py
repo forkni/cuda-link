@@ -287,6 +287,7 @@ _FRAME_COUNTERS = ("frames", "write_idx", "producer_frame")
 @pytest.mark.parametrize(
     ("path", "cls"),
     [("in_top/CudaLinkInTOP.cpp", "CudaLinkInTOP"), ("out_top/CudaLinkOutTOP.cpp", "CudaLinkOutTOP")],
+    ids=["in_top", "out_top"],
 )
 def test_frame_counters_in_the_info_chop_wrap_at_2_24(path: str, cls: str) -> None:
     src = (_REPO / "cpp_top" / "src" / path).read_text(encoding="utf-8")
