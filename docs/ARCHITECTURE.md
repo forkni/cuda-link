@@ -668,14 +668,18 @@ return tensors[read_slot]                        ← Zero-copy, 0µs
 
 **Performance**: Re-initialization takes ~50-100μs (one-time cost), does NOT disrupt frame flow.
 
-**C++ TOP resize stalls are an accepted design constraint (PLAN-005 §2.3).** The numbers above
-are the Python producer's. The Out TOP's `reallocate()` instead frees and re-allocates the slot
-ring with `cudaFree`/`cudaMalloc` — both perform an implicit **device-wide synchronization** —
-and `reallocate()`/`teardown()` deliberately hold a 100 ms grace period
-(`kIpcCloseGracePeriodMs`) so receivers can drop their IPC mappings before the allocation
-disappears. A live resolution/format change therefore stalls TD's entire render pipeline for
-~100–140 ms (measured 2026-07-06 from `reallocate: complete, elapsed=...` debug-log lines at
-1080p→4K). The modern fix — stream-ordered pools (`cudaMemPoolCreate` + shareable Win32 handles
+**The C++ Out TOP does not wait at a resize.** The numbers above are the Python producer's. The Out
+TOP's `reallocate()` makes a new slot ring and publishes it. The old ring must stay allocated for
+100 ms more (`kIpcCloseGracePeriodMs`), so that receivers can drop their IPC mappings. The Out TOP
+does not sleep for that time: it puts the old ring in a queue (`cpp_top/src/core/retire_queue.h`),
+and a later cook frees it. A second resize inside the 100 ms skips the cook, so at most two old
+rings exist at one time. Only the destructor waits, because no cook comes after it. Before this
+queue, a live resolution/format change stalled TD's entire render pipeline for ~100–140 ms (measured
+2026-07-06 at 1080p→4K).
+
+What stays is `cudaMalloc`/`cudaFree`: both perform an implicit **device-wide synchronization**. In
+TouchDesigner a resize to 4K RGBA8 took about 7 ms (`reallocate: complete, elapsed=...`) and the
+later free less than 1 ms (`retired rings freed: ...`), on an RTX 4090, 2026-12-26. The modern fix — stream-ordered pools (`cudaMemPoolCreate` + shareable Win32 handles
 
 - `cudaMemPoolExportPointer`) — is incompatible with the 64-byte `cudaIpcMemHandle_t` wire
 protocol: adopting it is a protocol revision, not a tweak. Accepted as-is; revisit only if

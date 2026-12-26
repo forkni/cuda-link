@@ -40,12 +40,6 @@ using cudalink::out_top::WireFormat;
 using cudalink::out_top::mapFromPixelFormat;
 
 namespace {
-// Names the Sleep(100) grace-period literal used at both teardown() and reallocate()'s
-// old-resource-free sites -- a timing-based grace period that gives a receiver time to
-// close its imported IPC handles before this process frees the memory they reference
-// (see the CUDA IPC undefined-behavior note near its call sites below).
-constexpr DWORD kIpcCloseGracePeriodMs = 100;
-
 // Names the Info CHOP channel count returned by getNumInfoCHOPChans() -- must stay in
 // sync with the number of `case` labels in getInfoCHOPChan()'s switch below (frames, cook_us,
 // copy_us, begin_us, end_us, write_idx, num_slots, gpu_ipc_us, gpu_pass_us, producer_frame,
@@ -218,6 +212,11 @@ CudaLinkOutTOP::~CudaLinkOutTOP() {
     // fence discipline as the other catch (...) sites in this file.
     try {
         teardown();
+        // No later cook can free the retired rings: wait here for the time that is left.
+        while (!myRetired.empty()) {
+            Sleep(static_cast<DWORD>(myRetired.wait_ms(steadyNowMs())));
+            freeRetiredRings();
+        }
         if (myStream) {
             cudaStreamDestroy(myStream);
         }
@@ -339,39 +338,10 @@ void CudaLinkOutTOP::closeSegment() {
 void CudaLinkOutTOP::teardown() {
     debugLog("teardown: begin (allocated=" + std::string(myAllocated ? "true" : "false") + ")");
     closeSegment();
-    if (myAllocated) {
-        // Grace period for the receiver to close its imported IPC handles before this
-        // process frees the buffers/events they reference -- same 100ms safety margin
-        // exporter.py::_do_cleanup uses for the identical UB class (CUDA IPC docs: using
-        // an imported handle after the exporter frees the original is undefined).
-        Sleep(kIpcCloseGracePeriodMs);
-    }
+    retireRing();
 
     myConvertScratch.release();
     myConverted = false;
-
-    for (auto* evt : mySlotEvents) {
-        if (evt) {
-            // Non-fatal: teardown must run to completion and reset state regardless of a
-            // single slot's cleanup failure. Logged only (Debug-gated) so a stuck/corrupted
-            // event doesn't silently vanish, but myError is never latched here -- this is
-            // not actionable by the user, and latching would block the state reset below.
-            const cudaError_t err = cudaEventDestroy(evt);
-            if (err != cudaSuccess) {
-                debugLog(std::string("teardown: cudaEventDestroy failed: ") + cudaGetErrorString(err));
-            }
-        }
-    }
-    mySlotEvents.clear();
-    for (auto* devPtr : mySlotDevPtrs) {
-        if (devPtr) {
-            const cudaError_t err = cudaFree(devPtr);
-            if (err != cudaSuccess) {
-                debugLog(std::string("teardown: cudaFree failed: ") + cudaGetErrorString(err));
-            }
-        }
-    }
-    mySlotDevPtrs.clear();
     myRefusedName.reset();
 
     myLayout = SHMLayout(0);
@@ -381,6 +351,48 @@ void CudaLinkOutTOP::teardown() {
     myWriteIdx = 0;
     myStatus = "Idle";
     debugLog("teardown: complete");
+}
+
+void CudaLinkOutTOP::retireRing() {
+    if (mySlotDevPtrs.empty() && mySlotEvents.empty()) {
+        return;
+    }
+    myRetired.add(RetiredRing{std::move(mySlotDevPtrs), std::move(mySlotEvents)}, steadyNowMs());
+    mySlotDevPtrs.clear();
+    mySlotEvents.clear();
+}
+
+void CudaLinkOutTOP::freeRetiredRings() {
+    if (myRetired.empty()) {
+        return;
+    }
+    const std::vector<RetiredRing> due = myRetired.take_due(steadyNowMs());
+    if (due.empty()) {
+        return;
+    }
+    const auto freeStart = std::chrono::steady_clock::now();
+    // Non-fatal: every ring is let go regardless of a single slot's failure. Logged only
+    // (Debug-gated) so a stuck/corrupted event doesn't silently vanish, but myError is never
+    // latched here -- this is not actionable by the user, and a new ring may already be live.
+    for (const RetiredRing& ring : due) {
+        for (auto* evt : ring.events) {
+            const cudaError_t err = cudaEventDestroy(evt);
+            if (err != cudaSuccess) {
+                debugLog(std::string("retired ring: cudaEventDestroy failed: ") + cudaGetErrorString(err));
+            }
+        }
+        for (auto* devPtr : ring.devPtrs) {
+            const cudaError_t err = cudaFree(devPtr);
+            if (err != cudaSuccess) {
+                debugLog(std::string("retired ring: cudaFree failed: ") + cudaGetErrorString(err));
+            }
+        }
+    }
+    debugLog(
+        "retired rings freed: " + std::to_string(due.size()) + ", elapsed=" +
+        std::to_string(
+            std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - freeStart).count()) +
+        "ms");
 }
 
 // ---------------------------------------------------------------------------
@@ -610,21 +622,17 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
         SetEvent(asHandle(myDoorbellHandle));
     }
 
-    // Only now swap the new resources into the live members and let the OLD ones go --
-    // after a grace period, mirroring teardown()'s identical rationale: give a receiver
-    // that was mid-cook against the old session (hasn't yet polled since the commit
-    // above) one poll cycle (~16ms, well under 100ms) to notice VERSION_CHANGED and
-    // relinquish its old imported handles before this process destroys what they refer to.
-    std::vector<void*> oldDevPtrs = std::move(mySlotDevPtrs);
-    std::vector<cudaEvent_t> oldEvents = std::move(mySlotEvents);
+    // Only now swap the new resources into the live members. The OLD ones go to the retire
+    // queue: a receiver that was mid-cook against the old session (hasn't yet polled since
+    // the commit above) gets its grace period to notice VERSION_CHANGED and relinquish its
+    // old imported handles before this process destroys what they refer to.
+    retireRing();
     // release() hands each guard's resource over to the raw-pointer members without
     // freeing it -- from here on the member vectors own them, same as before.
-    mySlotDevPtrs.clear();
     mySlotDevPtrs.reserve(newDevPtrs.size());
     for (auto& guard : newDevPtrs) {
         mySlotDevPtrs.push_back(guard.release());
     }
-    mySlotEvents.clear();
     mySlotEvents.reserve(newEvents.size());
     for (auto& guard : newEvents) {
         mySlotEvents.push_back(guard.release());
@@ -640,32 +648,6 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
     myHeight = height;
     myWriteIdx = 0;
     myAllocated = true;
-
-    // The grace period only protects a receiver that may still hold imported IPC handles to
-    // the OLD resources being freed below -- on the first allocation there are none, so
-    // sleeping would just add a pointless ~100ms hitch to the first cook (and to the
-    // switch-to-a-new-format path's perceived cost, since that is when users notice it).
-    if (!oldDevPtrs.empty() || !oldEvents.empty()) {
-        Sleep(kIpcCloseGracePeriodMs);
-    }
-    // Same non-fatal policy as teardown(): the new resources are already live, so a failed
-    // free of an old one is logged (Debug-gated) but never latches myError.
-    for (auto* evt : oldEvents) {
-        if (evt) {
-            const cudaError_t err = cudaEventDestroy(evt);
-            if (err != cudaSuccess) {
-                debugLog(std::string("reallocate: cudaEventDestroy failed: ") + cudaGetErrorString(err));
-            }
-        }
-    }
-    for (auto* p : oldDevPtrs) {
-        if (p) {
-            const cudaError_t err = cudaFree(p);
-            if (err != cudaSuccess) {
-                debugLog(std::string("reallocate: cudaFree failed: ") + cudaGetErrorString(err));
-            }
-        }
-    }
 
     debugLog("reallocate: complete, elapsed=" +
              std::to_string(
@@ -722,6 +704,9 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
             return;
         }
         myError.clear();
+
+        // Before the Active gate: a TOP that is not Active cooks on and must free them too.
+        freeRetiredRings();
 
         // Step 0/1: cached-diff parameter-change detection + Active gate.
         checkParameterChanges(inputs);
@@ -825,6 +810,12 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
             const char* name = Parameters::evalIpcmemname(inputs);
             if (!name || !*name) {
                 myError = "Ipcmemname is empty";
+                return;
+            }
+            // One new ring per grace period, so a slider drag through many sizes holds no
+            // more than one old ring next to the live one. This cook publishes nothing: the
+            // receivers and this TOP's own output keep the last frame, and TD does not wait.
+            if (!myRetired.empty()) {
                 return;
             }
             if (!reallocate(outW, outH, targetFmt, numSlots, name)) {

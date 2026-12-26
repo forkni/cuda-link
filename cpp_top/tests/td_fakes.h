@@ -72,15 +72,15 @@ protected:
 
 class FakeInput : public TD::OP_TOPInput {
 public:
-    FakeInput() {
+    explicit FakeInput(uint32_t width = kWidth, uint32_t height = kHeight) {
         opPath = "/input";
         opId = 1;
         totalCooks = 0;
         customOP = nullptr;
         const cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar4>();
-        cudaMallocArray(&myInfo.cudaArray, &desc, kWidth, kHeight);
-        textureDesc.width = kWidth;
-        textureDesc.height = kHeight;
+        cudaMallocArray(&myInfo.cudaArray, &desc, width, height);
+        textureDesc.width = width;
+        textureDesc.height = height;
         textureDesc.pixelFormat = TD::OP_PixelFormat::BGRA8Fixed;
         myInfo.textureDesc = textureDesc;
     }
@@ -133,6 +133,8 @@ private:
 class FakeInputs : public TD::OP_Inputs {
 public:
     explicit FakeInputs(const TD::OP_TOPInput* input) : myInput(input) {}
+
+    void connect(const TD::OP_TOPInput* input) { myInput = input; }
 
     std::string name;
     bool active = true;

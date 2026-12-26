@@ -1,4 +1,5 @@
-// out_top_tests -- the real CudaLinkOutTOP class without TouchDesigner: who gets a segment name.
+// out_top_tests -- the real CudaLinkOutTOP class without TouchDesigner: who gets a segment
+// name, and when a ring that a receiver can still have open is freed.
 //
 // Fakes of the TD interfaces give the TOP its parameters and its input texture, and
 // cuda_hooks.h makes single CUDA calls fail. That covers the paths that a live test in
@@ -20,6 +21,7 @@
 #include <utility>
 
 #include "CudaLinkOutTOP.h"
+#include "retire_queue.h"
 #include "sender_liveness.h"
 #include "td_fakes.h"
 
@@ -28,8 +30,11 @@
 // Only here: the headers above must read the same in this file and in CudaLinkOutTOP.cpp,
 // because their inline functions call these too.
 #undef cudaMalloc // the hooks below call the real functions
+#undef cudaFree
+#undef cudaEventDestroy
 #undef cudaEventRecord
 #undef cudaIpcGetEventHandle
+#undef Sleep
 
 using cudalink::core::SHMLayout;
 using namespace td_fakes;
@@ -38,6 +43,11 @@ using namespace td_fakes;
 namespace {
 std::function<void()> g_on_malloc; // runs once, before the next allocation
 int g_mallocs = 0;
+int g_buffers = 0; // allocated now
+int g_frees = 0;
+int g_event_destroys = 0;
+ULONGLONG g_first_free_at = 0; // GetTickCount64() of the first free after reset_counts()
+int g_top_sleeps = 0;          // the calls of the TOP; the waits of the tests do not count
 bool g_fatal_record = false;
 bool g_fail_event_handle = false;
 } // namespace
@@ -49,7 +59,25 @@ cudaError_t cuda_hooks::malloc_device(void** ptr, size_t bytes) {
         g_on_malloc = nullptr;
         hook();
     }
-    return cudaMalloc(ptr, bytes);
+    const cudaError_t status = cudaMalloc(ptr, bytes);
+    g_buffers += status == cudaSuccess ? 1 : 0;
+    return status;
+}
+
+cudaError_t cuda_hooks::free_device(void* ptr) {
+    if (g_frees++ == 0) g_first_free_at = GetTickCount64();
+    --g_buffers;
+    return cudaFree(ptr);
+}
+
+cudaError_t cuda_hooks::event_destroy(cudaEvent_t event) {
+    ++g_event_destroys;
+    return cudaEventDestroy(event);
+}
+
+void cuda_hooks::sleep_ms(DWORD ms) {
+    ++g_top_sleeps;
+    Sleep(ms);
 }
 
 cudaError_t cuda_hooks::event_record(cudaEvent_t event, cudaStream_t stream) {
@@ -119,6 +147,13 @@ public:
 
     // The process that the segment names as its live sender; 0 when it names none.
     uint32_t sender() const { return cudalink::core::running_sender_pid(view, 4096); }
+
+    uint64_t version() const { return cudalink::core::read_version(view); }
+    uint32_t write_idx() const { // plain read: the TOP publishes on this thread
+        uint32_t idx = 0;
+        std::memcpy(&idx, view + cudalink::core::WRITE_IDX_OFFSET, sizeof(idx));
+        return idx;
+    }
 
     // How many of the 3 slots have a byte that is not zero (IPC handles or slot meta).
     int slots_in_use() const {
@@ -287,6 +322,179 @@ void test_a_segment_that_may_not_be_opened_is_not_free(const FakeInput& input) {
     CHECK(contains(node.warning, "is free again"));
 }
 
+// --- The rings that a receiver can still have open ---------------------------------------
+
+constexpr DWORD kGraceMs = static_cast<DWORD>(cudalink::core::kIpcCloseGracePeriodMs);
+
+void reset_counts() {
+    g_mallocs = 0;
+    g_frees = 0;
+    g_event_destroys = 0;
+    g_first_free_at = 0;
+    g_top_sleeps = 0;
+}
+
+void test_a_resize_does_not_wait(const FakeInput& input) {
+    const FakeInput second(128, 32);
+    const FakeInput third(32, 128);
+    const int buffersBefore = g_buffers;
+    const std::string name = begin("resize");
+    {
+        Node node(&input, name);
+        CHECK(node.cook().empty());
+        const Holder receiver(name);
+        CHECK(receiver.view != nullptr);
+        if (!receiver.view) return;
+        const uint64_t version = receiver.version();
+
+        // The first resize is on the wire at once, and the old ring stays allocated.
+        reset_counts();
+        node.inputs.connect(&second);
+        CHECK(node.cook().empty());
+        CHECK(receiver.version() == version + 1);
+        CHECK(receiver.write_idx() == 1);
+        CHECK(node.status() == "128x32");
+        CHECK(g_mallocs == 3);
+        CHECK(g_frees == 0);
+        CHECK(g_event_destroys == 0);
+
+        // A resize inside the grace period skips the cook: the receivers keep the last frame.
+        node.inputs.connect(&third);
+        CHECK(node.cook().empty());
+        CHECK(node.warning.empty());
+        CHECK(receiver.version() == version + 1);
+        CHECK(receiver.write_idx() == 1);
+        CHECK(receiver.sender() == GetCurrentProcessId());
+        CHECK(g_mallocs == 3);
+        CHECK(g_frees == 0);
+
+        // Back at the size on the wire there is nothing to allocate: it publishes.
+        node.inputs.connect(&second);
+        CHECK(node.cook().empty());
+        CHECK(receiver.write_idx() == 2);
+        CHECK(g_frees == 0);
+
+        // After the grace period: the oldest ring is freed and the resize runs.
+        node.inputs.connect(&third);
+        Sleep(kGraceMs + 20);
+        CHECK(node.cook().empty());
+        CHECK(receiver.version() == version + 2);
+        CHECK(node.status() == "32x128");
+        CHECK(g_frees == 3);
+        CHECK(g_event_destroys == 3);
+        CHECK(g_mallocs == 6);
+        CHECK(g_top_sleeps == 0);
+    }
+    CHECK(g_buffers == buffersBefore);
+}
+
+void test_active_off_does_not_wait(const FakeInput& input) {
+    const FakeInput second(128, 32);
+    const int buffersBefore = g_buffers;
+    const std::string name = begin("active_off");
+    Node node(&input, name);
+    CHECK(node.cook().empty());
+    const Holder receiver(name);
+    CHECK(receiver.view != nullptr);
+    if (!receiver.view) return;
+
+    // A resize and Active Off right after it: two rings wait at the same time.
+    reset_counts();
+    node.inputs.connect(&second);
+    CHECK(node.cook().empty());
+    node.inputs.active = false;
+    CHECK(node.cook().empty());
+    CHECK(receiver.sender() == 0); // the receivers see a closed sender at once
+    CHECK(receiver.slots_in_use() == 0);
+    CHECK(g_frees == 0);
+    CHECK(g_buffers == buffersBefore + 6);
+
+    // Active On inside the grace period starts nothing yet; a second Off adds no ring.
+    node.inputs.active = true;
+    CHECK(node.cook().empty());
+    CHECK(receiver.sender() == 0);
+    node.inputs.active = false;
+    CHECK(node.cook().empty());
+    CHECK(g_frees == 0);
+    CHECK(g_mallocs == 3);
+
+    // The cooks of a TOP that is not Active free the rings.
+    Sleep(kGraceMs + 20);
+    CHECK(node.cook().empty());
+    CHECK(g_frees == 6);
+    CHECK(g_event_destroys == 6);
+    CHECK(g_buffers == buffersBefore);
+
+    node.inputs.active = true;
+    CHECK(node.cook().empty());
+    CHECK(receiver.sender() == GetCurrentProcessId());
+    CHECK(g_top_sleeps == 0);
+}
+
+void test_a_new_name_does_not_wait(const FakeInput& input) {
+    const std::string name = begin("rename");
+    Node node(&input, name);
+    CHECK(node.cook().empty());
+    const Holder receiver(name);
+    CHECK(receiver.view != nullptr);
+    if (!receiver.view) return;
+
+    reset_counts();
+    node.inputs.name = name + "_new";
+    CHECK(node.cook().empty());
+    CHECK(receiver.sender() == 0);
+    CHECK(g_frees == 0);
+    CHECK(g_top_sleeps == 0);
+    Sleep(kGraceMs + 20);
+    CHECK(node.cook().empty());
+    CHECK(g_frees == 3);
+    const Holder renamed(name + "_new");
+    CHECK(renamed.view != nullptr);
+    if (!renamed.view) return;
+    CHECK(renamed.sender() == GetCurrentProcessId());
+}
+
+void test_the_delete_waits_for_the_rings(const FakeInput& input) {
+    const int buffersBefore = g_buffers;
+    const std::string name = begin("delete");
+    auto node = std::make_unique<Node>(&input, name);
+    CHECK(node->cook().empty());
+    const Holder receiver(name);
+    CHECK(receiver.view != nullptr);
+    if (!receiver.view) return;
+
+    // No cook comes after the delete, so it is the one place that waits.
+    reset_counts();
+    const ULONGLONG closedAt = GetTickCount64();
+    node.reset();
+    CHECK(receiver.sender() == 0);
+    CHECK(g_frees == 3);
+    CHECK(g_event_destroys == 3);
+    CHECK(g_buffers == buffersBefore);
+    CHECK(g_top_sleeps > 0);
+    // GetTickCount64() moves in steps of up to 16 ms.
+    CHECK(g_first_free_at - closedAt + 16 >= kGraceMs);
+}
+
+void test_a_fatal_error_frees_nothing_before_the_delete(const FakeInput& input) {
+    const FakeInput second(128, 32);
+    const int buffersBefore = g_buffers;
+    auto node = std::make_unique<Node>(&input, begin("fatal_ring"));
+    CHECK(node->cook().empty());
+    node->inputs.connect(&second);
+    reset_counts();
+    g_fatal_record = true;
+    CHECK(!node->cook().empty()); // the resize runs, then the copy of the frame fails
+    g_fatal_record = false;
+    CHECK(g_mallocs == 3);
+    Sleep(kGraceMs + 20);
+    CHECK(contains(node->cook(), "fatal CUDA error latched"));
+    CHECK(g_frees == 0); // no CUDA call in a cook after a fatal error
+    node.reset();
+    CHECK(g_frees == 6);
+    CHECK(g_buffers == buffersBefore);
+}
+
 } // namespace
 
 int main() {
@@ -304,6 +512,11 @@ int main() {
         test_a_sender_that_starts_during_the_allocation(input);
         test_a_failed_first_connect_does_not_block_its_own_name(input);
         test_a_segment_that_may_not_be_opened_is_not_free(input);
+        test_a_resize_does_not_wait(input);
+        test_active_off_does_not_wait(input);
+        test_a_new_name_does_not_wait(input);
+        test_the_delete_waits_for_the_rings(input);
+        test_a_fatal_error_frees_nothing_before_the_delete(input);
     }
     std::printf("out_top_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
