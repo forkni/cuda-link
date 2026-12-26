@@ -19,9 +19,12 @@ it. For the branch rules, see [BRANCHING.md](BRANCHING.md).
   ([ADR-0017](adr/0017-minimum-td-build-2025-32820.md)). That build stops at a "File load version
   conflict" dialog when it opens a file that a newer build saved.
 - Copy each code DAT from `td_exporter/`, then save the `.tox`: Step 8 of
-  [TOX_BUILD_GUIDE.md](TOX_BUILD_GUIDE.md#step-8-save-as-tox). For release 2.5.0, also run
-  `scripts/tox_sender_menu.py` on the COMP before the save. Update the three COMPs of
+  [TOX_BUILD_GUIDE.md](TOX_BUILD_GUIDE.md#step-8-save-as-tox). Update the three COMPs of
   `CUDA_Link_Example.toe` and save it in the same build.
+- Before the save, remove the C++ TOPs of the previous release
+  (`python scripts/install_cpp_top.py uninstall`). A COMP that finds another version turns yellow and
+  shows a warning, and TouchDesigner saves both in the file. The `Status` must be `Idle` in the
+  `.tox`.
 - `TOXES/RELEASES.tsv` has one row: the new file, its sha256, and `td_build` 2025.32820.
 - Remove the previous `.tox` with `git rm`. Its GitHub Release keeps it.
 
