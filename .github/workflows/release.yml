@@ -95,6 +95,8 @@ jobs:
         # GPU/cudart) -- see its module docstring -- unlike test_native_smoke.py,
         # which needs a loaded cudart and can't run on these GPU-less runners.
         shell: pwsh
+        env:
+          CUDALINK_TESTS_REQUIRE_NATIVE: "1"  # a missing extension fails the tests, no skip
         run: |
           # Stop on the first failing python/pip line: without this, pwsh runs on and the step
           # takes the exit code of the last line only (pwsh 7.3+).
@@ -104,7 +106,8 @@ jobs:
           python -c "import cuda_link._native_waiter; print('native extension imported OK')"
           python -c "from cuda_link import td_plugin as t; assert t.has_plugins(), t.plugin_dir(); print('TOP DLLs found:', t.plugin_path('out'), t.plugin_path('in'))"
           python -m pip install pytest pytest-randomly
-          pytest tests/core/test_native_state_machine.py -m requires_native -v
+          # pythonpath: pyproject.toml puts src first, and src has no compiled extension here.
+          pytest tests/core/test_native_state_machine.py -m requires_native -v -o pythonpath=tests
 
       - name: Upload wheels artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
