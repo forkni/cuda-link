@@ -183,7 +183,8 @@ class ImportOutcome(Enum):
 
     NEW_FRAME = auto()  # new frame available; ImportResult.frame is populated
     NO_FRAME = auto()  # ring slot not yet updated by producer
-    SHUTDOWN = auto()  # producer set shutdown flag; Importer is now closed
+    SHUTDOWN = auto()  # producer closed, or its process ended (the log says which).
+    # The Importer waits for the next producer; with reconnect_enabled=False it is closed.
     RECONNECTING = auto()  # SHM version changed; IPC handles reopened (retry next tick)
     TIMEOUT = auto()  # producer event wait exceeded ImportSpec.timeout_ms
 

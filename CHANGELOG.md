@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first one then stayed out. A refused `.tox` Sender or Out TOP now takes a name only after it was
   free for 1 second. A sender that was not refused starts at once, as before. A name whose segment
   may not be opened, for example of a sender that runs as administrator, counts as held.
+- **Receivers notice a sender that crashed.** Before, a sender that crashed or was ended in Task
+  Manager looked like a paused one: the `Importer` returned `NO_FRAME`, and the In TOP and the
+  `.tox` Receiver showed the last frame, without an end when another process held the segment open.
+  All three now watch the sender's process. When it ends, they release the connection and wait for
+  the next sender, and they do not connect to the segment of a dead one. A last frame that the
+  sender announced is still delivered.
 - **An Out TOP with a latched fatal CUDA error tells its receivers that it stopped.** Before, it
   published nothing more but its segment still named a live sender, so receivers waited for frames
   that never came. It now sets the shutdown flag and gives its name back on the next cook, so a
@@ -52,6 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`ImportOutcome.SHUTDOWN` also reports a crash of the producer.** With
+  `ImportPolicy(reconnect_enabled=False)` a crash therefore closes the `Importer`, as a clean close
+  does. Only the log tells the two apart: a crash gives the warning "Producer process ended without
+  a clean close". `TIMEOUT` now means that the producer still runs but its frame does not finish.
+  `Importer.open()` raises `ProtocolError` for a segment whose producer is dead.
 - **CI and release build the Custom TOP DLLs with CUDA 12.8.0 (was 12.6.2).** The next release adds
   native code for RTX 50xx (sm_120). With 12.6.2 those GPUs compiled the kernel from compute_89
   PTX at run time.

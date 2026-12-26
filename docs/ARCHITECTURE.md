@@ -705,9 +705,11 @@ users report resize hitches in practice.
 **Scenario**: TD crashes after `cudaMemcpy` but before `cudaEventRecord`.
 
 **Impact**: On the default CPU-side wait paths, the consumer waits until
-`ImportSpec.timeout_ms` (5 seconds by default) and then returns
-`ImportOutcome.TIMEOUT`; it does not wait indefinitely. The timed-out frame is
-not consumed: the next `get_frame*()` call sees it pending again, but only
+`ImportSpec.timeout_ms` (5 seconds by default), sees that the producer's process
+ended, and returns `ImportOutcome.SHUTDOWN` (see "Producer Crashes" below).
+
+A producer that hangs but still runs gives `ImportOutcome.TIMEOUT` instead. The
+timed-out frame is not consumed: the next `get_frame*()` call sees it pending again, but only
 re-checks its event once instead of blocking for another `timeout_ms`. It returns
 `ImportOutcome.NEW_FRAME` if the event has fired by then, otherwise
 `ImportOutcome.NO_FRAME`, until the event fires or a newer frame is published
@@ -724,6 +726,30 @@ in that case `TIMEOUT` is still reachable.
 `TIMEOUT` means the event stayed "not ready". A hard `cudaEventQuery` error (for
 example a sticky fault in the consumer's context) raises `RuntimeError` instead,
 on both the native waiter (status `CUDA_ERROR`, 5) and the pure-Python wait path.
+
+### Producer Crashes
+
+**Scenario**: The producer's process ends without `close()`: a crash, or an end in Task Manager.
+
+**Impact**: Nobody sets the shutdown flag. The SHM segment and the doorbell event stay for as long
+as one consumer holds them, with a `write_idx` that no longer changes. That state looks the same
+as a paused producer.
+
+**Detection**: Each receiver (`Importer`, `.tox` Receiver, C++ In TOP) opens a handle to the
+process that the header names in `sender_pid`, when it opens the slot handles. When no new frame is there, it
+asks the handle whether the process ended (`WaitForSingleObject` with a timeout of 0). Windows
+does not give the process id to another process while the handle is open, so the answer is exact.
+Before a receiver reports the crash, it reads the segment once more: the producer may have written
+a last frame or the shutdown flag just before its exit.
+
+**Result**: The receiver releases its handles and waits for the next producer. The `Importer`
+returns `ImportOutcome.SHUTDOWN` and logs a warning that names the crash; with
+`reconnect_enabled=False` it closes. While another process holds the dead segment, no receiver
+connects to it.
+
+**Limits**: A producer that this process may not open, for example one that runs as administrator,
+is not watched. The receiver then waits without an end, as it did before 2.4.0. After a restart of the
+receiver, the check can no longer tell a dead producer from a new process with the same id.
 
 ### Consumer Crashes
 

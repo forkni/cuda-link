@@ -347,6 +347,8 @@ print("Clean shutdown complete")
 
 **Key**: The importer **automatically detects** the shutdown flag and returns
 `ImportOutcome.SHUTDOWN` from `get_frame()`. No polling or manual SHM reading needed.
+A TouchDesigner that crashes or is ended in Task Manager sets no flag. The importer then sees that
+its process ended, and returns `SHUTDOWN` too. The log says which of the two it was.
 
 ---
 

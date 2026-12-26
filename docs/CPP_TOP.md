@@ -250,6 +250,21 @@ The code is `core/sender_liveness.h` (the segment rule and the 1 second rule) an
 `cpp_top/tests/out_top_tests.cpp` runs the Out TOP class with fakes of the TouchDesigner interfaces
 and with CUDA calls that fail on request. It runs in ctest when a GPU is present.
 
+### When the sender crashes
+
+A sender that crashes, or that is ended in Task Manager, sets no shutdown flag. The In TOP holds a
+handle to the process of the sender and asks it on each cook without a new frame. When the process
+ended, the In TOP closes the connection, keeps the last frame on its output and waits for the next
+sender. The Info DAT row `last_error` names the crash. The row `status` shows `Producer exited` for
+one cook, and then `Waiting for producer`.
+
+While another receiver holds the segment of the dead sender, the In TOP does not connect to it. A
+sender that runs as administrator cannot be watched from a TouchDesigner that does not. The In TOP
+then keeps the connection, as it did before 2.4.0.
+
+The code is `common/process_watch.h`. `cpp_top/tests/in_top_tests.cpp` runs the In TOP class with a
+child process that the test ends. It runs in ctest when a GPU is present.
+
 ## In TOP parameters
 
 These parameters are on the page "Settings". The TOP also has the pages "Info" and "Common"

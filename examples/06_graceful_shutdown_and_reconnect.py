@@ -22,12 +22,14 @@ HOW TO RUN
 
 WHAT IT TEACHES
     * The two distinct "producer went away" signals and what each demands:
-        SHUTDOWN      — clean close; the Importer is now CLOSED and it is on
-                        YOU to open a new one when the producer returns.
+        SHUTDOWN      — the producer closed, or its process ended (a crash).
+                        This script closes the Importer and opens a new one
+                        when the producer returns.
         RECONNECTING  — in-place restart; the importer already reopened its
                         IPC handles, just keep polling.
       Which one you observe is a timing race — handle both.
-    * TIMEOUT as the "producer died uncleanly" signal.
+    * TIMEOUT as the "producer hangs" signal: its process still runs, but its
+      frame does not finish.
     * Idempotent cleanup wired to Windows console-control events via
       cuda_link._console.install_console_ctrl_handler (no-op off Windows),
       plus KeyboardInterrupt + finally — one cleanup path, three triggers.
@@ -203,14 +205,14 @@ def main() -> int:
                     print("  RECONNECTING — importer reopened IPC handles itself")
 
                 elif result.outcome is ImportOutcome.SHUTDOWN:
-                    # Clean close: the importer is now closed for good.  Count
-                    # the session and let the outer loop reconnect fresh.
+                    # The producer closed or crashed.  Count the session and
+                    # let the outer loop reconnect fresh.
                     sessions_survived += 1
-                    print(f"  SHUTDOWN — session {sessions_survived} ended cleanly ({session_frames} frames)")
+                    print(f"  SHUTDOWN — session {sessions_survived} ended ({session_frames} frames)")
                     break
 
                 elif result.outcome is ImportOutcome.TIMEOUT:
-                    # No clean flag, no event — the producer died or hung.
+                    # The producer runs, but its frame does not finish: it hangs.
                     # Same recovery as SHUTDOWN: reconnect via the outer loop.
                     print("  TIMEOUT — producer unresponsive; attempting reconnect")
                     break

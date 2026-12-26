@@ -273,6 +273,41 @@ def make_connected_importer(
     )
 
 
+class FakeProcesses:
+    """Stands for the processes of the system: ``watch`` replaces ``_doorbell.ProcessWatch``.
+
+    A test ends the process of a sender with ``dead.add(pid)``. ``at_exit`` is called when a
+    watch sees that a process ended, just before it says so: the place of a sender's last write.
+    """
+
+    def __init__(self) -> None:
+        self.dead: set[int] = set()
+        self.watched: list[int] = []  # the pid of each open watch
+        self.at_exit = lambda: None
+
+    def watch(self, pid: int) -> _FakeProcessWatch:
+        return _FakeProcessWatch(self, pid)
+
+
+class _FakeProcessWatch:
+    def __init__(self, processes: FakeProcesses, pid: int) -> None:
+        self._processes = processes
+        self._pid = pid
+        self._open = True
+        processes.watched.append(pid)
+
+    def exited(self) -> bool:
+        if self._pid not in self._processes.dead:
+            return False
+        self._processes.at_exit()
+        return True
+
+    def close(self) -> None:
+        if self._open:
+            self._open = False
+            self._processes.watched.remove(self._pid)
+
+
 def make_bare_runtime_api(*, install_errcheck: bool = False, cudart: object | None = None) -> object:
     """Build a CUDARuntimeAPI without running __init__ (no GPU / DLL load).
 
