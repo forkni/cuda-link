@@ -19,6 +19,7 @@
 #include "../common/gpu_timer.h"
 #include "../common/raii_handles.h"
 #include "../common/sender_names.h"
+#include "../core/retire_queue.h"
 #include "../core/ring_writer.h"
 #include "../core/sender_liveness.h"
 #include "../core/shm_layout.h"
@@ -61,10 +62,17 @@ private:
     // CudaLinkInTOP::checkParameterChanges).
     void checkParameterChanges(const TD::OP_Inputs* inputs);
 
-    // Publishes shutdown_flag=1 (if a segment is open) and frees every IPC/device/SHM
-    // resource. Called on Active On->Off, on parameter changes that require a fresh
-    // session, and from the destructor.
+    // Publishes shutdown_flag=1 (if a segment is open), gives the SHM resources back and
+    // retires the ring: a later cook, or the destructor, frees it. Called on Active On->Off,
+    // on parameter changes that require a fresh session, and from the destructor.
     void teardown();
+
+    // Moves the live ring to myRetired: a receiver can still have it open, so it is freed
+    // kIpcCloseGracePeriodMs later. Does nothing without a ring.
+    void retireRing();
+
+    // Frees the retired rings whose grace period is over. Never waits for one.
+    void freeRetiredRings();
 
     // The part of teardown() without CUDA calls: shutdown flag, doorbell, zeroed handles, then
     // the mapping, the doorbell and the name are given back. Also for a TOP with a latched
@@ -139,6 +147,14 @@ private:
     // Per-slot device resources, sized to myLayout.num_slots() once allocated.
     std::vector<void*> mySlotDevPtrs;
     std::vector<cudaEvent_t> mySlotEvents;
+
+    // Rings that this TOP stopped using, until no receiver can have them open. At most two: a
+    // resize runs only when the queue is empty, and a teardown can follow it at once.
+    struct RetiredRing {
+        std::vector<void*> devPtrs;
+        std::vector<cudaEvent_t> events;
+    };
+    cudalink::core::RetireQueue<RetiredRing> myRetired;
 
     // Common page path: linear copy of the input for the resize/convert kernel (grows
     // only; freed in teardown), and whether the last cook took that path (Info CHOP).

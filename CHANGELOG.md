@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   published nothing more but its segment still named a live sender, so receivers waited for frames
   that never came. It now sets the shutdown flag and gives its name back on the next cook, so a
   new Out TOP can take the name while the broken one still exists.
+- **The C++ Out TOP no longer freezes TouchDesigner for 100 ms.** It waited on TD's main thread at
+  each change of resolution, pixel format, `Ipcmemname` or `Active`, so that receivers could close
+  the old GPU buffers before it freed them. TD dropped about 6 frames at 60 FPS. The old buffers
+  now stay allocated for the same 100 ms, and a later cook frees them. A second change inside the
+  100 ms skips the cook: receivers keep the last frame until the new size can start. Only a delete
+  of the Out TOP or the exit of TD still waits. See "Teardown grace period" in `docs/CPP_TOP.md`.
 - **The Info CHOP channels `frames` and `write_idx` stay exact after 2^24 frames.** Both TOPs
   showed them as a plain float32 cast, which is exact only below 2^24. Above it the value
   changed only at each 2nd, 4th, 8th... frame, so a receiver that finds new frames by a change

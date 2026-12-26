@@ -819,20 +819,35 @@ A use of such a handle is undefined behavior. So the Out TOP does these steps fi
 
 1. It sets the shutdown flag and rings the doorbell event.
 2. It writes zeros over the IPC handles in the segment.
-3. It waits 100 ms (`kIpcCloseGracePeriodMs`) so that the receiver can close its handles.
+3. It keeps the buffers and their events for 100 ms more (`kIpcCloseGracePeriodMs`), so that the
+   receiver can close its handles. Then it frees them.
 
-The wait is on TD's main thread. Thus TD drops about 6 frames at 60 FPS when:
+At a new resolution or pixel format, it makes the new ring and publishes it at once. The old ring
+gets step 3 only.
 
-- you set `Active` Off, or you remove or close the Out TOP;
-- you change `Ipcmemname` while the Out TOP is active (the old segment is closed);
-- the input changes resolution or pixel format (the ring is made again, and the old buffers
-  are freed after the wait).
+TD does not wait for these 100 ms. The Out TOP puts the old ring in a queue
+(`cpp_top/src/core/retire_queue.h`), and a later cook frees it, also with `Active` Off. Thus:
+
+- After a change of resolution or pixel format, `Ipcmemname` or `Active`, the next new ring can
+  start 100 ms later at the earliest. Until then the Out TOP skips each cook that needs one: it
+  publishes nothing, and it and its receivers keep the last frame. If you drag a resolution slider,
+  the receivers get about 8 sizes per second, and also the last size. This is the same while the
+  timeline is paused.
+- For these 100 ms the GPU memory holds the old ring and the new one.
+- If the Out TOP stops cooking in these 100 ms (its input is disconnected, or its `Allow Cooking`
+  flag is Off), it keeps the old ring until it cooks again or is deleted.
+
+These steps still block TD's main thread:
+
+- When you delete the Out TOP or close TD, no later cook can free the ring. So the Out TOP waits
+  there for up to 100 ms.
+- `cudaMalloc` and `cudaFree` synchronize the full GPU. In TouchDesigner on an RTX 4090, a new ring
+  of 3 slots took about 2 ms at 1920x1080 and 7 ms at 3840x2160 (8-bit RGBA), and the later cook that
+  freed the old ring took less than 1 ms. No frame was longer than 19 ms at 60 FPS (2025.33550,
+  2026-12-26). With more work on the GPU these calls take longer.
 
 `Numslots` is greyed out while `Active` is On. A new value takes effect at the next
 `Active` On.
-
-The first allocation does not wait: there are no old handles. Change these parameters and
-the format before a show, not during it.
 
 ## Trust model
 

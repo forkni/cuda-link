@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include "frame_step.h"
 #include "frame_wait.h"
 #include "pixel_codec.h"
+#include "retire_queue.h"
 #include "ring_reader.h"
 #include "ring_writer.h"
 #include "sender_liveness.h"
@@ -716,6 +718,45 @@ void test_refused_name() {
     CHECK(toggled.may_take(false, 1));
 }
 
+// --- Retired rings (retire_queue.h) ------------------------------------------------------
+
+void test_retire_queue() {
+    g_ctx = "retire_queue";
+    using Rings = std::vector<int>;
+    constexpr int64_t kGrace = kIpcCloseGracePeriodMs;
+
+    RetireQueue<int> q;
+    CHECK(q.empty());
+    CHECK(q.wait_ms(1'000) == 0);
+    CHECK(q.take_due(1'000).empty());
+
+    // Two teardowns inside one grace period: each ring has its own time, the oldest is first.
+    q.add(1, 1'000);
+    q.add(2, 1'040);
+    CHECK(!q.empty());
+    CHECK(q.take_due(1'000 + kGrace - 1).empty());
+    CHECK(q.wait_ms(1'000) == kGrace + 40); // until the last one is due
+    CHECK(q.take_due(1'000 + kGrace) == Rings{1});
+    CHECK(q.take_due(1'000 + kGrace).empty()); // each ring comes out once
+    CHECK(!q.empty());
+    CHECK(q.wait_ms(1'000 + kGrace) == 40);
+    CHECK(q.take_due(1'040 + kGrace) == Rings{2});
+    CHECK(q.empty());
+
+    // After a stall of the cooks, all of them come out in one call.
+    q.add(3, 2'000);
+    q.add(4, 2'050);
+    CHECK(q.wait_ms(9'000) == 0); // not negative
+    CHECK((q.take_due(9'000) == Rings{3, 4}));
+    CHECK(q.empty());
+
+    // The queue takes a ring that can only be moved.
+    RetireQueue<std::unique_ptr<int>> owned;
+    owned.add(std::make_unique<int>(5), 0);
+    const std::vector<std::unique_ptr<int>> due = owned.take_due(kGrace);
+    CHECK(due.size() == 1 && *due.front() == 5);
+}
+
 #ifdef _WIN32
 void test_sender_names() {
     g_ctx = "sender_names";
@@ -938,6 +979,7 @@ int main(int argc, char** argv) {
     test_doorbell_event_name();
     test_running_sender_pid();
     test_refused_name();
+    test_retire_queue();
 #ifdef _WIN32
     test_sender_names();
 #endif
