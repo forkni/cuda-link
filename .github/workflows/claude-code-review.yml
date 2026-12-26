@@ -60,7 +60,8 @@ jobs:
             --allowedTools "mcp__github_inline_comment__create_inline_comment"
 
       # The review step is continue-on-error, so this step alone decides the job's colour: red when the
-      # review did not run or could not post. Findings of a review that ran never make the job red.
+      # review did not run, could not post, or posted nothing after a denied tool call. Findings of a
+      # review that ran never make the job red.
       - name: Confirm that the review ran
         if: ${{ !cancelled() }}
         env:
@@ -81,6 +82,29 @@ jobs:
               | length' "$EXECUTION_FILE")
           fi
           if [ "$CONCLUSION" = success ] && [ "$denied" = 0 ]; then
+            # A run can succeed and post nothing. A failed lookup stops the step, so the job is red.
+            posted=
+            for list in "issues/$PR/comments" "pulls/$PR/comments" "pulls/$PR/reviews"; do
+              ids=$(gh api "repos/$REPO/$list" --paginate -q '.[] | select(.user.login == "claude[bot]") | .id')
+              posted="$posted$ids"
+            done
+            if [ -n "$posted" ]; then
+              exit 0
+            fi
+            # Show the final answer and the names of the denied tools only: the repository is public.
+            answer=$(jq -r '[.[] | select(.type == "result")] | last | .result // "no text"' "$EXECUTION_FILE")
+            tools=$(jq -r '[.[] | select(.type == "result") | .permission_denials[]?.tool_name]
+              | unique | join(", ")' "$EXECUTION_FILE")
+            # The "> " prefix keeps a line of the answer from acting as a workflow command in the log.
+            answer=${answer:0:4000}
+            nl=$'\n'
+            printf '## Claude review posted nothing\n\nDenied tools: %s\n\n%s\n' \
+              "${tools:-none}" "> ${answer//$nl/$nl> }" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ -n "$tools" ]; then
+              echo "::error::Claude review posted nothing, and these tools were denied: $tools"
+              exit 1
+            fi
+            echo "::notice::Claude review posted nothing and no tool was denied. See the job summary."
             exit 0
           fi
 
