@@ -8,6 +8,10 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     target-branch: development
+    # claude-code-review.yml must be the same on master and development, or the action skips the
+    # review. Bump this action by hand, in both workflows, on both branches.
+    ignore:
+      - dependency-name: "anthropics/claude-code-action"
     schedule:
       interval: weekly
     groups:
