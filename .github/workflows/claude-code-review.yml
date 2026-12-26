@@ -28,6 +28,9 @@ jobs:
       ANTHROPIC_DEFAULT_OPUS_MODEL: claude-sonnet-5-6
       ANTHROPIC_DEFAULT_SONNET_MODEL: claude-sonnet-5-6
       ANTHROPIC_DEFAULT_HAIKU_MODEL: claude-sonnet-5-6
+      # The action stops at the first result message. With a subagent in the background, that is
+      # only "waiting for the agents", and the review never runs.
+      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
     runs-on: ubuntu-latest
     timeout-minutes: 10  # Prevent runaway workflows
     permissions:
