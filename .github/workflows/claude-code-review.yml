@@ -43,6 +43,10 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Note the start of the review
+        id: start
+        run: echo "since=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Run Claude Code Review
         id: claude-review
         continue-on-error: true  # Don't fail PR status if Claude has issues
@@ -71,6 +75,7 @@ jobs:
           REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SINCE: ${{ steps.start.outputs.since }}
         run: |
           workflow=.github/workflows/claude-code-review.yml
 
@@ -82,10 +87,12 @@ jobs:
               | length' "$EXECUTION_FILE")
           fi
           if [ "$CONCLUSION" = success ] && [ "$denied" = 0 ]; then
-            # A run can succeed and post nothing. A failed lookup stops the step, so the job is red.
+            # A run can succeed and post nothing. Count only the posts of this run, not of an earlier
+            # one. A failed lookup stops the step, so the job is red.
             posted=
             for list in "issues/$PR/comments" "pulls/$PR/comments" "pulls/$PR/reviews"; do
-              ids=$(gh api "repos/$REPO/$list" --paginate -q '.[] | select(.user.login == "claude[bot]") | .id')
+              ids=$(gh api "repos/$REPO/$list" --paginate -q '.[] | select(.user.login == "claude[bot]"
+                and (.submitted_at // .updated_at) >= env.SINCE) | .id')
               posted="$posted$ids"
             done
             if [ -n "$posted" ]; then
