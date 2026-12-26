@@ -2,6 +2,10 @@
 //
 // They give a TOP its parameters and its input texture. Every call that the TOPs do not make
 // returns nothing.
+//
+// A test can cook a TOP with FakeInputs::connected = false. TouchDesigner does not: it shows "Not
+// enough sources specified" and does not call execute(). Such a test proves nothing about the live
+// node (docs/CPP_TOP.md, "One sender per name").
 
 #pragma once
 
