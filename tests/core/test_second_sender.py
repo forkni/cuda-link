@@ -23,7 +23,7 @@ import pytest
 from cuda_link import ExportPolicy, FrameSpec
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link.cuda_runtime_types import CudaIpcError, SenderConflictError
-from cuda_link.exporter import _OPEN_EXPORTERS, Exporter, _process_is_running
+from cuda_link.exporter import _OPEN_EXPORTERS, Exporter, _process_is_running, sender_conflict
 from cuda_link.shm_protocol import (
     MAGIC_OFFSET,
     NUM_SLOTS_OFFSET,
@@ -415,6 +415,49 @@ def test_a_segment_that_cannot_be_read_is_taken_over(monkeypatch: pytest.MonkeyP
             assert read_sender_pid(segment.buf) == os.getpid()
         finally:
             exporter.close()
+
+
+# ---------------------------------------------------------------------------
+# sender_conflict: the same answer, without an Exporter
+# ---------------------------------------------------------------------------
+
+
+def test_sender_conflict_is_none_for_a_free_name_and_creates_nothing() -> None:
+    spec = _spec()
+
+    assert sender_conflict(spec.shm_name) is None
+
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=spec.shm_name)
+
+
+def test_sender_conflict_gives_the_text_of_the_error_that_open_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    in_process, other_process = _spec(), _spec()
+    monkeypatch.setattr("cuda_link.exporter._process_is_running", lambda pid: True)
+    first = _open(in_process)
+    try:
+        with _segment_of_a_sender(other_process, sender_pid=_OTHER_PID) as segment:
+            before = bytes(segment.buf)
+            for spec in (in_process, other_process):
+                with pytest.raises(SenderConflictError) as refused:
+                    _open(spec)
+                assert sender_conflict(spec.shm_name) == str(refused.value)
+            assert bytes(segment.buf) == before
+    finally:
+        first.close()
+
+    assert sender_conflict(in_process.shm_name) is None
+
+
+@pytest.mark.parametrize(("closed", "running"), [(True, True), (False, False)], ids=["closed", "crashed"])
+def test_sender_conflict_is_none_for_a_sender_that_is_gone(
+    monkeypatch: pytest.MonkeyPatch, closed: bool, running: bool
+) -> None:
+    spec = _spec()
+    monkeypatch.setattr("cuda_link.exporter._process_is_running", lambda pid: running)
+
+    with _segment_of_a_sender(spec, sender_pid=_OTHER_PID, closed=closed):
+        assert sender_conflict(spec.shm_name) is None
 
 
 def test_a_segment_of_another_protocol_is_taken_over(monkeypatch: pytest.MonkeyPatch) -> None:

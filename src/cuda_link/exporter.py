@@ -134,6 +134,43 @@ def _process_is_running(pid: int) -> bool:
     return True
 
 
+def _segment_conflict(shm_name: str, buf: memoryview) -> str | None:
+    """Why the running sender of another process keeps us off this open segment; None when free."""
+    try:
+        sender_pid = running_sender_pid(buf)
+    except (OSError, BufferError, IndexError, ValueError):
+        return None  # an unreadable header names no sender
+    if sender_pid not in (0, os.getpid() & 0xFFFFFFFF) and _process_is_running(sender_pid):
+        return (
+            f"SharedMemory {shm_name!r} already has a running sender (process {sender_pid}); "
+            "close that sender or use a different shm_name"
+        )
+    return None
+
+
+def _in_process_conflict(shm_name: str) -> str:
+    return f"SharedMemory {shm_name!r} already has a sender in this process; close it or use a different shm_name"
+
+
+def sender_conflict(shm_name: str) -> str | None:
+    """Why ``Exporter.open()`` would refuse *shm_name* now; None when the name is free.
+
+    Takes nothing and allocates nothing, so a refused sender can ask again and again. The
+    text is the one of the ``SenderConflictError`` that ``open()`` raises. The caller must
+    not hold the name itself.
+    """
+    if _OPEN_EXPORTERS.get(shm_name) is not None:
+        return _in_process_conflict(shm_name)
+    try:
+        existing = SharedMemory(name=shm_name)
+    except FileNotFoundError:
+        return None
+    try:
+        return _segment_conflict(shm_name, existing.buf)
+    finally:
+        existing.close()
+
+
 _NVTX_EXPORTER_SLOT_NAMES: tuple[str, ...] = _nvtx.slot_names("cudalink.exporter.slot")
 
 _EXPORTER_PROFILE_REGIONS: tuple[str, ...] = (
@@ -337,26 +374,18 @@ class Exporter:
         name = self._spec.shm_name
         other = _OPEN_EXPORTERS.get(name)
         if other is not None and other is not self:
-            raise SenderConflictError(
-                f"SharedMemory {name!r} already has a sender in this process; close it or use a different shm_name"
-            )
+            raise SenderConflictError(_in_process_conflict(name))
         try:
             existing = SharedMemory(name=name)
         except FileNotFoundError:
             return
         try:
             existing_size = existing.size
-            try:
-                sender_pid = running_sender_pid(existing.buf)
-            except (OSError, BufferError, IndexError, ValueError):
-                sender_pid = 0  # unreadable: the open below writes a fresh header
+            conflict = _segment_conflict(name, existing.buf)
         finally:
             existing.close()
-        if sender_pid not in (0, os.getpid() & 0xFFFFFFFF) and _process_is_running(sender_pid):
-            raise SenderConflictError(
-                f"SharedMemory {name!r} already has a running sender (process {sender_pid}); "
-                "close that sender or use a different shm_name"
-            )
+        if conflict is not None:
+            raise SenderConflictError(conflict)
         required = self._layout.total_size
         if existing_size < required:
             raise RuntimeError(

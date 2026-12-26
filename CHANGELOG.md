@@ -15,6 +15,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The C++ Out TOP refuses a name that a live sender holds.** Before, it wrote its own header and
+  IPC handles over the running sender's, for example when an active Out TOP was copied. Neither
+  sender got an error, and the receivers read a mix of the two. The Out TOP now shows an error, as
+  the Python `Exporter` does since 2.1.0, before any GPU allocation and without a write to the
+  segment. It checks for a sender in another process, another Out TOP in this process, and a
+  `.tox` Sender in this process. A sender that closed or crashed leaves the name free. Not covered:
+  two senders that start in the same instant, and a `.tox` Sender that starts on the name of an Out
+  TOP in the same TouchDesigner process. See "One sender per name" in `docs/CPP_TOP.md`.
+- **A refused sender no longer takes the name in the middle of a size change.** A `.tox` Sender
+  closes and opens again when its input size changes, which leaves its name free for about 100 ms.
+  A second Sender that was refused on this name tried again on each cook and could take it, and the
+  first one then stayed out. A refused `.tox` Sender or Out TOP now takes a name only after it was
+  free for 1 second. A sender that was not refused starts at once, as before. A name whose segment
+  may not be opened, for example of a sender that runs as administrator, counts as held.
+- **An Out TOP with a latched fatal CUDA error tells its receivers that it stopped.** Before, it
+  published nothing more but its segment still named a live sender, so receivers waited for frames
+  that never came. It now sets the shutdown flag and gives its name back on the next cook, so a
+  new Out TOP can take the name while the broken one still exists.
 - **The Info CHOP channels `frames` and `write_idx` stay exact after 2^24 frames.** Both TOPs
   showed them as a plain float32 cast, which is exact only below 2^24. Above it the value
   changed only at each 2nd, 4th, 8th... frame, so a receiver that finds new frames by a change
