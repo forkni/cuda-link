@@ -10,6 +10,12 @@ updates:
     target-branch: development
     schedule:
       interval: weekly
+    # claude-code-action skips itself unless claude-code-review.yml is identical
+    # to the copy on the default branch, so a pin bump on development alone turns
+    # every review into a green no-op. Bump it by hand, on master and development
+    # together.
+    ignore:
+      - dependency-name: anthropics/claude-code-action
     groups:
       actions:
         patterns:
