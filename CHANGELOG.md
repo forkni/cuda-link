@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-26
+
 ### Added
 
 - **A list of the running senders.** `cuda_link.list_senders()` returns the name, process, program,
