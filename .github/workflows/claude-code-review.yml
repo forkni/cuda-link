@@ -94,7 +94,9 @@ jobs:
                 else "The run did not report success." end' "$EXECUTION_FILE")
           else
             # The action skipped itself or did not start. It refuses a PR that edits this workflow.
-            if gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[].filename' | grep -qxF "$workflow"; then
+            # Read the whole list first: grep -q on a pipe can stop gh early, which pipefail counts as a failure.
+            files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[].filename')
+            if grep -qxF "$workflow" <<<"$files"; then
               echo "::notice::No Claude review: this PR edits $workflow, and the action refuses such a PR."
               exit 0
             fi
