@@ -23,7 +23,8 @@ Environment variables (all optional):
     CUDALINK_RECEIVER_DEVICE       GPU device index           (default: 0)
     CUDALINK_RECEIVER_TIMEOUT_MS   Frame-wait timeout ms      (default: 5000)
     CUDALINK_RECEIVER_REPORT_EVERY Frames between status lines (default: 150)
-    CUDALINK_RECEIVER_FRAME_MODE   numpy | torch | cupy       (default: torch)
+    CUDALINK_RECEIVER_FRAME_MODE   numpy | torch | cupy       (default: torch; when it cannot be
+                                   used: cupy, then numpy)
     CUDALINK_IMPORT_PROFILE        1 = enable lib debug logging
 """
 
@@ -168,6 +169,37 @@ REPORT_EVERY = int(os.environ.get("CUDALINK_RECEIVER_REPORT_EVERY", "150"))
 FRAME_MODE = os.environ.get("CUDALINK_RECEIVER_FRAME_MODE", "torch").lower()
 
 
+def _library_problem(name: str) -> str | None:
+    """Why ``name`` (torch or cupy) cannot hold a frame on the GPU here; None when it can."""
+    try:
+        module = __import__(name)
+        usable = module.cuda.is_available() if name == "torch" else module.cuda.runtime.getDeviceCount() > 0
+    except Exception as exc:  # noqa: BLE001 -- not installed, a broken install, or no driver
+        return str(exc) or type(exc).__name__
+    return None if usable else "it has no CUDA device (a CPU-only build?)"
+
+
+def _choose_frame_mode(requested: str) -> str:
+    """``requested``, or the next library that this Python can use: torch, cupy, numpy.
+
+    cupy comes before numpy because it keeps the frame on the GPU, as torch does.
+    """
+    if requested == "numpy":
+        return requested
+    problem = _library_problem(requested)
+    if problem is None:
+        return requested
+    mode = "cupy" if requested == "torch" and _library_problem("cupy") is None else "numpy"
+    cost = " (each frame is copied to the CPU)" if mode == "numpy" else ""
+    print(f"[receiver] {requested!r} cannot be used in this Python: {problem}", flush=True)
+    print(f"[receiver]   {sys.executable}", flush=True)
+    print(
+        f"[receiver]   using {mode}{cost}. Set CUDALINK_RECEIVER_FRAME_MODE={mode} to hide this message.",
+        flush=True,
+    )
+    return mode
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -219,30 +251,12 @@ def main() -> None:
 
     # Resolve frame-fetch callable once — avoids per-iteration dispatch overhead
     # and lets the timing wrapper cover all three modes uniformly.
-    if FRAME_MODE == "torch":
-        get_frame = importer.get_frame
-    elif FRAME_MODE == "cupy":
-        get_frame = importer.get_frame_cupy
-    elif FRAME_MODE == "numpy":
-        get_frame = importer.get_frame_numpy
-    else:
+    getters = {"torch": importer.get_frame, "cupy": importer.get_frame_cupy, "numpy": importer.get_frame_numpy}
+    if FRAME_MODE not in getters:
         print(f"[receiver] ERROR: unknown CUDALINK_RECEIVER_FRAME_MODE={FRAME_MODE!r} (expected: numpy, torch, cupy)")
         sys.exit(1)
-
-    # Pre-flight: verify the requested library is importable now, before the loop starts.
-    # Falls back to numpy with a warning rather than exiting mid-run on RuntimeError.
-    effective_mode = FRAME_MODE
-    if FRAME_MODE in ("torch", "cupy"):
-        try:
-            __import__(FRAME_MODE)
-        except ImportError:
-            print(
-                f"[receiver] WARNING: {FRAME_MODE!r} not installed — falling back to numpy. "
-                f"(Set CUDALINK_RECEIVER_FRAME_MODE=numpy to suppress.)",
-                flush=True,
-            )
-            effective_mode = "numpy"
-            get_frame = importer.get_frame_numpy
+    effective_mode = _choose_frame_mode(FRAME_MODE)
+    get_frame = getters[effective_mode]
 
     profile_on = os.environ.get("CUDALINK_IMPORT_PROFILE", "0") == "1"
     frame_count = 0
