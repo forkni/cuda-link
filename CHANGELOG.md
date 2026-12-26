@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-26
+
 ### Removed
 
 - **Python 3.9 support.** `requires-python` is now `>=3.10`. Current releases of torch, NumPy,
@@ -78,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   posts a `gpu/4090` commit status with the GPU, driver and CUDA versions. It refuses a dirty tree
   or a commit GitHub doesn't have. Nothing in CI requires the status yet; TESTING_GUIDE.md
   "GPU gate" shows the optional merge and release checks.
+- **`tests/td/fixtures/glue_v2.3.2/`.** The differential test (ADR-0018) now also runs the shipped
+  2.3.2 `.tox` glue against the current package.
 
 ### Changed
 
@@ -86,9 +90,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does. Only the log tells the two apart: a crash gives the warning "Producer process ended without
   a clean close". `TIMEOUT` now means that the producer still runs but its frame does not finish.
   `Importer.open()` raises `ProtocolError` for a segment whose producer is dead.
-- **CI and release build the Custom TOP DLLs with CUDA 12.8.0 (was 12.6.2).** The next release adds
+- **CI and release build the Custom TOP DLLs with CUDA 12.8.0 (was 12.6.2).** This release adds
   native code for RTX 50xx (sm_120). With 12.6.2 those GPUs compiled the kernel from compute_89
   PTX at run time.
+- **The example receiver uses CuPy before NumPy when its Python has no usable torch.** The launcher
+  starts the system Python, which often has no torch. The example then used NumPy, which copies
+  each frame to the CPU. CuPy keeps the frame on the GPU. A torch or CuPy without a CUDA device now
+  also falls back; before, it stopped the example at the start. The message names the Python
+  that lacks the library.
+- **The 2.4.0 `.tox` needs an installed `cuda_link` 2.4.0 or later.** Its Sender calls functions that
+  2.3.2 does not have, so it refuses an older install and shows which version it needs. Update the
+  install first. A 2.3.x `.tox` also accepts a 2.4.0 install (ADR-0018), but has none of the changes
+  to the `.tox` above. A `.tox` before 2.3.0 accepts only an install of its own version.
 
 ## [2.3.2] - 2026-11-28
 
