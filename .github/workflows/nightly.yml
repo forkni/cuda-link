@@ -92,7 +92,7 @@ jobs:
       - name: Install dependencies (from committed lock)
         run: uv sync --locked --extra dev
       - name: Run tests
-        run: uv run pytest tests/ -m "not requires_cuda and not requires_native and not quarantine" -q
+        run: uv run pytest tests/ -m "not requires_cuda and not requires_native and not quarantine" -q -rs
 
   quarantine-watch:
     name: Quarantined tests (capped reruns, non-blocking)
@@ -133,4 +133,4 @@ jobs:
       - name: Install refreshed graph and run tests
         run: |
           uv sync --extra dev
-          uv run pytest tests/ -m "not requires_cuda and not requires_native and not quarantine" -q
+          uv run pytest tests/ -m "not requires_cuda and not requires_native and not quarantine" -q -rs

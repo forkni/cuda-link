@@ -245,7 +245,7 @@ jobs:
           -m "not requires_cuda and not requires_native and not integration and not quarantine"
           --cov=cuda_link --cov-branch
           --cov-report=xml --cov-report=term-missing
-          --junitxml=junit.xml --durations=20 -q
+          --junitxml=junit.xml --durations=20 -q -rs
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
           files: coverage.xml
