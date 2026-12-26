@@ -312,6 +312,7 @@ See [ADR-0015](docs/adr/0015-shm-protocol-v0-6-slot-meta.md).
 - **[Integration Examples](docs/INTEGRATION_EXAMPLES.md)** - TD→PyTorch, TD→OpenCV, multi-stream
 - **[Runnable Examples](examples/README.md)** - 8 standalone, heavily-commented scripts (`examples/`) — each spawns its own demo producer, so they run without TouchDesigner
 - **[Branching & Promotion](docs/BRANCHING.md)** - development-first PR rule, how the master promotion workflow runs
+- **[Releasing](docs/RELEASING.md)** - steps and checks for a release, before and after the tag
 
 ## Testing
 
