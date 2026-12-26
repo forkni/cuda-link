@@ -638,14 +638,14 @@ def test_resync_runs_the_cleanup_of_a_missed_deactivation(monkeypatch: pytest.Mo
     opened inside loadTox() must be released, and the Status cleared."""
     ext = _loaded(Active=False)
     done: list[str] = []
-    monkeypatch.setattr(ext, "cleanup", lambda: done.append("cleanup"))
+    monkeypatch.setattr(ext, "cleanup", lambda wait: done.append(f"cleanup wait={wait}"))
     monkeypatch.setattr(ext, "clear_status", lambda: done.append("clear_status"))
     ext.host.enable_writes.clear()
 
     ext.resync_pars()
 
     assert ext.changes == [("Active", True)]
-    assert done == ["cleanup", "clear_status"]
+    assert done == ["cleanup wait=False", "clear_status"]
     assert _last_enable(ext.host, "Numslots") is True
 
 

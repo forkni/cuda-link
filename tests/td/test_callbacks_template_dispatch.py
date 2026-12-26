@@ -122,7 +122,7 @@ def test_onframestart_receiver_no_import_buffer_is_noop(monkeypatch: pytest.Monk
     monkeypatch.setattr(callbacks_template, "op", lambda name: None, raising=False)
     callbacks_template.onFrameStart(1)
     assert ext.update_receiver_format_calls == []
-    assert ext.deferred_cleanup_calls == 0
+    assert ext.deferred_cleanup_calls == 1  # a Mode change can leave a ring of the Sender
 
 
 def test_onframestart_receiver_skips_cook_without_new_frame(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -302,7 +302,6 @@ def test_onframestart_resyncs_before_mode_dispatch(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(callbacks_template, "op", lambda name: import_buffer, raising=False)
     callbacks_template.onFrameStart(1)
     assert ext.resyncs == 1
-    assert ext.deferred_cleanup_calls == 0
     assert import_buffer.cook_calls == [True]  # the Receiver path ran
 
 

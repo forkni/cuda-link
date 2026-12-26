@@ -34,8 +34,8 @@ inline uint32_t running_sender_pid(const uint8_t* buf, size_t mapped_size) noexc
 }
 
 // How long a name must stay free before a refused sender takes it. A sender that closes and
-// opens again at a size change leaves its name free for about 100 ms; this keeps the name
-// for it. The .tox Sender has the same rule (td_exporter/TDSender.py, _REFUSED_NAME_FREE_S).
+// opens again (a size change, an Active toggle) leaves its name free for up to about 100 ms;
+// this keeps the name for it. The .tox Sender has the same rule (td_exporter/TDSender.py, _REFUSED_NAME_FREE_S).
 constexpr int64_t kRefusedNameFreeMs = 1000;
 
 // The most that one check adds to the free time. The name is only seen at each cook: after a
