@@ -68,7 +68,8 @@ jobs:
 
       # The review step is continue-on-error, so this step alone decides the job's colour: red when the
       # review did not run, or posted nothing after a denied tool call. A run that posted is green,
-      # also when another posting call was denied. Findings of a review never make the job red.
+      # also when another posting call was denied. A run after a later push is green too: the plugin
+      # reviews a PR once and then stops. Findings of a review never make the job red.
       - name: Confirm that the review ran
         if: ${{ !cancelled() }}
         env:
@@ -90,15 +91,15 @@ jobs:
               | length' "$EXECUTION_FILE")
           fi
           if [ "$CONCLUSION" = success ]; then
-            # A run can succeed and post nothing. Count only the posts of this run, not of an earlier
+            # A run can succeed and post nothing. Tell the posts of this run from those of an earlier
             # one. A failed lookup stops the step, so the job is red.
-            posted=
+            posts=
             for list in "issues/$PR/comments" "pulls/$PR/comments" "pulls/$PR/reviews"; do
-              ids=$(gh api "repos/$REPO/$list" --paginate -q '.[] | select(.user.login == "claude[bot]"
-                and (.submitted_at // .updated_at) >= env.SINCE) | .id')
-              posted="$posted$ids"
+              when=$(gh api "repos/$REPO/$list" --paginate -q '.[] | select(.user.login == "claude[bot]")
+                | if (.submitted_at // .updated_at) >= env.SINCE then "new" else "old" end')
+              posts="$posts $when"
             done
-            if [ -n "$posted" ]; then
+            if [[ $posts == *new* ]]; then
               if [ "$denied" != 0 ]; then
                 echo "::notice::The review posted to the PR. $denied other posting call(s) were denied."
               fi
@@ -113,6 +114,12 @@ jobs:
             nl=$'\n'
             printf '## Claude review posted nothing\n\nDenied tools: %s\n\n%s\n' \
               "${tools:-none}" "> ${answer//$nl/$nl> }" | tee -a "$GITHUB_STEP_SUMMARY"
+            # The plugin stops when Claude has commented on the PR before. A denied read does not matter
+            # then. A denied posting call does: this run had something to say.
+            if [[ $posts == *old* ]] && [ "$denied" = 0 ]; then
+              echo "::notice::Claude reviewed this PR in an earlier run and posted nothing new. See the job summary."
+              exit 0
+            fi
             # A denied posting call is in this list too.
             if [ -n "$tools" ]; then
               echo "::error::Claude review posted nothing, and these tools were denied: $tools"
