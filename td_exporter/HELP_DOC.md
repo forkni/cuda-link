@@ -120,6 +120,8 @@ Both sides **must use the exact same name**. On Windows, this maps to a named `C
 
 One name has one Sender. A Sender on a name that another running Sender holds shows an error and publishes nothing. It starts by itself when the name was free for 1 second.
 
+In Receiver mode, the menu beside the field lists the Senders that run now in other processes (cuda-link 2.5.0 or later on both sides). Select one, or type a name. A name that is not in the menu also works.
+
 Changing this parameter while active triggers a full cleanup and reconnection:
 
 - In Sender mode: re-initializes on the next frame export.
@@ -422,7 +424,7 @@ producer-side write alone 4–19× faster. Numbers from `docs/BENCHMARKS.md`
 ### Receiver stays in "waiting for sender" state
 
 - Confirm the sender is running and `Active` is On before starting the receiver.
-- Verify `Ipcmemname` is identical on both sides (case-sensitive).
+- Verify `Ipcmemname` is identical on both sides (case-sensitive). The menu of the parameter shows the names of the running Senders.
 - Check the Textport for retry messages — the receiver uses exponential backoff up to ~2 seconds between attempts.
 
 ### "Stale SharedMemory" or version mismatch logged

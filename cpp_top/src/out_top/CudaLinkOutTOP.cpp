@@ -63,25 +63,28 @@ std::string inProcessConflict(const char* name) {
            "' already has a sender in this process; close it or use a different Ipcmemname";
 }
 
+// 'pid' runs the sender that holds the name. The texts are the ones of exporter.py's
+// SenderConflictError.
+std::string senderConflict(const char* name, uint32_t pid) {
+    if (pid == GetCurrentProcessId()) {
+        return inProcessConflict(name);
+    }
+    return std::string("SharedMemory '") + name + "' already has a running sender (process " +
+           std::to_string(pid) + "); close that sender or use a different Ipcmemname";
+}
+
 // Why this TOP may not write to the mapped segment 'name': a live sender holds it. Empty when
-// the segment is free (its sender closed, crashed, or was not a v0.6 sender). The texts are
-// the ones of exporter.py's SenderConflictError. Only reads the segment. Call it only while
-// this TOP holds no segment: then our own pid in the header means another sender of this
-// process (a .tox Sender; another Out TOP is also in SenderNameClaim's record).
+// the segment is free (its sender closed, crashed, or was not a v0.6 sender). Only reads the
+// segment. Call it only while this TOP holds no segment: then our own pid in the header means
+// another sender of this process (a .tox Sender; another Out TOP is also in SenderNameClaim's
+// record).
 std::string segmentConflict(const char* name, const uint8_t* view) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(view, &mbi, sizeof(mbi)) == 0) {
         return {};
     }
     const uint32_t pid = cudalink::core::running_sender_pid(view, mbi.RegionSize);
-    if (pid == GetCurrentProcessId()) {
-        return inProcessConflict(name);
-    }
-    if (cudalink::common::process_is_running(pid)) {
-        return std::string("SharedMemory '") + name + "' already has a running sender (process " +
-               std::to_string(pid) + "); close that sender or use a different Ipcmemname";
-    }
-    return {};
+    return cudalink::common::process_is_running(pid) ? senderConflict(name, pid) : std::string();
 }
 
 // The segment exists, but this process may not open it: its sender runs as administrator, for
@@ -93,10 +96,7 @@ std::string cannotOpen(const char* name, DWORD error) {
 }
 
 // segmentConflict() for a name whose segment is not open yet. Creates nothing.
-std::string nameConflict(const char* name) {
-    if (cudalink::common::SenderNameClaim::is_held(name)) {
-        return inProcessConflict(name);
-    }
+std::string closedSegmentConflict(const char* name) {
     HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, widen(name).c_str());
     if (!mapping) {
         const DWORD error = GetLastError();
@@ -107,6 +107,42 @@ std::string nameConflict(const char* name) {
     const cudalink::common::ShmViewGuard guard(mapping, static_cast<uint8_t*>(view));
     return view ? segmentConflict(name, guard.view()) : cannotOpen(name, error);
 }
+
+// Why this TOP, which has no segment, may not take 'name'; empty when it may. The segment does
+// not exist while its sender allocates: the sender directory names that one (ADR-0019).
+std::string nameConflict(const char* name) {
+    if (cudalink::common::SenderNameClaim::is_held(name)) {
+        return inProcessConflict(name);
+    }
+    std::string conflict = closedSegmentConflict(name);
+    if (conflict.empty()) {
+        if (const uint32_t holder = cudalink::common::directory_name_holder(name)) {
+            conflict = senderConflict(name, holder);
+        }
+    }
+    return conflict;
+}
+
+// Gives the claim of mayTakeName() back when a first connect fails. Declared before
+// UnfinishedSession, so that it runs after the shutdown flag is set. Null does nothing.
+class UnfinishedClaim {
+public:
+    explicit UnfinishedClaim(cudalink::common::DirectoryClaim* claim) : myClaim(claim) {}
+    ~UnfinishedClaim() {
+        if (myClaim) {
+            myClaim->release();
+        }
+    }
+    UnfinishedClaim(const UnfinishedClaim&) = delete;
+    UnfinishedClaim& operator=(const UnfinishedClaim&) = delete;
+    UnfinishedClaim(UnfinishedClaim&&) = delete;
+    UnfinishedClaim& operator=(UnfinishedClaim&&) = delete;
+
+    void commit() noexcept { myClaim = nullptr; }
+
+private:
+    cudalink::common::DirectoryClaim* myClaim;
+};
 
 // A first connect that fails after write_init_header() leaves this live process in the header
 // with the shutdown flag clear, when a receiver keeps the segment alive. The next cook would
@@ -333,6 +369,7 @@ void CudaLinkOutTOP::closeSegment() {
         myDoorbellHandle = nullptr;
     }
     myNameClaim.release();
+    myDirectoryClaim.release();
 }
 
 void CudaLinkOutTOP::teardown() {
@@ -416,7 +453,12 @@ bool CudaLinkOutTOP::mayTakeName(const char* name) {
         return false;
     }
     if (myRefusedName.may_take(/*held=*/false, steadyNowMs())) {
-        return true;
+        // Another sender can have claimed the name since the check above.
+        const uint32_t holder = myDirectoryClaim.take(name);
+        if (holder != 0) {
+            refuseName(senderConflict(name, holder));
+        }
+        return holder == 0;
     }
     myWarning = std::string("'") + name + "' is free again; starting when it stays free for " +
                 std::to_string(cudalink::core::kRefusedNameFreeMs) + " ms";
@@ -443,6 +485,7 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
     if (!myShmView && !mayTakeName(name)) {
         return false;
     }
+    UnfinishedClaim unfinishedClaim(myShmView ? nullptr : &myDirectoryClaim);
 
     const auto reallocStart = std::chrono::steady_clock::now();
     debugLog("reallocate: begin " + std::to_string(width) + "x" + std::to_string(height) +
@@ -541,7 +584,7 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
 
     if (needNewMapping) {
         // Again, now that the segment is open: a sender can have started during the
-        // allocations above. Two that start in the same instant can still both pass.
+        // allocations above. One that is in the sender directory cannot; an older sender can.
         std::string conflict = preExisting ? segmentConflict(name, view) : std::string();
         if (conflict.empty() && !myNameClaim.take(name)) {
             conflict = inProcessConflict(name);
@@ -642,6 +685,7 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
     myShmHandle = mapping;
     newMapping.release(); // ownership transferred to myShmHandle/myShmView above
     unfinished.commit();
+    unfinishedClaim.commit();
     myLayout = layout;
     myMetadata = newMetadata;
     myWidth = width;

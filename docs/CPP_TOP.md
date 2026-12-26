@@ -157,6 +157,8 @@ ctest --preset ninja-tooling
 
 If you change the wire layout, change `shm_protocol.py` first. Then run
 `python scripts/gen_golden_shm.py`, update the C++ side, and make both test suites pass.
+The same script writes `sender_directory.bin` through `src/cuda_link/sender_directory.py`, for the
+list of running senders.
 `tests/core/test_golden_shm_fixtures.py` fails while the fixtures are stale.
 `tests/core/test_cpp_protocol_parity.py` fails when a constant differs between the two
 sides.
@@ -236,10 +238,8 @@ at once, while the broken TOP still exists.
 
 Not covered:
 
-- Two senders that start in the same instant can both take the name.
-- A `.tox` Sender still takes over the name of an Out TOP in the same TouchDesigner process.
-  The process id in the segment does not tell the two apart. The other direction is refused.
-  The same happens when both wait for one name: when it is free, both start.
+- Two senders that start in the same instant can both take the name when one of them is not in the
+  list of running senders (see the next section).
 - A Python `Exporter` that this TouchDesigner process dropped without `close()` blocks the name
   for the Out TOP while a receiver keeps the segment open.
 - The check trusts the process id in the segment. A crashed sender whose id the system gave to a
@@ -252,9 +252,33 @@ last cook, and a TOP that has started keeps its segment and its name. The code f
 ("no input connected") runs only in `out_top_tests`, whose fakes cook the TOP in that state too.
 
 The code is `core/sender_liveness.h` (the segment rule and the 1 second rule) and
-`common/sender_names.h` (the process check and the names that this DLL holds).
+`common/sender_names.h` (the process check and the names that this DLL holds), with the sender
+directory of the next section.
 `cpp_top/tests/out_top_tests.cpp` runs the Out TOP class with fakes of the TouchDesigner interfaces
 and with CUDA calls that fail on request. It runs in ctest when a GPU is present.
+
+### The list of running senders
+
+Since 2.5.0, all senders of a Windows session share a list, the *sender directory*
+([ADR-0019](adr/0019-sender-directory.md)). The Out TOP, the `.tox` Sender and the Python `Exporter`
+write their name in it before the first GPU allocation, and remove it when they close. It is used in
+two ways:
+
+- **A receiver offers the names.** The In TOP has the menu `Sender`, the `.tox` Receiver has a menu
+  beside `Ipcmemname`, and Python has `cuda_link.list_senders()`. They show a sender only while its
+  own segment confirms it, so a sender that crashed leaves the list.
+- **A name goes to one sender, also when two start in the same instant.** The segment of a sender
+  exists only after its allocations. The list has the name before that. The list also tells an Out
+  TOP and a `.tox` Sender of one TouchDesigner process apart, which the segment cannot.
+
+A sender that finds no place in the list starts all the same, and then only its segment protects the
+name. That happens when the list has 64 senders, when the name is longer than 127 bytes in UTF-8, when
+another process holds the lock of the list for more than 100 ms, and when a program that runs as
+administrator made the list first. A sender older than 2.5.0 is not in the list. Such a sender still
+publishes, and a receiver still connects to it by name.
+
+The code is `core/sender_directory.h` (the layout and the rule) and `common/sender_directory_win.h`
+(the mapping and its lock). The Python twin is `src/cuda_link/sender_directory.py`.
 
 ### When the sender crashes
 
@@ -278,10 +302,22 @@ These parameters are on the page "Settings". The TOP also has the pages "Info" a
 
 | Name | Label | Type | Default | Use |
 |---|---|---|---|---|
-| `Ipcmemname` | IPC Mem Name | String | `cudalink_ipc_CPP` | Name of the shared-memory segment. Use the name of the sender. The Out TOP has the same default. |
+| `Ipcmemname` | IPC Mem Name | String | `cudalink_ipc_CPP` | Name of the shared-memory segment. Use the name of the sender. The Out TOP has the same default. Greyed out while a sender is selected in `Sender`. |
+| `Sender` | Sender | Menu | Use IPC Mem Name | The senders that run now. The selected one is used in place of `Ipcmemname`. See below. |
 | `Active` | Active | Toggle | Off | Off closes the segment. A new node starts Off. |
 | `Debug` | Debug | Toggle | Off | Writes the debug log and fills the GPU timing channels. |
 | `Framewaitms` | Frame Wait (ms) | Integer, 0 to 8 | `3` | On a cook with no new frame, wait for the sender publish for this time. 0 turns the wait off. |
+
+About `Sender`:
+
+- The menu shows each sender with its program, process id and size. It is not a list of all senders:
+  see "The list of running senders" for the ones that are missing. Type the name of such a sender in
+  `Ipcmemname`.
+- The project saves the selected name, not the process. When that sender ends, the menu shows its name
+  with "(not running)", and the TOP connects again when a sender with this name starts.
+- An Out TOP of the same TouchDesigner process is not offered (see "Same-process limitation").
+- The value of the first entry is `-`. A script can set `par.Sender` to a name that is not in the menu.
+- It is a second parameter because the plugin API has no menu with a text field.
 
 About `Framewaitms`:
 
@@ -337,8 +373,11 @@ gone, so read `version` and `build` from the Info DAT instead.
 
 The SDK has no read-only flag for custom parameters, so the TOPs grey out the Author row on each
 cook. The `.tox` has a "Hide built-in Parameters" toggle. The DLLs cannot have it, because the
-SDK cannot hide the Common page. The plugin `minorVersion` is 3: 2 added the Info page, and 3
-removed the Version and Build rows.
+SDK cannot hide the Common page.
+
+The plugin `minorVersion` is 3 for the Out TOP and 4 for the In TOP: 2 added the Info page, 3
+removed the Version and Build rows, and 4 added `Sender`. An In TOP DLL older than 2.5.0 has no
+`Sender`, so in a project that was saved with a selected sender it connects to `Ipcmemname`.
 
 ### Operator help
 
@@ -352,8 +391,8 @@ The operator Help button (**?** in the parameter window) opens this page on GitH
 
 `FillTOPPluginInfo` sets the URL in `OP_CustomOPInfo::opHelpURL`, through `setOpHelpUrl` and
 `kInfoHelpUrl` in `cpp_top/src/common/info_page.h`. If you rename one of the two headings,
-change its anchor in `CudaLinkInTOP.cpp` or `CudaLinkOutTOP.cpp`. The URL does not change a
-parameter, so the plugin `minorVersion` stays 3.
+change its anchor in `CudaLinkInTOP.cpp` or `CudaLinkOutTOP.cpp`. The URL is not a
+parameter, so a change to it does not raise the plugin `minorVersion`.
 
 The parameters have no Alt+hover help. The TD C++ SDK has no help field for a parameter, and
 TD refuses `par.help = ...` from Python on these parameters ("Custom parameter expected").
@@ -856,6 +895,8 @@ These steps still block TD's main thread:
   same user in that session can open it, read it and write to it if they know the name.
   The default security also gives access to SYSTEM and to elevated administrator
   processes.
+- The list of running senders has the same security. A process that writes a wrong record into it can
+  refuse a name to a sender, or offer a name in a menu. The readers check each field.
 - cuda-link does not authenticate the sender. Use it on a machine whose processes you trust.
 - The In TOP reads the segment as untrusted input. It refuses a wrong magic, a `num_slots` of
   0 or more than 64, a layout larger than the mapped size, and metadata with a zero size or a

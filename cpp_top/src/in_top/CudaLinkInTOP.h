@@ -20,6 +20,7 @@
 #include "../common/gpu_timer.h"
 #include "../common/process_watch.h"
 #include "../common/raii_handles.h"
+#include "../common/sender_directory_win.h"
 #include "../core/frame_wait.h"
 #include "../core/ring_reader.h"
 #include "../core/shm_layout.h"
@@ -53,6 +54,9 @@ public:
 
     void setupParameters(TD::OP_ParameterManager* manager, void* reserved1) override;
     void pulsePressed(const char* name, void* reserved1) override;
+    // Fills the Sender menu. TouchDesigner calls it on each frame while a parameter window is open.
+    void buildDynamicMenu(const TD::OP_Inputs* inputs, TD::OP_BuildDynamicMenuInfo* info,
+                          void* reserved1) override;
 
 private:
     // Parameter-change detection -- the Custom TOP API has no push notification for
@@ -138,7 +142,14 @@ private:
     // Cached parameter values for the change-detection diff above.
     bool myFirstCook = true;
     bool myCachedActive = false;
-    std::string myCachedIpcmemname;
+    std::string myCachedIpcmemname; // the name in use: mySelectedSender, else Ipcmemname
+
+    // The sender selected in the menu at the last cook; empty for none. buildDynamicMenu() must
+    // not read the parameter itself: it can be empty there, and the field then shows no text.
+    std::string mySelectedSender;
+    // The list for the menu, read at most every kSenderListMs.
+    std::vector<cudalink::common::SenderInfo> mySenders;
+    uint64_t mySendersReadAt = 0; // GetTickCount64(); 0: not read yet
 
     // SHM connection state.
     void* myShmHandle = nullptr; // HANDLE, void* to avoid <windows.h> in the header

@@ -33,9 +33,11 @@ import pytest
 _REPO_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from cuda_link import shm_protocol  # noqa: E402
+from cuda_link import sender_directory, shm_protocol  # noqa: E402
 
 _SHM_LAYOUT_H = _REPO_ROOT / "cpp_top" / "src" / "core" / "shm_layout.h"
+_DIRECTORY_H = _REPO_ROOT / "cpp_top" / "src" / "core" / "sender_directory.h"
+_DIRECTORY_WIN_H = _REPO_ROOT / "cpp_top" / "src" / "common" / "sender_directory_win.h"
 
 # Matches e.g. "constexpr uint32_t MAGIC_OFFSET = 0;" or "constexpr uint16_t FLAGS_BGRA = 0x0004;"
 # -- deliberately excludes non-constant declarations (methods, SHMLayout's private field, etc.)
@@ -82,6 +84,20 @@ _SHARED_CONSTANT_NAMES: tuple[str, ...] = (
 )
 
 
+# The sender directory (ADR-0019), C++ name to Python name. The byte fixture sender_directory.bin
+# pins the offsets; these are the values that no byte shows.
+_DIRECTORY_CONSTANTS = {
+    "DIRECTORY_MAGIC": "MAGIC",
+    "DIRECTORY_LAYOUT_VERSION": "LAYOUT_VERSION",
+    "DIRECTORY_MAX_RECORDS": "MAX_RECORDS",
+    "DIRECTORY_HEADER_SIZE": "HEADER_SIZE",
+    "DIRECTORY_RECORD_SIZE": "RECORD_SIZE",
+    "DIRECTORY_NAME_SIZE": "NAME_SIZE",
+    "DIRECTORY_PROGRAM_SIZE": "PROGRAM_SIZE",
+    "kClaimFreshMs": "CLAIM_FRESH_MS",
+}
+
+
 def _parse_cpp_constants(text: str) -> dict[str, int]:
     return {name: int(value, 0) for name, value in _CONSTEXPR_RE.findall(text)}
 
@@ -108,6 +124,25 @@ def test_constant_matches_python(cpp_constants: dict[str, int], name: str) -> No
         f"{name}: C++ shm_layout.h has {cpp_value!r} but Python shm_protocol.py has {py_value!r} -- "
         "the wire protocols have desynced."
     )
+
+
+@pytest.mark.parametrize("name", _DIRECTORY_CONSTANTS)
+def test_directory_constant_matches_python(cpp_constants: dict[str, int], name: str) -> None:
+    constants = _parse_cpp_constants(_DIRECTORY_H.read_text(encoding="utf-8"))
+    assert constants[name] == getattr(sender_directory, _DIRECTORY_CONSTANTS[name])
+
+
+def test_both_sides_open_the_same_directory(cpp_constants: dict[str, int]) -> None:
+    """The name of the mapping and of its mutex. conftest.py gives each test its own MAP_NAME."""
+    text = _DIRECTORY_WIN_H.read_text(encoding="utf-8")
+    assert re.findall(r'static std::wstring name = L"(\w+)";', text) == [_shipped_map_name()]
+    assert set(re.findall(r'sender_directory_name\(\) \+ L"(\w+)"', text)) == {"_mutex"}
+    assert 'MAP_NAME + "_mutex"' in Path(sender_directory.__file__).read_text(encoding="utf-8")
+
+
+def _shipped_map_name() -> str:
+    source = Path(sender_directory.__file__).read_text(encoding="utf-8")
+    return re.findall(r'^MAP_NAME = "(\w+)"$', source, flags=re.MULTILINE)[0]
 
 
 def test_bits_per_byte_is_cpp_only_and_equals_8(cpp_constants: dict[str, int]) -> None:

@@ -94,7 +94,7 @@ def test_reopen_failure_drops_exporter_and_reinitializes(
     top._width, top._height, top._cuda_size = 128, 128, 128 * 128 * 4
     working_open = Exporter.open
 
-    def _failing_open(spec, *, policy=None, cuda=None, barrier=None):  # noqa: ANN001, ARG001
+    def _failing_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
         raise OSError("simulated SHM create failure")
 
     monkeypatch.setattr(Exporter, "open", _failing_open)
@@ -130,7 +130,7 @@ def test_cleanup_after_an_error_leaves_no_clear_for_the_next_session(
     top._width, top._height, top._cuda_size = 128, 128, 128 * 128 * 4
     working_open = Exporter.open
 
-    def _failing_open(spec, *, policy=None, cuda=None, barrier=None):  # noqa: ANN001, ARG001
+    def _failing_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
         raise OSError("simulated SHM create failure")
 
     monkeypatch.setattr(Exporter, "open", _failing_open)

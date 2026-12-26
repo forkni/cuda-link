@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <string>
+
 namespace TD {
 class OP_Inputs;
 class OP_ParameterManager;
@@ -23,6 +25,15 @@ class OP_ParameterManager;
 
 constexpr static char IpcmemnameName[] = "Ipcmemname";
 constexpr static char IpcmemnameLabel[] = "IPC Mem Name";
+
+// A menu of the running senders (ADR-0019). A sender that is selected in it overrides
+// Ipcmemname. A plugin cannot make an editable menu, and cannot write a choice into another
+// parameter. The first entry selects no sender. Its value must not be empty: TouchDesigner
+// 2025 shows a menu with an empty value as a menu without entries.
+constexpr static char SenderName[] = "Sender";
+constexpr static char SenderLabel[] = "Sender";
+constexpr static char kNoSender[] = "-";
+constexpr static char kNoSenderLabel[] = "Use IPC Mem Name";
 
 constexpr static char ActiveName[] = "Active";
 constexpr static char ActiveLabel[] = "Active";
@@ -47,6 +58,8 @@ public:
     static void setup(TD::OP_ParameterManager* manager);
 
     static const char* evalIpcmemname(const TD::OP_Inputs* inputs);
+    // The sender that is selected in the menu; empty for none.
+    static std::string evalSender(const TD::OP_Inputs* inputs);
     static bool evalActive(const TD::OP_Inputs* inputs);
     static bool evalDebug(const TD::OP_Inputs* inputs);
     static int evalFramewaitms(const TD::OP_Inputs* inputs);

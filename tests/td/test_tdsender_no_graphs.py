@@ -53,7 +53,7 @@ def test_sender_opens_exporter_without_graphs(monkeypatch: pytest.MonkeyPatch, e
         monkeypatch.setenv("CUDALINK_TD_USE_GRAPHS", env_value)
     policies: list = []
 
-    def _recording_open(spec, *, policy=None, cuda=None, barrier=None):  # noqa: ANN001, ARG001
+    def _recording_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
         policies.append(policy)
         return _FakeExporter(spec)
 

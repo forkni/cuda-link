@@ -4,6 +4,13 @@
 # [tool.coverage.report] fail_under in pyproject.toml (ratcheted; see the comment
 # there for the measured baseline and the T2 ratchet plan).
 
+# The test job of ci.yml uploads one report per matrix leg, 5 in all. The Linux legs end first and
+# cannot run the Windows-only code, so a result from them alone is red. Keep the number equal to
+# the legs: with fewer uploads than this, Codecov does not report.
+codecov:
+  notify:
+    after_n_builds: 5
+
 coverage:
   status:
     project:
@@ -20,3 +27,4 @@ comment:
   layout: "reach, diff, flags, files"
   behavior: default
   require_changes: false
+  after_n_builds: 5

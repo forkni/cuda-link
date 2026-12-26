@@ -16,6 +16,7 @@ import uuid
 import pytest
 from Exporter import Exporter, FrameOutcome, SenderConflictError
 from fakes import FakeTDHost, FakeTOPHandle
+from SenderDirectory import SenderKind
 from SHMProtocol import DtypeCodec
 from TDConfig import TDSenderConfig
 from TDSender import _REFUSED_NAME_FREE_S, _REFUSED_NAME_MAX_STEP_S, TDSenderEngine
@@ -56,15 +57,18 @@ class _Name:
         self.error = error
         self.opens = 0
         self.asked: list[str] = []
+        self.kinds: set[object] = set()
 
-        def _open(spec, *, policy=None, cuda=None, barrier=None):  # noqa: ANN001, ARG001
+        def _open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
             self.opens += 1
+            self.kinds.add(sender_kind)
             if self.error is not None:
                 raise self.error
             return _FakeExporter(spec)
 
-        def _conflict(shm_name: str) -> str | None:
+        def _conflict(shm_name: str, kind: object = None) -> str | None:
             self.asked.append(shm_name)
+            self.kinds.add(kind)
             if isinstance(self.error, OSError):
                 raise self.error
             return str(self.error) if isinstance(self.error, SenderConflictError) else None
@@ -299,11 +303,39 @@ def test_a_start_on_a_name_that_may_not_be_opened_is_refused(
     assert engine.export_frame() is True
 
 
+def test_the_sender_says_that_it_is_a_tox_sender(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without the kind, a C++ Out TOP of the same TouchDesigner could not be told apart from it."""
+    name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
+    clock = _Clock()
+    engine, _host = _engine([], clock)
+
+    engine.export_frame()
+    _cook_for(engine, clock, _REFUSED_NAME_FREE_S)
+
+    assert name.asked, "the refused sender must ask for the name again"
+    assert name.kinds == {SenderKind.TOX}
+
+
+def test_the_sender_stays_a_tox_sender_after_a_size_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A size change opens a new Exporter, which claims the name again."""
+    name = _Name(monkeypatch, None)
+    engine, host = _engine([])
+    engine.export_frame()
+    assert engine.export_frame() is True
+
+    top = host.find_top("ExportBuffer")
+    top._width, top._height, top._cuda_size = 128, 128, 128 * 128 * 4 * 4
+    assert engine.export_frame() is True
+
+    assert name.opens == 2, "the size change must open a new Exporter"
+    assert name.kinds == {SenderKind.TOX}
+
+
 def test_an_access_error_that_is_not_about_the_name_keeps_its_traceback(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _Name(monkeypatch, PermissionError("a DLL that may not be loaded"))
-    monkeypatch.setattr("TDSender.sender_conflict", lambda _shm_name: None)
+    monkeypatch.setattr("TDSender.sender_conflict", lambda _shm_name, _kind: None)
     log: list[str] = []
     engine, _host = _engine(log)
 
