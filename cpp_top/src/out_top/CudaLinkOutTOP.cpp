@@ -718,6 +718,7 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
             // This TOP publishes nothing more, so it must not keep the name from the node
             // that replaces it. Does nothing after the first time.
             closeSegment();
+            myStatus = "Stopped: fatal CUDA error";
             return;
         }
         myError.clear();
@@ -742,6 +743,11 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
         if (!Parameters::evalActive(inputs)) {
             myStatus = "Idle";
             return;
+        }
+        // Without a segment, the status is about this cook only: an earlier refusal must not
+        // stay on show when the input is gone or the start fails.
+        if (!myShmView) {
+            myStatus = "Idle";
         }
 
         // Step 2: read the input TOP + map its pixel format.

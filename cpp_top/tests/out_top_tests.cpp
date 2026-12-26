@@ -9,6 +9,7 @@
 
 #include "cuda_hooks.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -176,6 +177,7 @@ public:
 
     std::string name;
     bool active = true;
+    bool connected = true;
 
     int32_t getNumInputs() const override { return 1; }
     int32_t getParInt(const char* par, int32_t) const override {
@@ -185,7 +187,7 @@ public:
     const char* getParString(const char* par) const override {
         return std::string(par) == "Ipcmemname" ? name.c_str() : "";
     }
-    const TD::OP_TOPInput* getInputTOP(int32_t) const override { return myInput; }
+    const TD::OP_TOPInput* getInputTOP(int32_t) const override { return connected ? myInput : nullptr; }
     const TD::OP_TimeInfo* getTimeInfo() const override { return nullptr; }
     void enablePar(const char*, bool) const override {}
 
@@ -287,6 +289,16 @@ public:
     // The process that the segment names as its live sender; 0 when it names none.
     uint32_t sender() const { return cudalink::core::running_sender_pid(view, 4096); }
 
+    // How many of the 3 slots have a byte that is not zero (IPC handles or slot meta).
+    int slots_in_use() const {
+        int used = 0;
+        for (uint32_t slot = 0; slot < 3; ++slot) {
+            const uint8_t* begin = view + SHMLayout(3).slot_offset(slot);
+            used += std::any_of(begin, begin + cudalink::core::SLOT_SIZE, [](uint8_t b) { return b != 0; });
+        }
+        return used;
+    }
+
     uint8_t* view = nullptr;
 
 private:
@@ -336,14 +348,22 @@ void test_a_second_node_waits_for_the_name(const FakeInput& input) {
     CHECK(receiver.sender() == 0);
     CHECK(second.cook().empty());
     CHECK(contains(second.warning, "is free again"));
+    CHECK(second.status() == "Waiting for the name");
     CHECK(receiver.sender() == 0); // it waits for 1 second
     Sleep(static_cast<DWORD>(cudalink::core::kRefusedNameFreeMs) + 50);
     CHECK(second.cook().empty());
     CHECK(receiver.sender() == 0); // nobody checked the name during that second
-    for (int cook = 0; cook < 20 && receiver.sender() == 0; ++cook) {
+    // Let the start itself fail: the wait is over then, and the status must not say "Waiting".
+    g_fail_event_handle = true;
+    std::string error;
+    for (int cook = 0; cook < 20 && error.empty(); ++cook) {
         Sleep(100);
-        CHECK(second.cook().empty());
+        error = second.cook();
     }
+    g_fail_event_handle = false;
+    CHECK(contains(error, "cudaIpcGetEventHandle failed"));
+    CHECK(second.status() == "Idle");
+    CHECK(second.cook().empty());
     CHECK(receiver.sender() == GetCurrentProcessId());
 }
 
@@ -352,13 +372,17 @@ void test_a_fatal_error_gives_the_name_back(const FakeInput& input) {
     auto broken = std::make_unique<Node>(&input, name);
     CHECK(broken->cook().empty());
     const Holder receiver(name);
+    CHECK(receiver.view != nullptr);
+    if (!receiver.view) return;
+    CHECK(receiver.slots_in_use() == 3);
 
     g_fatal_record = true;
     CHECK(!broken->cook().empty());
     g_fatal_record = false;
     CHECK(contains(broken->cook(), "fatal CUDA error latched"));
     CHECK(receiver.sender() == 0); // the receivers see a closed sender
-    CHECK(receiver.view[SHMLayout(3).slot_offset(0)] == 0);
+    CHECK(receiver.slots_in_use() == 0);
+    CHECK(broken->status() == "Stopped: fatal CUDA error");
 
     // The node that replaces it starts at once, while the broken one still exists.
     Node replacement(&input, name);
@@ -397,9 +421,10 @@ void test_a_failed_first_connect_does_not_block_its_own_name(const FakeInput& in
     auto old = std::make_unique<Node>(&input, name);
     CHECK(old->cook().empty());
     const Holder receiver(name); // the segment outlives its sender
+    CHECK(receiver.view != nullptr);
+    if (!receiver.view) return;
     old.reset();
     CHECK(receiver.sender() == 0);
-    if (!receiver.view) return;
     // As a crashed sender leaves it: shutdown flag clear, and the id of a process that is gone.
     // With the flag already set, the test could not see if the failed connect sets it.
     const uint32_t gone = 0xFFFFFFF0U;
@@ -436,6 +461,12 @@ void test_a_segment_that_may_not_be_opened_is_not_free(const FakeInput& input) {
     }
     CHECK(node.status() == kRefused);
     CHECK(g_mallocs == 0);
+
+    node.inputs.connected = false;
+    CHECK(node.cook().empty());
+    CHECK(contains(node.warning, "no input connected"));
+    CHECK(node.status() == "Idle"); // not refused now: it does not ask for the name
+    node.inputs.connected = true;
 
     if (denied) CloseHandle(denied);
     LocalFree(sa.lpSecurityDescriptor);
