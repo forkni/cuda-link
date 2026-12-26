@@ -7,20 +7,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-26
+
+### Removed
+
+- **Python 3.9 support.** `requires-python` is now `>=3.10`. Current releases of torch, NumPy,
+  CuPy and pytest no longer support 3.9, which blocked dependency updates. The supported
+  TouchDesigner builds use Python 3.11 and are not affected.
+
+### Fixed
+
+- **The C++ Out TOP refuses a name that a live sender holds.** Before, it wrote its own header and
+  IPC handles over the running sender's, for example when an active Out TOP was copied. Neither
+  sender got an error, and the receivers read a mix of the two. The Out TOP now shows an error, as
+  the Python `Exporter` does since 2.1.0, before any GPU allocation and without a write to the
+  segment. It checks for a sender in another process, another Out TOP in this process, and a
+  `.tox` Sender in this process. A sender that closed or crashed leaves the name free. Not covered:
+  two senders that start in the same instant, and a `.tox` Sender that starts on the name of an Out
+  TOP in the same TouchDesigner process. See "One sender per name" in `docs/CPP_TOP.md`.
+- **A refused sender no longer takes the name in the middle of a size change.** A `.tox` Sender
+  closes and opens again when its input size changes, which leaves its name free for a moment.
+  A second Sender that was refused on this name tried again on each cook and could take it, and the
+  first one then stayed out. A refused `.tox` Sender or Out TOP now takes a name only after it was
+  free for 1 second. A sender that was not refused starts at once, as before. A name whose segment
+  may not be opened, for example of a sender that runs as administrator, counts as held.
+- **Receivers notice a sender that crashed.** Before, a sender that crashed or was ended in Task
+  Manager looked like a paused one: the `Importer` returned `NO_FRAME`, and the In TOP and the
+  `.tox` Receiver showed the last frame, without an end when another process held the segment open.
+  All three now watch the sender's process. When it ends, they release the connection and wait for
+  the next sender, and they do not connect to the segment of a dead one. A last frame that the
+  sender announced is still delivered.
+- **An Out TOP with a latched fatal CUDA error tells its receivers that it stopped.** Before, it
+  published nothing more but its segment still named a live sender, so receivers waited for frames
+  that never came. It now sets the shutdown flag and gives its name back on the next cook, so a
+  new Out TOP can take the name while the broken one still exists.
+- **The C++ Out TOP no longer freezes TouchDesigner for 100 ms.** It waited on TD's main thread at
+  each change of resolution, pixel format, `Ipcmemname` or `Active`, so that receivers could close
+  the old GPU buffers before it freed them. TD dropped about 6 frames at 60 FPS. The old buffers
+  now stay allocated for the same 100 ms, and a later cook frees them. A second change inside the
+  100 ms skips the cook: receivers keep the last frame until the new size can start. Only a delete
+  of the Out TOP or the exit of TD still waits. See "Teardown grace period" in `docs/CPP_TOP.md`.
+- **The `.tox` Sender no longer freezes TouchDesigner for 100 ms.** It had the same wait at each
+  change of input size, pixel format, `Ipcmemname`, `Cudadevice` or `Mode`, and at `Active` Off.
+  It now follows the same rules as the Out TOP: a later frame start frees the old GPU buffers,
+  and a second change inside the 100 ms skips frames until the old buffers are freed. For these
+  100 ms the GPU holds the old and the new buffers. Before, the Sender freed the old ones first.
+  With a paused timeline the old buffers stay until it plays again. Only a delete of the COMP or
+  the exit of TD still waits.
+- **A closing Python sender destroys its IPC events only after the 100 ms.** `Exporter.close()`
+  destroyed them before the wait that lets receivers close their handles, so a receiver could
+  still use an event that no longer existed. CUDA leaves the result of that undefined.
+- **A Python sender that cannot open no longer keeps GPU memory.** When the GPU memory ended
+  between two slots, `Exporter.open()` raised but kept the slots before until the process ended.
+  Now it frees them. A `.tox` Sender whose new size does not fit beside the old one shows an error
+  for about 100 ms, and starts when the old buffers are freed.
+- **The Info CHOP channels `frames` and `write_idx` stay exact after 2^24 frames.** Both TOPs
+  showed them as a plain float32 cast, which is exact only below 2^24. Above it the value
+  changed only at each 2nd, 4th, 8th... frame, so a receiver that finds new frames by a change
+  of `frames` saw a stopped stream: with a limit of 0.2 s, after about 26 days of continuous
+  run, at 30 or 60 FPS. The two channels now show the counter mod 2^24, as `producer_frame`
+  already did, through the new `info_chop_counter()` in `core/frame_step.h`. Compare two values
+  with `(a - b) mod 2^24`.
+
 ### Added
 
+- **`Exporter.close(wait=False)`** returns without the 100 ms wait, for a producer that must not
+  block its thread. The caller then calls `free_retired_rings()` of `cuda_link.exporter` later,
+  which frees the GPU buffers. `close()` still waits.
 - **`scripts/gpu_gate.ps1`, a local GPU gate.** Run on the RTX 4090 box, it runs every
   `requires_cuda` and `requires_native` test (a skip counts as a failure), builds `cpp_top` with
   CUDA 12.8 and runs its CTest suite, runs `resize_convert_tests` on the native `sm_89` code, and
   posts a `gpu/4090` commit status with the GPU, driver and CUDA versions. It refuses a dirty tree
   or a commit GitHub doesn't have. Nothing in CI requires the status yet; TESTING_GUIDE.md
   "GPU gate" shows the optional merge and release checks.
+- **`tests/td/fixtures/glue_v2.3.2/`.** The differential test (ADR-0018) now also runs the shipped
+  2.3.2 `.tox` glue against the current package.
 
 ### Changed
 
-- **CI and release build the Custom TOP DLLs with CUDA 12.8.0 (was 12.6.2).** The next release adds
+- **`ImportOutcome.SHUTDOWN` also reports a crash of the producer.** With
+  `ImportPolicy(reconnect_enabled=False)` a crash therefore closes the `Importer`, as a clean close
+  does. Only the log tells the two apart: a crash gives the warning "Producer process ended without
+  a clean close". `TIMEOUT` now means that the producer still runs but its frame does not finish.
+  `Importer.open()` raises `ProtocolError` for a segment whose producer is dead.
+- **CI and release build the Custom TOP DLLs with CUDA 12.8.0 (was 12.6.2).** This release adds
   native code for RTX 50xx (sm_120). With 12.6.2 those GPUs compiled the kernel from compute_89
   PTX at run time.
+- **The example receiver uses CuPy before NumPy when its Python has no usable torch.** The launcher
+  starts the system Python, which often has no torch. The example then used NumPy, which copies
+  each frame to the CPU. CuPy keeps the frame on the GPU. A torch or CuPy without a CUDA device now
+  also falls back; before, it stopped the example at the start. The message names the Python
+  that lacks the library.
+- **The 2.4.0 `.tox` needs an installed `cuda_link` 2.4.0 or later.** Its Sender calls functions that
+  2.3.2 does not have, so it refuses an older install and shows which version it needs. Update the
+  install first. A 2.3.x `.tox` also accepts a 2.4.0 install (ADR-0018), but has none of the changes
+  to the `.tox` above. A `.tox` before 2.3.0 accepts only an install of its own version.
 
 ## [2.3.2] - 2026-11-28
 

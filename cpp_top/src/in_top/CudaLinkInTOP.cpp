@@ -38,7 +38,7 @@ using cudalink::core::PROTOCOL_MAGIC_V05;
 using cudalink::core::SHMLayout;
 using cudalink::core::SlotState;
 using cudalink::core::acquire_slot;
-using cudalink::core::kInfoChopFrameMod;
+using cudalink::core::info_chop_counter;
 using cudalink::core::read_magic;
 using cudalink::core::read_num_slots;
 using cudalink::core::read_sender_pid;
@@ -275,13 +275,23 @@ void CudaLinkInTOP::teardown() {
         CloseHandle(asHandle(myDoorbellHandle));
         myDoorbellHandle = nullptr;
     }
+    myProducerWatch = {};
     myLastVersion = 0;
     myLastWriteIdx = 0;
+    myTriedWriteIdx = 0;
     myPublishCadence = {};
     myLayout = SHMLayout(0);
     myShmMappedSize = 0;
     myStatus = "Waiting for producer";
     debugLog("teardown: complete");
+}
+
+void CudaLinkInTOP::onProducerCrash() {
+    teardown();
+    myStatus = "Producer exited";
+    myLastError = "the producer's process ended without a clean close (crash or forced end)";
+    myLastErrorFrame = myFrameCount;
+    debugLog("ERROR: " + myLastError);
 }
 
 // This function's CUDA calls (cudaIpcOpenMemHandle, cudaEventCreate, cudaIpcOpenEventHandle)
@@ -339,6 +349,25 @@ bool CudaLinkInTOP::openSHM(const char* name) {
         return false;
     }
 
+    // Version 0: the first sender still writes its header. The version is adopted here, not at
+    // the first frame, so a sender that starts again before that frame shows as VersionChanged.
+    // It is read before the process id: a restart between the two reads then shows too.
+    const uint64_t version = read_version(guard.view());
+    if (version == 0) {
+        myStatus = "Waiting for producer";
+        return false;
+    }
+
+    // A crash leaves the segment without a shutdown flag while another process holds it, and
+    // its IPC handles lead nowhere. Same state as no segment.
+    cudalink::common::ProcessWatch watch(read_sender_pid(guard.view()));
+    if (watch.exited()) {
+        myStatus = "Waiting for producer";
+        return false;
+    }
+
+    myProducerWatch = std::move(watch);
+    myLastVersion = version;
     myShmHandle = guard.mapping();
     myShmView = guard.view();
     myShmMappedSize = mbi.RegionSize;
@@ -490,6 +519,20 @@ bool CudaLinkInTOP::openSlotHandlesIfNeeded() {
     const uint32_t senderPid = read_sender_pid(myShmView);
     if (senderPid != 0 && senderPid == GetCurrentProcessId()) {
         myError = kSameProcessMessage; // the cudaIpcOpen* status 201 path below stays as a fallback
+        myProducerWatch = {};          // it can still watch the producer that was here before
+        return false;
+    }
+    myProducerWatch = cudalink::common::ProcessWatch(senderPid);
+    if (myProducerWatch.exited()) {
+        // Since execute() read the segment, the producer may have closed cleanly, or a new one
+        // may have started. The next cook then connects to the new one.
+        const SlotState state = acquire_slot(myShmView, myLayout, myLastWriteIdx, myLastVersion).state;
+        if (state == SlotState::Shutdown) {
+            teardown();
+            myStatus = "Producer exited";
+        } else if (state != SlotState::VersionChanged) {
+            onProducerCrash();
+        }
         return false;
     }
 
@@ -498,12 +541,6 @@ bool CudaLinkInTOP::openSlotHandlesIfNeeded() {
         return false;
     }
     myLayout = SHMLayout(numSlots);
-    if (myLastVersion == 0) {
-        // True first connect (never adopted a version yet): acquire_slot() deliberately
-        // does not report VERSION_CHANGED when last_version==0, so this is the only place
-        // the initial version gets adopted.
-        myLastVersion = read_version(myShmView);
-    }
 
     myMetadata = Metadata::read_from(myShmView, myLayout);
     if (!validateMetadata(myMetadata)) {
@@ -657,6 +694,21 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
             }
         }
 
+        // No frame, or the one that an earlier cook could not show.
+        const auto nothingNew = [this](const AcquireResult& r) {
+            return r.state == SlotState::NoFrame ||
+                   (r.state == SlotState::NewFrame && r.write_idx == myTriedWriteIdx);
+        };
+        if (nothingNew(result) && myProducerWatch.exited()) {
+            // The producer may have written between the read above and its exit (a frame, the
+            // shutdown flag), or a new producer may have started. Read once more.
+            result = acquire_slot(myShmView, myLayout, myLastWriteIdx, myLastVersion);
+            if (nothingNew(result)) {
+                onProducerCrash();
+                return;
+            }
+        }
+
         switch (result.state) {
             case SlotState::NoFrame:
                 // Previous output persists (matches the SpectrumTOP.cpp / PyTorchTOP.cpp
@@ -689,6 +741,7 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
                 // would cause acquire_slot() to silently report NO_FRAME and miss a
                 // real frame.
                 myLastWriteIdx = 0;
+                myTriedWriteIdx = 0;
                 break; // fall through to handle-opening below
             case SlotState::NewFrame:
                 if (myDebugLog.enabled()) {
@@ -705,7 +758,7 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
         // Step 3: open-once-per-version (covers both VERSION_CHANGED fall-through and
         // the true first-connect case uniformly).
         if (!openSlotHandlesIfNeeded()) {
-            return; // myError already set
+            return; // myError already set, or the producer crashed
         }
 
         if (result.state == SlotState::VersionChanged) {
@@ -713,6 +766,8 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
             // next NEW_FRAME classification (mirrors _refresh_on_version_change).
             return;
         }
+
+        myTriedWriteIdx = result.write_idx;
 
         // Defensive bound check: result.slot is derived from wire-sourced write_idx and
         // num_slots (both untrusted -- see validateNumSlots()); a malformed or malicious
@@ -996,7 +1051,7 @@ void CudaLinkInTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, vo
         switch (index) {
             case 0:
                 chan->name->setString("frames");
-                chan->value = static_cast<float>(myFrameCount);
+                chan->value = info_chop_counter(myFrameCount);
                 break;
             case 1:
                 chan->name->setString("cook_us");
@@ -1018,7 +1073,7 @@ void CudaLinkInTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, vo
                 break;
             case 5:
                 chan->name->setString("write_idx");
-                chan->value = static_cast<float>(myLastWriteIdx);
+                chan->value = info_chop_counter(myLastWriteIdx);
                 break;
             case 6:
                 chan->name->setString("read_slot");
@@ -1065,7 +1120,7 @@ void CudaLinkInTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, vo
                 // Sender's TD absolute frame of the shown frame, mod 2^24 (exact in float32; see
                 // kInfoChopFrameMod). Equal across streams = the frames come from one sender cook.
                 chan->name->setString("producer_frame");
-                chan->value = static_cast<float>(myProducerFrame % kInfoChopFrameMod);
+                chan->value = info_chop_counter(myProducerFrame);
                 break;
             case 14:
                 chan->name->setString("stream_id");

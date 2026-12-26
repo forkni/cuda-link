@@ -29,6 +29,7 @@ except ImportError:
 import Doorbell as _doorbell  # noqa: E402
 from CUDAAdapters import CTypesCUDAAdapter  # noqa: E402
 from CUDAIPCWrapper import get_cuda_runtime  # noqa: E402
+from Exporter import free_retired_rings  # noqa: E402
 from NVTXShim import pop_range as _nvtx_pop  # noqa: E402
 from NVTXShim import push_range as _nvtx_push
 from NVTXShim import verbose_range as _nvtx_verbose
@@ -50,6 +51,7 @@ from SHMProtocol import (  # noqa: E402
     EMPTY_SLOT_META,
     INFO_CHOP_FRAME_MOD,
     SLOT_META_CHANNELS,
+    AcquireResult,
     FrameStep,
     Metadata,
     SHMLayout,
@@ -58,6 +60,7 @@ from SHMProtocol import (  # noqa: E402
     acquire_slot,
     classify_frame_step,
     protocol_mismatch_message,
+    read_sender_pid,
     read_version,
     read_write_idx,
 )
@@ -180,9 +183,21 @@ class ReceiverConnection:
     ipc_version: int = 0
     shutdown_offset: int = 0
     last_write_idx: int = 0  # per-frame protocol cursor; mutates inside import_frame
+    # Tells when the sender's process ended without a shutdown flag. None: not watched.
+    sender_watch: _doorbell.ProcessWatch | None = None
 
     def is_open(self) -> bool:
         return self.shm_handle is not None and bool(self.dev_ptrs)
+
+    def sender_exited(self) -> bool:
+        """True when the watched process of the sender has ended."""
+        return self.sender_watch is not None and self.sender_watch.exited()
+
+    def watch_sender(self, pid: int) -> None:
+        """Watch this process from now on, in place of the one watched before."""
+        if self.sender_watch is not None:
+            self.sender_watch.close()
+        self.sender_watch = _doorbell.ProcessWatch(pid)
 
     def close(self, cuda: object, log_fn: Callable) -> None:
         """Idempotent teardown — safe to call multiple times.
@@ -231,6 +246,10 @@ class ReceiverConnection:
             except (OSError, BufferError) as e:
                 log_fn(f"Error closing SharedMemory: {e}", force=True)
 
+        if self.sender_watch is not None:
+            self.sender_watch.close()
+
+        self.sender_watch = None
         self.dev_ptrs = []
         self.ipc_handles = []
         self.ipc_events = []
@@ -420,7 +439,7 @@ class TDReceiverEngine:
         return False
 
     def _check_deferred_cleanup(self) -> None:
-        return None
+        free_retired_rings()  # of the Sender that this COMP was before a Mode change
 
     # --- Core API ---
 
@@ -439,7 +458,7 @@ class TDReceiverEngine:
         to skip idle cooks when the sender has not written a new frame.
 
         Returns True in all cases where import_frame must run: init/retry,
-        version change, shutdown signal, or a new write_idx.
+        version change, shutdown signal, a crashed sender, or a new write_idx.
 
         Returns False ONLY when all of these hold:
           - receiver is fully initialized
@@ -447,6 +466,7 @@ class TDReceiverEngine:
           - write_idx equals our cursor (no new frame since last import)
           - version field is unchanged (no sender restart)
           - shutdown flag is 0
+          - the sender's process runs (or is not watched)
         """
         if not self._initialized:
             return True  # retry/init path must run
@@ -460,8 +480,8 @@ class TDReceiverEngine:
                 return True  # new frame available
             if read_version(buf) != self._connection.ipc_version:
                 return True  # sender restarted
-            # Check for sender shutdown signal; return False iff truly idle
-            return buf[self._connection.shutdown_offset] != 0
+            # Check for sender shutdown signal or crash; return False iff truly idle
+            return buf[self._connection.shutdown_offset] != 0 or self._connection.sender_exited()
         except (AttributeError, struct.error, ValueError, IndexError, OSError):
             return True  # SHM unreadable; let import_frame handle it
 
@@ -578,6 +598,11 @@ class TDReceiverEngine:
             "rx_dev_ptrs": [f"0x{ptr.value:016x}" if ptr else "NULL" for ptr in self._connection.dev_ptrs],
         }
 
+    def _acquire_slot(self) -> AcquireResult:
+        """Read the state of the segment for this connection."""
+        conn = self._connection
+        return acquire_slot(conn.shm_handle.buf, conn.layout, conn.last_write_idx, conn.ipc_version)
+
     def import_frame(self, handle: object) -> bool:
         """Import frame from CUDA IPC into ImportBuffer (Script TOP).
 
@@ -616,12 +641,17 @@ class TDReceiverEngine:
             "blue",
         )
         try:
-            result = acquire_slot(
-                self._connection.shm_handle.buf,
-                self._connection.layout,
-                self._connection.last_write_idx,
-                self._connection.ipc_version,
-            )
+            result = self._acquire_slot()
+            if result.state is SlotState.NO_FRAME and self._connection.sender_exited():
+                # The sender may have written between the read above and its exit (a frame,
+                # the shutdown flag), or a new sender may have started. Read once more.
+                result = self._acquire_slot()
+                if result.state is SlotState.NO_FRAME:
+                    self._log(
+                        "Sender process ended without a clean close (crash or forced end). Cleaning up.", force=True
+                    )
+                    self.cleanup()
+                    return False
             if result.state is SlotState.SHUTDOWN:
                 self._log("Sender shutdown detected. Cleaning up.", force=True)
                 self.cleanup()
@@ -850,6 +880,9 @@ class TDReceiverEngine:
         # guards' shm_handle.close() calls and _cleanup_partial's coverage, so without this it
         # leaks the SHM mapping on every failed attempt / backoff retry.
         shm_handle = None
+        # The watch on the sender's process. It stays open from the first check until the
+        # connection owns it, so the system cannot give the process id to another process.
+        sender = None
         try:
             # The `cuda` constructor argument wins (tests, and a caller that already holds a
             # port). Without one, wrap the process-wide runtime in the production adapter.
@@ -881,6 +914,15 @@ class TDReceiverEngine:
                 shm_handle.close()
                 return False
             ipc_version, num_slots = header.ipc_version, header.num_slots
+
+            # A crash leaves the segment without a shutdown flag while another process holds
+            # it, and its handles lead nowhere.
+            sender_pid = read_sender_pid(shm_handle.buf)
+            sender = _doorbell.ProcessWatch(sender_pid)
+            if sender.exited():
+                self._log(f"Sender process {sender_pid} has ended. SharedMemory '{self.shm_name}' is stale.")
+                shm_handle.close()
+                return False
 
             # Sync UI parameter to show sender's slot count (informational only).
             # Do NOT set self.num_slots — that's the sender-specific working value.
@@ -1034,6 +1076,7 @@ class TDReceiverEngine:
                 ipc_version=ipc_version,
                 shutdown_offset=shutdown_offset,
                 last_write_idx=0,
+                sender_watch=sender,
             )
             connection_committed = True
             self._format = Format.from_metadata(_md)
@@ -1100,6 +1143,10 @@ class TDReceiverEngine:
 
             traceback.print_exc()
             return False
+
+        finally:
+            if sender is not None and not connection_committed:
+                sender.close()
 
     def _cleanup_partial(
         self,
@@ -1327,6 +1374,14 @@ class TDReceiverEngine:
 
         width, height, num_comps = _md.width, _md.height, _md.num_comps
         format_kind, bits_per_comp = _md.format_kind, _md.bits_per_comp
+
+        # A restarted sender is another process. A watch on the old one would end this stream.
+        # If the new one has ended too, its handles lead nowhere.
+        sender_pid = read_sender_pid(shm.buf)
+        conn.watch_sender(sender_pid)
+        if conn.sender_exited():
+            self._log(f"Sender process {sender_pid} has ended. SharedMemory '{self.shm_name}' is stale.")
+            return False
 
         # Detect whether IPC handles changed (metadata-only bump vs genuine sender re-init)
         handles_changed = False

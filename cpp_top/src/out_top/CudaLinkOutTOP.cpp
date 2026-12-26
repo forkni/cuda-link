@@ -30,7 +30,7 @@ using cudalink::core::SHMLayout;
 using cudalink::core::SlotMeta;
 using cudalink::core::clear_shutdown;
 using cudalink::core::commit_version;
-using cudalink::core::kInfoChopFrameMod;
+using cudalink::core::info_chop_counter;
 using cudalink::core::publish;
 using cudalink::core::read_version;
 using cudalink::core::set_shutdown;
@@ -40,12 +40,6 @@ using cudalink::out_top::WireFormat;
 using cudalink::out_top::mapFromPixelFormat;
 
 namespace {
-// Names the Sleep(100) grace-period literal used at both teardown() and reallocate()'s
-// old-resource-free sites -- a timing-based grace period that gives a receiver time to
-// close its imported IPC handles before this process frees the memory they reference
-// (see the CUDA IPC undefined-behavior note near its call sites below).
-constexpr DWORD kIpcCloseGracePeriodMs = 100;
-
 // Names the Info CHOP channel count returned by getNumInfoCHOPChans() -- must stay in
 // sync with the number of `case` labels in getInfoCHOPChan()'s switch below (frames, cook_us,
 // copy_us, begin_us, end_us, write_idx, num_slots, gpu_ipc_us, gpu_pass_us, producer_frame,
@@ -57,6 +51,89 @@ constexpr int32_t kNumInfoCHOPChans = 12;
 // last_error_frame, init_note, producer_frame), then the shared version and build rows.
 constexpr int32_t kNumOwnInfoDATRows = 6;
 constexpr int32_t kNumInfoDATRows = kNumOwnInfoDATRows + cudalink::common::kNumBuildInfoDATRows;
+
+int64_t steadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string inProcessConflict(const char* name) {
+    return std::string("SharedMemory '") + name +
+           "' already has a sender in this process; close it or use a different Ipcmemname";
+}
+
+// Why this TOP may not write to the mapped segment 'name': a live sender holds it. Empty when
+// the segment is free (its sender closed, crashed, or was not a v0.6 sender). The texts are
+// the ones of exporter.py's SenderConflictError. Only reads the segment. Call it only while
+// this TOP holds no segment: then our own pid in the header means another sender of this
+// process (a .tox Sender; another Out TOP is also in SenderNameClaim's record).
+std::string segmentConflict(const char* name, const uint8_t* view) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(view, &mbi, sizeof(mbi)) == 0) {
+        return {};
+    }
+    const uint32_t pid = cudalink::core::running_sender_pid(view, mbi.RegionSize);
+    if (pid == GetCurrentProcessId()) {
+        return inProcessConflict(name);
+    }
+    if (cudalink::common::process_is_running(pid)) {
+        return std::string("SharedMemory '") + name + "' already has a running sender (process " +
+               std::to_string(pid) + "); close that sender or use a different Ipcmemname";
+    }
+    return {};
+}
+
+// The segment exists, but this process may not open it: its sender runs as administrator, for
+// example. This TOP could not create it either, so it must not allocate for it on each cook.
+std::string cannotOpen(const char* name, DWORD error) {
+    return std::string("SharedMemory '") + name + "' cannot be opened (Windows error " +
+           std::to_string(error) + (error == ERROR_ACCESS_DENIED ? ", access denied" : "") +
+           "); close its sender or use a different Ipcmemname";
+}
+
+// segmentConflict() for a name whose segment is not open yet. Creates nothing.
+std::string nameConflict(const char* name) {
+    if (cudalink::common::SenderNameClaim::is_held(name)) {
+        return inProcessConflict(name);
+    }
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, widen(name).c_str());
+    if (!mapping) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND ? std::string() : cannotOpen(name, error);
+    }
+    void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    const DWORD error = view ? ERROR_SUCCESS : GetLastError();
+    const cudalink::common::ShmViewGuard guard(mapping, static_cast<uint8_t*>(view));
+    return view ? segmentConflict(name, guard.view()) : cannotOpen(name, error);
+}
+
+// A first connect that fails after write_init_header() leaves this live process in the header
+// with the shutdown flag clear, when a receiver keeps the segment alive. The next cook would
+// then refuse its own segment. So until commit(), the destructor sets the flag and gives the
+// name back. A null view (a resize on the open mapping) makes it do nothing.
+class UnfinishedSession {
+public:
+    UnfinishedSession(uint8_t* view, const SHMLayout& layout, cudalink::common::SenderNameClaim& claim)
+        : myView(view), myLayout(layout), myClaim(claim) {}
+    ~UnfinishedSession() {
+        if (myView) {
+            set_shutdown(myView, myLayout);
+            myClaim.release();
+        }
+    }
+    UnfinishedSession(const UnfinishedSession&) = delete;
+    UnfinishedSession& operator=(const UnfinishedSession&) = delete;
+    UnfinishedSession(UnfinishedSession&&) = delete;
+    UnfinishedSession& operator=(UnfinishedSession&&) = delete;
+
+    void commit() noexcept { myView = nullptr; }
+
+private:
+    uint8_t* myView;
+    SHMLayout myLayout;
+    cudalink::common::SenderNameClaim& myClaim;
+};
 
 } // namespace
 
@@ -135,6 +212,11 @@ CudaLinkOutTOP::~CudaLinkOutTOP() {
     // fence discipline as the other catch (...) sites in this file.
     try {
         teardown();
+        // No later cook can free the retired rings: wait here for the time that is left.
+        while (!myRetired.empty()) {
+            Sleep(static_cast<DWORD>(myRetired.wait_ms(steadyNowMs())));
+            freeRetiredRings();
+        }
         if (myStream) {
             cudaStreamDestroy(myStream);
         }
@@ -217,8 +299,9 @@ void CudaLinkOutTOP::checkParameterChanges(const TD::OP_Inputs* inputs) {
 // Teardown -- full stop (producer exit signal, then free everything)
 // ---------------------------------------------------------------------------
 
-void CudaLinkOutTOP::teardown() {
-    debugLog("teardown: begin (allocated=" + std::string(myAllocated ? "true" : "false") + ")");
+// Tells the receivers that this sender is gone, then gives the segment and the name back. No
+// CUDA calls, and the device buffers stay: the caller frees them after the grace period.
+void CudaLinkOutTOP::closeSegment() {
     if (myAllocated && myShmView) {
         // Signal producer exit before freeing anything it references: using an imported
         // IPC event after the exporter destroys the original is undefined behavior --
@@ -234,39 +317,9 @@ void CudaLinkOutTOP::teardown() {
         for (uint32_t slot = 0; slot < myLayout.num_slots(); ++slot) {
             std::memset(myShmView + myLayout.slot_offset(slot), 0, cudalink::core::SLOT_SIZE);
         }
-        // Grace period for the receiver to close its imported IPC handles before this
-        // process frees the buffers/events they reference -- same 100ms safety margin
-        // exporter.py::_do_cleanup uses for the identical UB class (CUDA IPC docs: using
-        // an imported handle after the exporter frees the original is undefined).
-        Sleep(kIpcCloseGracePeriodMs);
     }
-
-    myConvertScratch.release();
-    myConverted = false;
-
-    for (auto* evt : mySlotEvents) {
-        if (evt) {
-            // Non-fatal: teardown must run to completion and reset state regardless of a
-            // single slot's cleanup failure. Logged only (Debug-gated) so a stuck/corrupted
-            // event doesn't silently vanish, but myError is never latched here -- this is
-            // not actionable by the user, and latching would block the state reset below.
-            const cudaError_t err = cudaEventDestroy(evt);
-            if (err != cudaSuccess) {
-                debugLog(std::string("teardown: cudaEventDestroy failed: ") + cudaGetErrorString(err));
-            }
-        }
-    }
-    mySlotEvents.clear();
-    for (auto* devPtr : mySlotDevPtrs) {
-        if (devPtr) {
-            const cudaError_t err = cudaFree(devPtr);
-            if (err != cudaSuccess) {
-                debugLog(std::string("teardown: cudaFree failed: ") + cudaGetErrorString(err));
-            }
-        }
-    }
-    mySlotDevPtrs.clear();
-
+    // Unmapped before the name is free: the next sender of this process writes to the same
+    // segment, and a later teardown() of this TOP must not reach it.
     if (myShmView) {
         UnmapViewOfFile(myShmView);
         myShmView = nullptr;
@@ -279,6 +332,17 @@ void CudaLinkOutTOP::teardown() {
         CloseHandle(asHandle(myDoorbellHandle));
         myDoorbellHandle = nullptr;
     }
+    myNameClaim.release();
+}
+
+void CudaLinkOutTOP::teardown() {
+    debugLog("teardown: begin (allocated=" + std::string(myAllocated ? "true" : "false") + ")");
+    closeSegment();
+    retireRing();
+
+    myConvertScratch.release();
+    myConverted = false;
+    myRefusedName.reset();
 
     myLayout = SHMLayout(0);
     myAllocated = false;
@@ -289,10 +353,76 @@ void CudaLinkOutTOP::teardown() {
     debugLog("teardown: complete");
 }
 
+void CudaLinkOutTOP::retireRing() {
+    if (mySlotDevPtrs.empty() && mySlotEvents.empty()) {
+        return;
+    }
+    myRetired.add(RetiredRing{std::move(mySlotDevPtrs), std::move(mySlotEvents)}, steadyNowMs());
+    mySlotDevPtrs.clear();
+    mySlotEvents.clear();
+}
+
+void CudaLinkOutTOP::freeRetiredRings() {
+    if (myRetired.empty()) {
+        return;
+    }
+    const std::vector<RetiredRing> due = myRetired.take_due(steadyNowMs());
+    if (due.empty()) {
+        return;
+    }
+    const auto freeStart = std::chrono::steady_clock::now();
+    // Non-fatal: every ring is let go regardless of a single slot's failure. Logged only
+    // (Debug-gated) so a stuck/corrupted event doesn't silently vanish, but myError is never
+    // latched here -- this is not actionable by the user, and a new ring may already be live.
+    for (const RetiredRing& ring : due) {
+        for (auto* evt : ring.events) {
+            const cudaError_t err = cudaEventDestroy(evt);
+            if (err != cudaSuccess) {
+                debugLog(std::string("retired ring: cudaEventDestroy failed: ") + cudaGetErrorString(err));
+            }
+        }
+        for (auto* devPtr : ring.devPtrs) {
+            const cudaError_t err = cudaFree(devPtr);
+            if (err != cudaSuccess) {
+                debugLog(std::string("retired ring: cudaFree failed: ") + cudaGetErrorString(err));
+            }
+        }
+    }
+    debugLog(
+        "retired rings freed: " + std::to_string(due.size()) + ", elapsed=" +
+        std::to_string(
+            std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - freeStart).count()) +
+        "ms");
+}
+
 // ---------------------------------------------------------------------------
 // (Re)allocation -- builds device buffers/IPC handles/SHM mapping for a new resolution,
 // format, or slot count.
 // ---------------------------------------------------------------------------
+
+void CudaLinkOutTOP::refuseName(const std::string& conflict) {
+    if (!myRefusedName.refused()) {
+        debugLog("refused: " + conflict);
+    }
+    myRefusedName.may_take(/*held=*/true, steadyNowMs());
+    myError = conflict;
+    myStatus = "Refused: name in use";
+}
+
+bool CudaLinkOutTOP::mayTakeName(const char* name) {
+    const std::string conflict = nameConflict(name);
+    if (!conflict.empty()) {
+        refuseName(conflict);
+        return false;
+    }
+    if (myRefusedName.may_take(/*held=*/false, steadyNowMs())) {
+        return true;
+    }
+    myWarning = std::string("'") + name + "' is free again; starting when it stays free for " +
+                std::to_string(cudalink::core::kRefusedNameFreeMs) + " ms";
+    myStatus = "Waiting for the name";
+    return false;
+}
 
 // None of this function's CUDA calls (cudaMalloc, cudaIpcGetMemHandle, cudaEventCreate,
 // cudaIpcGetEventHandle, cudaFree) touch a TD-owned Vulkan-interop cudaArray, so they don't
@@ -309,6 +439,11 @@ void CudaLinkOutTOP::teardown() {
 // the bracket.
 bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireFormat& fmt, int numSlots,
                                 const char* name) {
+    // Before any GPU allocation: a refused TOP comes back here on every cook.
+    if (!myShmView && !mayTakeName(name)) {
+        return false;
+    }
+
     const auto reallocStart = std::chrono::steady_clock::now();
     debugLog("reallocate: begin " + std::to_string(width) + "x" + std::to_string(height) +
              " numSlots=" + std::to_string(numSlots) + " formatKind=" + std::to_string(fmt.format_kind) +
@@ -404,12 +539,28 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
         view = newMapping.view();
     }
 
+    if (needNewMapping) {
+        // Again, now that the segment is open: a sender can have started during the
+        // allocations above. Two that start in the same instant can still both pass.
+        std::string conflict = preExisting ? segmentConflict(name, view) : std::string();
+        if (conflict.empty() && !myNameClaim.take(name)) {
+            conflict = inProcessConflict(name);
+        }
+        if (!conflict.empty()) {
+            refuseName(conflict);
+            return false;
+        }
+    }
     if (preExisting) {
         const uint64_t priorVersion = read_version(view);
         if (priorVersion > myVersion) {
             myVersion = priorVersion;
         }
     }
+
+    // Armed for a new mapping only. Declared after newMapping, so it runs before that guard
+    // unmaps the view.
+    UnfinishedSession unfinished(needNewMapping ? view : nullptr, layout, myNameClaim);
 
     // Write everything the new session needs BEFORE bumping version below. While this
     // executes, 'version' on the wire (when reusing the mapping) still names the OLD
@@ -471,21 +622,17 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
         SetEvent(asHandle(myDoorbellHandle));
     }
 
-    // Only now swap the new resources into the live members and let the OLD ones go --
-    // after a grace period, mirroring teardown()'s identical rationale: give a receiver
-    // that was mid-cook against the old session (hasn't yet polled since the commit
-    // above) one poll cycle (~16ms, well under 100ms) to notice VERSION_CHANGED and
-    // relinquish its old imported handles before this process destroys what they refer to.
-    std::vector<void*> oldDevPtrs = std::move(mySlotDevPtrs);
-    std::vector<cudaEvent_t> oldEvents = std::move(mySlotEvents);
+    // Only now swap the new resources into the live members. The OLD ones go to the retire
+    // queue: a receiver that was mid-cook against the old session (hasn't yet polled since
+    // the commit above) gets its grace period to notice VERSION_CHANGED and relinquish its
+    // old imported handles before this process destroys what they refer to.
+    retireRing();
     // release() hands each guard's resource over to the raw-pointer members without
     // freeing it -- from here on the member vectors own them, same as before.
-    mySlotDevPtrs.clear();
     mySlotDevPtrs.reserve(newDevPtrs.size());
     for (auto& guard : newDevPtrs) {
         mySlotDevPtrs.push_back(guard.release());
     }
-    mySlotEvents.clear();
     mySlotEvents.reserve(newEvents.size());
     for (auto& guard : newEvents) {
         mySlotEvents.push_back(guard.release());
@@ -494,38 +641,13 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
     myShmView = view;
     myShmHandle = mapping;
     newMapping.release(); // ownership transferred to myShmHandle/myShmView above
+    unfinished.commit();
     myLayout = layout;
     myMetadata = newMetadata;
     myWidth = width;
     myHeight = height;
     myWriteIdx = 0;
     myAllocated = true;
-
-    // The grace period only protects a receiver that may still hold imported IPC handles to
-    // the OLD resources being freed below -- on the first allocation there are none, so
-    // sleeping would just add a pointless ~100ms hitch to the first cook (and to the
-    // switch-to-a-new-format path's perceived cost, since that is when users notice it).
-    if (!oldDevPtrs.empty() || !oldEvents.empty()) {
-        Sleep(kIpcCloseGracePeriodMs);
-    }
-    // Same non-fatal policy as teardown(): the new resources are already live, so a failed
-    // free of an old one is logged (Debug-gated) but never latches myError.
-    for (auto* evt : oldEvents) {
-        if (evt) {
-            const cudaError_t err = cudaEventDestroy(evt);
-            if (err != cudaSuccess) {
-                debugLog(std::string("reallocate: cudaEventDestroy failed: ") + cudaGetErrorString(err));
-            }
-        }
-    }
-    for (auto* p : oldDevPtrs) {
-        if (p) {
-            const cudaError_t err = cudaFree(p);
-            if (err != cudaSuccess) {
-                debugLog(std::string("reallocate: cudaFree failed: ") + cudaGetErrorString(err));
-            }
-        }
-    }
 
     debugLog("reallocate: complete, elapsed=" +
              std::to_string(
@@ -575,9 +697,16 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
             }
             myError = "fatal CUDA error latched: " + myFatalError +
                       " -- recreate this node or restart TouchDesigner to recover";
+            // This TOP publishes nothing more, so it must not keep the name from the node
+            // that replaces it. Does nothing after the first time.
+            closeSegment();
+            myStatus = "Stopped: fatal CUDA error";
             return;
         }
         myError.clear();
+
+        // Before the Active gate: a TOP that is not Active cooks on and must free them too.
+        freeRetiredRings();
 
         // Step 0/1: cached-diff parameter-change detection + Active gate.
         checkParameterChanges(inputs);
@@ -599,6 +728,11 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
         if (!Parameters::evalActive(inputs)) {
             myStatus = "Idle";
             return;
+        }
+        // Without a segment, the status is about this cook only: an earlier refusal must not
+        // stay on show when the input is gone or the start fails.
+        if (!myShmView) {
+            myStatus = "Idle";
         }
 
         // Step 2: read the input TOP + map its pixel format.
@@ -676,6 +810,12 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
             const char* name = Parameters::evalIpcmemname(inputs);
             if (!name || !*name) {
                 myError = "Ipcmemname is empty";
+                return;
+            }
+            // One new ring per grace period, so a slider drag through many sizes holds no
+            // more than one old ring next to the live one. This cook publishes nothing: the
+            // receivers and this TOP's own output keep the last frame, and TD does not wait.
+            if (!myRetired.empty()) {
                 return;
             }
             if (!reallocate(outW, outH, targetFmt, numSlots, name)) {
@@ -963,7 +1103,7 @@ void CudaLinkOutTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, v
         switch (index) {
             case 0:
                 chan->name->setString("frames");
-                chan->value = static_cast<float>(myFrameCount);
+                chan->value = info_chop_counter(myFrameCount);
                 break;
             case 1:
                 chan->name->setString("cook_us");
@@ -985,7 +1125,7 @@ void CudaLinkOutTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, v
                 break;
             case 5:
                 chan->name->setString("write_idx");
-                chan->value = static_cast<float>(myWriteIdx);
+                chan->value = info_chop_counter(myWriteIdx);
                 break;
             case 6:
                 chan->name->setString("num_slots");
@@ -1005,7 +1145,7 @@ void CudaLinkOutTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, v
             case 9:
                 // Last published producer_frame mod 2^24 (exact in float32; see kInfoChopFrameMod).
                 chan->name->setString("producer_frame");
-                chan->value = static_cast<float>(myProducerFrame % kInfoChopFrameMod);
+                chan->value = info_chop_counter(myProducerFrame);
                 break;
             case 10:
                 chan->name->setString("stream_id");

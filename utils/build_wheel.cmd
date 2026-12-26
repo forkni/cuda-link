@@ -75,7 +75,7 @@ if not defined PY (
 if not defined PY (
     echo.
     echo [ERROR] No Python interpreter found.
-    echo         Install Python 3.9 or newer from https://www.python.org/downloads/
+    echo         Install Python 3.10 or newer from https://www.python.org/downloads/
     echo         Make sure either 'py' or 'python' resolves on PATH.
     goto :error
 )
@@ -94,11 +94,11 @@ if not errorlevel 1 (
     goto :error
 )
 
-REM Enforce pyproject.toml's requires-python = ">=3.9"
-!PY! -c "import sys; sys.exit(0 if sys.version_info >= (3,9) else 1)"
+REM Enforce pyproject.toml's requires-python = ">=3.10"
+!PY! -c "import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)"
 if errorlevel 1 (
     echo.
-    echo [ERROR] cuda-link requires Python 3.9 or newer. Detected:
+    echo [ERROR] cuda-link requires Python 3.10 or newer. Detected:
     !PY! --version
     goto :error
 )

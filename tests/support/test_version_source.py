@@ -21,7 +21,7 @@ import sync_td_wrapper  # noqa: E402
 
 
 def _project_table(text: str) -> str:
-    """The ``[project]`` table of pyproject.toml as text (py3.9 has no tomllib)."""
+    """The ``[project]`` table of pyproject.toml as text (py3.10 has no tomllib)."""
     match = re.search(r"^\[project\]\n(.*?)(?=^\[)", text, re.MULTILINE | re.DOTALL)
     assert match, "pyproject.toml has no [project] table"
     return match.group(1)

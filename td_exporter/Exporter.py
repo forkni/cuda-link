@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import weakref
+from collections import deque
 from ctypes import c_void_p
 from multiprocessing.shared_memory import SharedMemory
 from typing import TYPE_CHECKING
@@ -90,6 +91,12 @@ logger = logging.getLogger(__name__)
 # the check for that case. Weak: an Exporter dropped without close() does not block the name.
 _OPEN_EXPORTERS: weakref.WeakValueDictionary[str, Exporter] = weakref.WeakValueDictionary()
 
+# Seconds that the GPU buffers and the IPC events of a closed Exporter stay valid. A consumer
+# closes its handles when it sees the shutdown flag, at its next poll. A use of a handle after
+# the exporting process freed the memory or destroyed the event is undefined behavior (CUDA IPC
+# docs). The C++ Out TOP has the same margin (cpp_top/src/core/retire_queue.h).
+_IPC_CLOSE_GRACE_S = 0.1
+
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _ERROR_ACCESS_DENIED = 5
 _STILL_ACTIVE = 259
@@ -133,6 +140,105 @@ def _process_is_running(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _segment_conflict(shm_name: str, buf: memoryview) -> str | None:
+    """Why the running sender of another process keeps us off this open segment; None when free."""
+    try:
+        sender_pid = running_sender_pid(buf)
+    except (OSError, BufferError, IndexError, ValueError):
+        return None  # an unreadable header names no sender
+    if sender_pid not in (0, os.getpid() & 0xFFFFFFFF) and _process_is_running(sender_pid):
+        return (
+            f"SharedMemory {shm_name!r} already has a running sender (process {sender_pid}); "
+            "close that sender or use a different shm_name"
+        )
+    return None
+
+
+def _in_process_conflict(shm_name: str) -> str:
+    return f"SharedMemory {shm_name!r} already has a sender in this process; close it or use a different shm_name"
+
+
+class _RetiredRing:
+    """The GPU buffers and IPC events of a closed Exporter: a consumer can still have them open."""
+
+    def __init__(self, shm_name: str, cuda: CudaPort, dev_ptrs: list, ipc_events: list) -> None:
+        self.shm_name = shm_name
+        self.free_at = time.monotonic() + _IPC_CLOSE_GRACE_S
+        self._cuda = cuda
+        self._dev_ptrs = dev_ptrs
+        self._ipc_events = ipc_events
+
+    def free(self) -> None:
+        """Destroy the events and free the buffers (deadline-bounded parallel cudaFree)."""
+        for event in self._ipc_events:
+            if event:
+                with contextlib.suppress(RuntimeError, OSError):
+                    self._cuda.destroy_event(event)
+        free_threads: list[tuple[threading.Thread, int]] = []
+        for slot, dev_ptr in enumerate(self._dev_ptrs):
+            if dev_ptr:
+
+                def _free(ptr: c_void_p, s: int = slot) -> None:
+                    with contextlib.suppress(RuntimeError, OSError):
+                        self._cuda.free(ptr)
+                        logger.debug("Freed GPU buffer slot %d", s)
+
+                t = threading.Thread(target=_free, args=(dev_ptr,), daemon=True)
+                t.start()
+                free_threads.append((t, slot))
+
+        deadline = time.perf_counter() + 0.5
+        for t, slot in free_threads:
+            remaining = deadline - time.perf_counter()
+            t.join(timeout=max(remaining, 0.0))
+            if t.is_alive():
+                logger.warning("cudaFree slot %d timed out — receiver may not have closed the IPC handle.", slot)
+
+
+# The rings that Exporter.close(wait=False) left behind, oldest first. For the process, not for
+# one Exporter: the .tox Sender drops the Exporter, and often the engine that owned it.
+_RETIRED_RINGS: deque[_RetiredRing] = deque()
+
+
+def free_retired_rings(*, wait: bool = False) -> None:
+    """Free the rings of ``Exporter.close(wait=False)`` whose grace period is over.
+
+    Call it again and again (the .tox does at each frame start), from the thread that closes the
+    Exporters. ``wait=True`` waits for the last ring too: for a caller that does not come back.
+    """
+    while _RETIRED_RINGS:
+        remaining = _RETIRED_RINGS[0].free_at - time.monotonic()
+        if remaining > 0:
+            if not wait:
+                return
+            time.sleep(remaining)
+        _RETIRED_RINGS.popleft().free()
+
+
+def has_retired_ring(shm_name: str) -> bool:
+    """True while a ring that was published on *shm_name* waits in ``free_retired_rings()``."""
+    return any(ring.shm_name == shm_name for ring in _RETIRED_RINGS)
+
+
+def sender_conflict(shm_name: str) -> str | None:
+    """Why ``Exporter.open()`` would refuse *shm_name* now; None when the name is free.
+
+    Takes nothing and allocates nothing, so a refused sender can ask again and again. The
+    text is the one of the ``SenderConflictError`` that ``open()`` raises. The caller must
+    not hold the name itself.
+    """
+    if _OPEN_EXPORTERS.get(shm_name) is not None:
+        return _in_process_conflict(shm_name)
+    try:
+        existing = SharedMemory(name=shm_name)
+    except FileNotFoundError:
+        return None
+    try:
+        return _segment_conflict(shm_name, existing.buf)
+    finally:
+        existing.close()
 
 
 _NVTX_EXPORTER_SLOT_NAMES: tuple[str, ...] = _nvtx.slot_names("cudalink.exporter.slot")
@@ -196,7 +302,7 @@ class Exporter:
     - Allocate a persistent GPU ring buffer (cudaMalloc, 2 MiB aligned).
     - Export IPC handles + metadata via SharedMemory (v0.5.0 protocol, once at open).
     - Per-frame: accept a GpuFrame, async D2D memcpy to ring slot, record IPC event.
-    - 7-step close: shutdown signal → events → stream → SHM close → grace → free → unlink.
+    - 7-step close: shutdown signal → sync event → stream → SHM close → grace → events and buffers → unlink.
 
     Construction: always via Exporter.open() — the classmethod is the only valid
     constructor because ``__init__`` alone leaves the instance uninitialized.
@@ -310,9 +416,35 @@ class Exporter:
         try:
             exp._initialize()
         except Exception:
-            exp._do_cleanup(cuda_valid=False)
+            exp._free_failed_open()
             raise
         return exp
+
+    def _free_failed_open(self) -> None:
+        """Release what an _initialize() that raised had already made.
+
+        The .tox Sender opens the new size while its old ring is still allocated, so the GPU
+        memory can end between two slots. The caller tries again: slots left behind here would
+        take the room that the next try needs.
+        """
+        published = self._initialized  # it raised after the handles were written
+        ring = _RetiredRing(self._spec.shm_name, self._cuda, self.dev_ptrs, self.ipc_events)
+        self._do_cleanup(cuda_valid=False)  # not the GPU objects: a failed call latches its error
+        if self.ipc_stream is None:
+            return  # nothing is made before the stream
+        if published:
+            time.sleep(_IPC_CLOSE_GRACE_S)
+        ring.free()
+        if self.source_sync_event:
+            with contextlib.suppress(RuntimeError, OSError):
+                self._cuda.destroy_event(self.source_sync_event)
+            self.source_sync_event = None
+        with contextlib.suppress(RuntimeError, OSError):
+            self._cuda.destroy_stream(self.ipc_stream)
+        self.ipc_stream = None
+        # As in close(): left latched, the error makes the first export() of the next Exporter fail.
+        with contextlib.suppress(OSError, RuntimeError, AttributeError):
+            self._cuda.clear_last_error()
 
     # ------------------------------------------------------------------
     # Initialization (called only from open())
@@ -338,26 +470,18 @@ class Exporter:
         name = self._spec.shm_name
         other = _OPEN_EXPORTERS.get(name)
         if other is not None and other is not self:
-            raise SenderConflictError(
-                f"SharedMemory {name!r} already has a sender in this process; close it or use a different shm_name"
-            )
+            raise SenderConflictError(_in_process_conflict(name))
         try:
             existing = SharedMemory(name=name)
         except FileNotFoundError:
             return
         try:
             existing_size = existing.size
-            try:
-                sender_pid = running_sender_pid(existing.buf)
-            except (OSError, BufferError, IndexError, ValueError):
-                sender_pid = 0  # unreadable: the open below writes a fresh header
+            conflict = _segment_conflict(name, existing.buf)
         finally:
             existing.close()
-        if sender_pid not in (0, os.getpid() & 0xFFFFFFFF) and _process_is_running(sender_pid):
-            raise SenderConflictError(
-                f"SharedMemory {name!r} already has a running sender (process {sender_pid}); "
-                "close that sender or use a different shm_name"
-            )
+        if conflict is not None:
+            raise SenderConflictError(conflict)
         required = self._layout.total_size
         if existing_size < required:
             raise RuntimeError(
@@ -922,13 +1046,18 @@ class Exporter:
         finally:
             _nvtx.pop_range()
 
-    def close(self) -> None:
-        """Shutdown the exporter and release all resources. Idempotent."""
+    def close(self, *, wait: bool = True) -> None:
+        """Shutdown the exporter and release all resources. Idempotent.
+
+        Consumers get _IPC_CLOSE_GRACE_S to close their IPC handles before the GPU buffers are
+        freed. By default this call waits for that time. With ``wait=False`` it returns at once,
+        and the caller must call free_retired_rings() later: until then the buffers stay allocated.
+        """
         if self._closed:
             return
         self._closed = True
         cuda_valid = self._is_cuda_context_valid()
-        self._do_cleanup(cuda_valid=cuda_valid)
+        self._do_cleanup(cuda_valid=cuda_valid, wait=wait)
         if not cuda_valid:
             # The latched error is per thread and has done its work here: the GPU cleanup
             # was skipped. Left latched, it makes the first export() of the next Exporter on
@@ -942,7 +1071,7 @@ class Exporter:
         except (OSError, RuntimeError, AttributeError):
             return False
 
-    def _do_cleanup(self, *, cuda_valid: bool) -> None:
+    def _do_cleanup(self, *, cuda_valid: bool, wait: bool = True) -> None:
         """7-step shutdown. Called from close() and open() failure handler."""
         if not self._initialized and self.shm_handle is None:
             # Nothing was allocated — clean up any barrier SHM only
@@ -982,12 +1111,7 @@ class Exporter:
         if cuda_valid and self._policy.use_graphs:
             self._destroy_export_graphs()
 
-        # STEP 2: Destroy IPC events + sync event
-        if cuda_valid and self.ipc_events:
-            for _slot, event in enumerate(self.ipc_events):
-                if event:
-                    with contextlib.suppress(RuntimeError, OSError):
-                        self._cuda.destroy_event(event)
+        # STEP 2: Destroy the sync event (no consumer has it, unlike the IPC events)
         if cuda_valid and self.source_sync_event:
             with contextlib.suppress(RuntimeError, OSError):
                 self._cuda.destroy_event(self.source_sync_event)
@@ -1005,31 +1129,15 @@ class Exporter:
                 self.shm_handle.close()
             self.shm_handle = None
 
-        # STEP 5: Grace period for consumer to close IPC handles
+        # STEP 5: Grace period for the consumer to close its IPC handles
+        # STEP 6: Destroy the IPC events and free the GPU buffers
         if cuda_valid:
-            time.sleep(0.1)
-
-        # STEP 6: Free GPU buffers (deadline-bounded parallel cudaFree)
-        if cuda_valid and self.dev_ptrs:
-            free_threads: list[tuple[threading.Thread, int]] = []
-            for slot, dev_ptr in enumerate(self.dev_ptrs):
-                if dev_ptr:
-
-                    def _free(ptr: c_void_p, s: int = slot) -> None:
-                        with contextlib.suppress(RuntimeError, OSError):
-                            self._cuda.free(ptr)
-                            logger.debug("Freed GPU buffer slot %d", s)
-
-                    t = threading.Thread(target=_free, args=(dev_ptr,), daemon=True)
-                    t.start()
-                    free_threads.append((t, slot))
-
-            deadline = time.perf_counter() + 0.5
-            for t, slot in free_threads:
-                remaining = deadline - time.perf_counter()
-                t.join(timeout=max(remaining, 0.0))
-                if t.is_alive():
-                    logger.warning("cudaFree slot %d timed out — receiver may not have closed the IPC handle.", slot)
+            ring = _RetiredRing(self._spec.shm_name, self._cuda, self.dev_ptrs, self.ipc_events)
+            if wait:
+                time.sleep(_IPC_CLOSE_GRACE_S)
+                ring.free()
+            else:
+                _RETIRED_RINGS.append(ring)
 
         # STEP 7: Unlink SHM (producer owns it)
         try:

@@ -211,6 +211,66 @@ the input image. On the dev box (RTX 4090) this copy costs about 14 µs CPU
 the copy was considered and rejected (2026-11-17). Reopen it only if a show stream, for
 example 4K float32, makes the copy expensive.
 
+### One sender per name
+
+An Out TOP does not start on an `Ipcmemname` that a live sender holds: another Out TOP, a
+`.tox` Sender or a Python `Exporter`, in this TouchDesigner or in another process. The usual
+case is a copied Out TOP, which keeps the name of the original. The refused TOP shows an error
+that names the segment and the other process, allocates no GPU memory and does not write to the
+segment, so the running stream does not change. A sender that closed or crashed leaves its name
+free.
+
+A refused TOP asks for the name on each cook. It starts by itself when the name was free for
+1 second without a break. During that second it shows a warning. The delay keeps the name for a
+sender that closes and opens again at a size change, as the `.tox` Sender does. The time between two
+cooks counts for at most 250 ms, because nobody checks the name while the cooks stall. A TOP that was
+not refused starts at once, also after a new `Ipcmemname` or an `Active` toggle. The `.tox`
+Sender has the same rule.
+
+A segment that the TOP may not open, for example of a sender that runs as administrator, is also
+not free. The error then has the name and the Windows error.
+
+A TOP with a latched fatal CUDA error publishes nothing until it is created again, so it gives its
+name back on the next cook. Its receivers see a sender that closed. A new Out TOP can take the name
+at once, while the broken TOP still exists.
+
+Not covered:
+
+- Two senders that start in the same instant can both take the name.
+- A `.tox` Sender still takes over the name of an Out TOP in the same TouchDesigner process.
+  The process id in the segment does not tell the two apart. The other direction is refused.
+  The same happens when both wait for one name: when it is free, both start.
+- A Python `Exporter` that this TouchDesigner process dropped without `close()` blocks the name
+  for the Out TOP while a receiver keeps the segment open.
+- The check trusts the process id in the segment. A crashed sender whose id the system gave to a
+  new process blocks the name until that process exits.
+
+**No input, no cook.** TouchDesigner does not cook an Out TOP while its input is disconnected. The
+node shows TouchDesigner's own error, "Not enough sources specified", and the code of the TOP does
+not run (TouchDesigner 2025.33550, 2026-12-26). So the status in the Info DAT stays as it was at the
+last cook, and a TOP that has started keeps its segment and its name. The code for a missing input
+("no input connected") runs only in `out_top_tests`, whose fakes cook the TOP in that state too.
+
+The code is `core/sender_liveness.h` (the segment rule and the 1 second rule) and
+`common/sender_names.h` (the process check and the names that this DLL holds).
+`cpp_top/tests/out_top_tests.cpp` runs the Out TOP class with fakes of the TouchDesigner interfaces
+and with CUDA calls that fail on request. It runs in ctest when a GPU is present.
+
+### When the sender crashes
+
+A sender that crashes, or that is ended in Task Manager, sets no shutdown flag. The In TOP holds a
+handle to the process of the sender and asks it on each cook without a new frame. When the process
+ended, the In TOP closes the connection, keeps the last frame on its output and waits for the next
+sender. The Info DAT row `last_error` names the crash. The row `status` shows `Producer exited` for
+one cook, and then `Waiting for producer`.
+
+While another receiver holds the segment of the dead sender, the In TOP does not connect to it. A
+sender that runs as administrator cannot be watched from a TouchDesigner that does not. The In TOP
+then keeps the connection, as it did before 2.4.0.
+
+The code is `common/process_watch.h`. `cpp_top/tests/in_top_tests.cpp` runs the In TOP class with a
+child process that the test ends. It runs in ctest when a GPU is present.
+
 ## In TOP parameters
 
 These parameters are on the page "Settings". The TOP also has the pages "Info" and "Common"
@@ -421,12 +481,12 @@ Connect an Info CHOP or an Info DAT to a TOP to read these values.
 
 | Channel | Value |
 |---|---|
-| `frames` | Frames published in this session |
+| `frames` | Frames published in this session, mod 2^24 |
 | `cook_us` | Time of the last cook, in microseconds |
 | `copy_us` | Time of the slot copy, in microseconds |
 | `begin_us` | Time of `beginCUDAOperations()`, in microseconds |
 | `end_us` | Time of `endCUDAOperations()`, in microseconds |
-| `write_idx` | Last published `write_idx` |
+| `write_idx` | Last published `write_idx`, mod 2^24 |
 | `num_slots` | Number of ring slots |
 | `gpu_ipc_us` | GPU time of the slot copy and the event record (0 while `Debug` is off) |
 | `gpu_pass_us` | GPU time of the pass-through copy (0 while `Debug` is off) |
@@ -438,12 +498,12 @@ Connect an Info CHOP or an Info DAT to a TOP to read these values.
 
 | Channel | Value |
 |---|---|
-| `frames` | Frames shown in this session |
+| `frames` | Frames shown in this session, mod 2^24 |
 | `cook_us` | Time of the last cook, in microseconds |
 | `copy_us` | Time of the copy into the output, in microseconds |
 | `begin_us` | Time of `beginCUDAOperations()`, in microseconds |
 | `end_us` | Time of `endCUDAOperations()`, in microseconds |
-| `write_idx` | `write_idx` of the shown frame |
+| `write_idx` | `write_idx` of the shown frame, mod 2^24 |
 | `read_slot` | Ring slot of the shown frame |
 | `num_slots` | Number of ring slots, from the segment header |
 | `event_wait_us` | GPU time of the wait on the sender event (0 while `Debug` is off) |
@@ -478,13 +538,18 @@ frames, and `topcore_tests` tests it. Python has the same rules in
 | `version` | yes: loaded DLL, package version at configure time | yes: loaded DLL, package version at configure time |
 | `build` | yes: loaded DLL, git sha at configure time | yes: loaded DLL, git sha at configure time |
 
-### producer_frame in a CHOP channel
+### Frame counters in a CHOP channel
 
 A CHOP channel is float32. A float32 holds an integer exactly only below 2^24 (16,777,216).
-Thus both Info CHOPs show `producer_frame` mod 2^24 (`INFO_CHOP_FRAME_MOD` in
-`shm_protocol.py`, `kInfoChopFrameMod` in C++). At 60 FPS the value wraps after about
+Thus both Info CHOPs show the three frame counters `frames`, `write_idx` and `producer_frame`
+mod 2^24 (`info_chop_counter()` and `kInfoChopFrameMod` in `core/frame_step.h`,
+`INFO_CHOP_FRAME_MOD` in `shm_protocol.py`). With a plain cast, a counter above 2^24
+changes only at each 2nd, 4th, 8th... frame, and a rule that looks for a change of the value
+to find a new frame sees a stopped stream. At 60 FPS the value wraps after about
 78 hours. To compare two channel values `a` and `b`, use `(a - b) mod 2^24`, not `a - b`.
-For the full value, read the `producer_frame` row of the Info DAT.
+After the wrap, the value is 0 again. This 0 is a new frame: a rule must not take it as
+"no stream".
+The Info DAT has the full value of `producer_frame` only: read its `producer_frame` row.
 
 ## Matching streams on the receiver
 
@@ -754,20 +819,35 @@ A use of such a handle is undefined behavior. So the Out TOP does these steps fi
 
 1. It sets the shutdown flag and rings the doorbell event.
 2. It writes zeros over the IPC handles in the segment.
-3. It waits 100 ms (`kIpcCloseGracePeriodMs`) so that the receiver can close its handles.
+3. It keeps the buffers and their events for 100 ms more (`kIpcCloseGracePeriodMs`), so that the
+   receiver can close its handles. Then it frees them.
 
-The wait is on TD's main thread. Thus TD drops about 6 frames at 60 FPS when:
+At a new resolution or pixel format, it makes the new ring and publishes it at once. The old ring
+gets step 3 only.
 
-- you set `Active` Off, or you remove or close the Out TOP;
-- you change `Ipcmemname` while the Out TOP is active (the old segment is closed);
-- the input changes resolution or pixel format (the ring is made again, and the old buffers
-  are freed after the wait).
+TD does not wait for these 100 ms. The Out TOP puts the old ring in a queue
+(`cpp_top/src/core/retire_queue.h`), and a later cook frees it, also with `Active` Off. Thus:
+
+- After a change of resolution or pixel format, `Ipcmemname` or `Active`, the next new ring can
+  start 100 ms later at the earliest. Until then the Out TOP skips each cook that needs one: it
+  publishes nothing, and it and its receivers keep the last frame. If you drag a resolution slider,
+  the receivers get about 8 sizes per second, and also the last size. This is the same while the
+  timeline is paused.
+- For these 100 ms the GPU memory holds the old ring and the new one.
+- If the Out TOP stops cooking in these 100 ms (its input is disconnected, or its `Allow Cooking`
+  flag is Off), it keeps the old ring until it cooks again or is deleted.
+
+These steps still block TD's main thread:
+
+- When you delete the Out TOP or close TD, no later cook can free the ring. So the Out TOP waits
+  there for up to 100 ms.
+- `cudaMalloc` and `cudaFree` synchronize the full GPU. In TouchDesigner on an RTX 4090, a new ring
+  of 3 slots took about 2 ms at 1920x1080 and 7 ms at 3840x2160 (8-bit RGBA), and the later cook that
+  freed the old ring took less than 1 ms. No frame was longer than 19 ms at 60 FPS (2025.33550,
+  2026-12-26). With more work on the GPU these calls take longer.
 
 `Numslots` is greyed out while `Active` is On. A new value takes effect at the next
 `Active` On.
-
-The first allocation does not wait: there are no old handles. Change these parameters and
-the format before a show, not during it.
 
 ## Trust model
 

@@ -18,7 +18,10 @@
 #include "../common/debug_log.h"
 #include "../common/gpu_timer.h"
 #include "../common/raii_handles.h"
+#include "../common/sender_names.h"
+#include "../core/retire_queue.h"
 #include "../core/ring_writer.h"
+#include "../core/sender_liveness.h"
 #include "../core/shm_layout.h"
 #include "pixel_format_map.h"
 
@@ -59,17 +62,39 @@ private:
     // CudaLinkInTOP::checkParameterChanges).
     void checkParameterChanges(const TD::OP_Inputs* inputs);
 
-    // Publishes shutdown_flag=1 (if a segment is open) and frees every IPC/device/SHM
-    // resource. Called on Active On->Off, on parameter changes that require a fresh
-    // session, and from the destructor.
+    // Publishes shutdown_flag=1 (if a segment is open), gives the SHM resources back and
+    // retires the ring: a later cook, or the destructor, frees it. Called on Active On->Off,
+    // on parameter changes that require a fresh session, and from the destructor.
     void teardown();
+
+    // Moves the live ring to myRetired: a receiver can still have it open, so it is freed
+    // kIpcCloseGracePeriodMs later. Does nothing without a ring.
+    void retireRing();
+
+    // Frees the retired rings whose grace period is over. Never waits for one.
+    void freeRetiredRings();
+
+    // The part of teardown() without CUDA calls: shutdown flag, doorbell, zeroed handles, then
+    // the mapping, the doorbell and the name are given back. Also for a TOP with a latched
+    // fatal error, which keeps its device buffers until the node is deleted.
+    void closeSegment();
 
     // (Re)allocates device buffers/events, exports their IPC handles, creates/re-creates
     // the named SHM mapping + doorbell, and writes the initial header + slot handles +
     // metadata. Called on first cook and whenever resolution/format/numslots changes.
-    // Returns false (myError set) on any allocation/export failure.
+    // Returns false (myError or myWarning set) on any allocation/export failure, and when
+    // another live sender holds the name.
     bool reallocate(uint32_t width, uint32_t height, const cudalink::out_top::WireFormat& fmt, int numSlots,
                     const char* name);
+
+    // True when this TOP, which has no segment yet, may take 'name' now. Else sets myError
+    // (a live sender holds the name) or myWarning (the name is free, but this refused
+    // sender waits until it was free for kRefusedNameFreeMs). Opens the segment read-only
+    // and writes nothing.
+    bool mayTakeName(const char* name);
+
+    // A live sender holds the name: sets myError and the status, and logs it once.
+    void refuseName(const std::string& conflict);
 
     // Debug-gated diagnostics: neither the error/warning badges nor GPU% are enough to
     // diagnose a transient failure (see getErrorString/getWarningString for the sticky
@@ -103,6 +128,8 @@ private:
     void* myShmHandle = nullptr;      // HANDLE, void* to avoid <windows.h> in the header
     void* myDoorbellHandle = nullptr; // HANDLE
     uint8_t* myShmView = nullptr;
+    cudalink::common::SenderNameClaim myNameClaim; // held while myShmView is open
+    cudalink::core::RefusedName myRefusedName;
     cudalink::core::SHMLayout myLayout{0};
     uint64_t myVersion = 0;
     uint32_t myWriteIdx = 0;
@@ -120,6 +147,14 @@ private:
     // Per-slot device resources, sized to myLayout.num_slots() once allocated.
     std::vector<void*> mySlotDevPtrs;
     std::vector<cudaEvent_t> mySlotEvents;
+
+    // Rings that this TOP stopped using, until no receiver can have them open. At most two: a
+    // resize runs only when the queue is empty, and a teardown can follow it at once.
+    struct RetiredRing {
+        std::vector<void*> devPtrs;
+        std::vector<cudaEvent_t> events;
+    };
+    cudalink::core::RetireQueue<RetiredRing> myRetired;
 
     // Common page path: linear copy of the input for the resize/convert kernel (grows
     // only; freed in teardown), and whether the last cook took that path (Info CHOP).

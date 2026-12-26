@@ -57,7 +57,7 @@ Measured on RTX 4090 / PCIe 4.0 x16 / Windows 11 / driver 596.36. All Python-sid
 - **GPU**: Any NVIDIA GPU supporting the CUDA runtime IPC and Graphs APIs used above
 - **TouchDesigner**: 2025.32820 or later (for producer side). Tested on 2025.32820 and
   2025.33230; see [ADR-0017](docs/adr/0017-minimum-td-build-2025-32820.md).
-- **Python**: 3.11+ recommended (for consumer side; matches TouchDesigner's bundled interpreter). The pure-Python fallback wheel also installs on 3.9+ — see [Distribution](#distribution).
+- **Python**: 3.11+ recommended (for consumer side; matches TouchDesigner's bundled interpreter). The pure-Python fallback wheel also installs on 3.10+ — see [Distribution](#distribution).
 
 ### Python Dependencies
 
@@ -681,7 +681,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full history.
    (`feat:`, `fix:`, `docs:`, …).
 5. Open the PR against `development`. The `ci.yml` gates run lint, type-check, workflow
    lint and the smell ratchet, build the wheel once, and test that wheel on Ubuntu and
-   Windows (Python 3.11 and 3.12, plus 3.9 and 3.10 on Ubuntu). Docs validation and the native wheel build run alongside.
+   Windows (Python 3.11 and 3.12, plus 3.10 on Ubuntu). Docs validation and the native wheel build run alongside.
    Claude and CodeRabbit leave automated review comments.
 
 Use plain `git`/`gh` for your fork — the `scripts/git/*` wrappers in this repo are the

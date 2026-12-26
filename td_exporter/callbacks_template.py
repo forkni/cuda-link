@@ -64,7 +64,7 @@ def _cook_slot_meta() -> None:
 def onFrameStart(frame: int) -> None:
     """Called at the start of every frame.
 
-    Sender: Lightweight housekeeping (deferred GPU cleanup).
+    Both: Free the GPU buffers that a closed Sender left for its receivers.
     Receiver: Force-cook ImportBuffer (triggers Script TOP onCook).
 
     Args:
@@ -76,11 +76,10 @@ def onFrameStart(frame: int) -> None:
 
     _resync_params_once(ext)
 
-    if ext.mode == "Sender":
-        # Check if deferred GPU cleanup is scheduled (lightweight, ~0ms normally)
-        ext._check_deferred_cleanup()
+    # In both modes: the Mode can change before the last ring of the Sender is freed.
+    ext._check_deferred_cleanup()
 
-    elif ext.mode == "Receiver":
+    if ext.mode == "Receiver":
         import_buffer = op("ImportBuffer")
         if import_buffer is None:
             return

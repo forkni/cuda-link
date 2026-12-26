@@ -62,7 +62,7 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # Only the legs PR CI (ci.yml) does not already run: PR CI covers ubuntu 3.9-3.12 and
+  # Only the legs PR CI (ci.yml) does not already run: PR CI covers ubuntu 3.10-3.12 and
   # windows 3.11/3.12, so nightly adds the newest interpreter on both OSes and the oldest
   # supported Windows interpreter.
   full-matrix:

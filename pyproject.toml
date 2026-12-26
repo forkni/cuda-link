@@ -9,7 +9,7 @@ name = "cuda-link"
 dynamic = ["version"]
 description = "Zero-copy GPU texture sharing via CUDA IPC for TouchDesigner integration"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
@@ -20,7 +20,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -43,8 +42,7 @@ dev = [
     # Dev/CI pin only -- the published `torch` extra stays `>=2.0`. 2.11.0 is the newest
     # release with a cu128 wheel (download.pytorch.org/whl/cu128); PyPI's Windows wheels
     # are CPU-only, so a GPU box installs the CUDA build by hand and runs `uv run --no-sync`.
-    # Python 3.9 is excluded: torch 2.11 needs >=3.10, and the lock keeps 2.8.0 there.
-    "torch==2.11.0; python_version >= '3.10'",
+    "torch==2.11.0",
     "pytest>=7.0",
     "pytest-randomly>=3.15",
     # Property tests (tests/core/test_protocol_properties.py). >=6.116 for settings.get_profile("ci"),
@@ -62,15 +60,13 @@ quality = [
     # (never installed by CI) instead of in the locked `dev` graph.
     "py-heat>=0.0.6",
     # Manual, local-only analysis tools -- never installed by CI. Kept out of `dev` so a
-    # resolver failure here can't break the Python 3.9 leg of ci.yml, which installs the
+    # resolver failure here can't break ci.yml, which installs the
     # locked `dev` extra (`uv sync --locked --extra dev`) and never sees this one.
     "cosmic-ray>=8.4",
     "radon>=6.0",
-    # crap4py's ONLY PyPI release is 0.1.1 and it requires Python >=3.10, while this project
-    # supports >=3.9 (requires-python above). The marker keeps `pip install -e .[quality]`
-    # resolvable on 3.9 (crap4py is simply skipped) instead of hard-failing the whole install.
-    # A prior >=0.3 pin here referenced a version that has never existed on PyPI.
-    "crap4py>=0.1.1; python_version >= '3.10'",
+    # crap4py's ONLY PyPI release is 0.1.1. A prior >=0.3 pin here referenced a version
+    # that has never existed on PyPI.
+    "crap4py>=0.1.1",
 ]
 
 [project.urls]
@@ -127,6 +123,8 @@ baseline = ".smell-baseline.json"
 
 [tool.ruff]
 line-length = 120
+# Stays py39 although requires-python is >=3.10: py310 adds B905/UP035 findings in
+# td_exporter/, whose text is embedded in the released .tox. Raise it with the next .tox build.
 target-version = "py39"
 # Frozen TD glue of earlier releases (tests/td/test_glue_differential.py, ADR-0018): byte-for-byte
 # copies of a tag, never edited, so lint and format must not touch them.

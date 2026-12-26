@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,9 +27,16 @@
 #include "frame_step.h"
 #include "frame_wait.h"
 #include "pixel_codec.h"
+#include "retire_queue.h"
 #include "ring_reader.h"
 #include "ring_writer.h"
+#include "sender_liveness.h"
 #include "shm_layout.h"
+
+#ifdef _WIN32
+#include "../src/common/sender_names.h"
+#undef near // a windows.h macro; test_pixel_codec_roundtrip has a local of this name
+#endif
 
 using namespace cudalink::core; // NOLINT(google-build-using-namespace)
 
@@ -487,6 +495,25 @@ void test_frame_step_classification() {
     CHECK(classify_frame_step(5, 100, 5, 102) == FrameStep::Next);
 }
 
+// The Info CHOP value of a frame counter changes at each frame, also above 2^24.
+void test_info_chop_counter() {
+    g_ctx = "info_chop_counter";
+    // Exact below 2^24, as the plain cast.
+    CHECK(info_chop_counter(0) == 0.0f);
+    CHECK(info_chop_counter(12345) == 12345.0f);
+    CHECK(info_chop_counter(kInfoChopFrameMod - 1) == 16777215.0f);
+    // The wrap: 2^24 is 0 again.
+    CHECK(info_chop_counter(kInfoChopFrameMod) == 0.0f);
+    CHECK(info_chop_counter(kInfoChopFrameMod + 1) == 1.0f);
+    // Two counts in a row give two values, far above 2^24. A plain cast gives one value for
+    // 2^27 and 2^27 + 1 (float32 has a step of 16 there).
+    const uint64_t bases[] = {uint64_t{1} << 25, uint64_t{1} << 27, uint64_t{1} << 40, ~uint64_t{0} - 2};
+    for (const uint64_t base : bases) {
+        CHECK(static_cast<float>(base) == static_cast<float>(base + 1)); // the plain cast stops here
+        CHECK(info_chop_counter(base) != info_chop_counter(base + 1));
+    }
+}
+
 // The In TOP's Framewaitms wait: timeout of the next doorbell wait from the time left.
 void test_frame_wait_slice() {
     // Budget spent (or overrun): no wait.
@@ -602,6 +629,179 @@ void test_frame_wait_cadence() {
     CHECK(slow.samples == kCadenceMinSamples);
     CHECK(slow.period_s > 0.099 && slow.period_s < 0.101);
 }
+
+// --- Sender liveness (sender_liveness.h) -------------------------------------------------
+void test_running_sender_pid() {
+    g_ctx = "running_sender_pid";
+    const SHMLayout layout(3);
+    const Bytes live = cpp_ring(3, true);
+    CHECK(running_sender_pid(live.data(), live.size()) == kSenderPid);
+
+    Bytes closed = live;
+    set_shutdown(closed.data(), layout);
+    CHECK(running_sender_pid(closed.data(), closed.size()) == 0);
+
+    Bytes other = live;
+    other[MAGIC_OFFSET] ^= 0xFFU;
+    CHECK(running_sender_pid(other.data(), other.size()) == 0);
+
+    Bytes no_pid = live;
+    std::memset(no_pid.data() + SENDER_PID_OFFSET, 0, SENDER_PID_SIZE);
+    CHECK(running_sender_pid(no_pid.data(), no_pid.size()) == 0);
+
+    // num_slots is untrusted: 0, above the limit, and a value that would wrap the offset.
+    for (const uint32_t bad : {0U, MAX_SLOTS + 1U, 0xFFFFFFFFU}) {
+        Bytes slots = live;
+        std::memcpy(slots.data() + NUM_SLOTS_OFFSET, &bad, NUM_SLOTS_SIZE);
+        CHECK(running_sender_pid(slots.data(), slots.size()) == 0);
+    }
+
+    // Too short for the header, and too short for the shutdown flag.
+    CHECK(running_sender_pid(live.data(), SHM_HEADER_SIZE - 1) == 0);
+    CHECK(running_sender_pid(live.data(), layout.shutdown_offset()) == 0);
+    CHECK(running_sender_pid(live.data(), layout.shutdown_offset() + 1) == kSenderPid);
+    CHECK(running_sender_pid(nullptr, 4096) == 0);
+}
+
+void test_refused_name() {
+    g_ctx = "refused_name";
+    // Never refused: no delay.
+    RefusedName first;
+    CHECK(first.may_take(false, 5));
+    CHECK(!first.refused());
+
+    // Refused, then free for the whole time.
+    RefusedName r;
+    CHECK(!r.may_take(true, 0));
+    CHECK(r.refused());
+    CHECK(!r.may_take(false, 10'000)); // the free time starts at the first free cook
+    for (int64_t ms = 100; ms < kRefusedNameFreeMs; ms += 100) {
+        CHECK(!r.may_take(false, 10'000 + ms));
+    }
+    CHECK(!r.may_take(false, 10'000 + kRefusedNameFreeMs - 1));
+    CHECK(r.may_take(false, 10'000 + kRefusedNameFreeMs));
+    CHECK(!r.refused());
+    CHECK(r.may_take(false, 10'000 + kRefusedNameFreeMs + 1));
+
+    // The holder closes and opens again (a size change): the time starts over.
+    RefusedName gap;
+    CHECK(!gap.may_take(true, 0));
+    CHECK(!gap.may_take(false, 100));
+    CHECK(!gap.may_take(false, 200));
+    CHECK(!gap.may_take(true, 216));
+    for (int64_t ms = 1'200; ms < 2'200; ms += 200) {
+        CHECK(!gap.may_take(false, ms));
+    }
+    CHECK(gap.may_take(false, 2'200));
+
+    // The cooks stall: the time that nobody checked counts as one step only.
+    RefusedName stalled;
+    CHECK(!stalled.may_take(true, 0));
+    CHECK(!stalled.may_take(false, 100));
+    CHECK(!stalled.may_take(false, 60'000));
+    CHECK(!stalled.may_take(true, 60'016)); // it was a gap of a holder that still runs
+    CHECK(stalled.refused());
+
+    // Cooks that are always slow still get the name, after a few free checks.
+    RefusedName slow;
+    CHECK(!slow.may_take(true, 0));
+    int64_t checks = 0;
+    while (!slow.may_take(false, 5'000 * (checks + 1)) && checks < 100) {
+        ++checks;
+    }
+    CHECK(checks == kRefusedNameFreeMs / kRefusedNameMaxStepMs);
+
+    // A new name or an Active toggle ends the refused state.
+    RefusedName toggled;
+    CHECK(!toggled.may_take(true, 0));
+    toggled.reset();
+    CHECK(toggled.may_take(false, 1));
+}
+
+// --- Retired rings (retire_queue.h) ------------------------------------------------------
+
+void test_retire_queue() {
+    g_ctx = "retire_queue";
+    using Rings = std::vector<int>;
+    constexpr int64_t kGrace = kIpcCloseGracePeriodMs;
+
+    RetireQueue<int> q;
+    CHECK(q.empty());
+    CHECK(q.wait_ms(1'000) == 0);
+    CHECK(q.take_due(1'000).empty());
+
+    // Two teardowns inside one grace period: each ring has its own time, the oldest is first.
+    q.add(1, 1'000);
+    q.add(2, 1'040);
+    CHECK(!q.empty());
+    CHECK(q.take_due(1'000 + kGrace - 1).empty());
+    CHECK(q.wait_ms(1'000) == kGrace + 40); // until the last one is due
+    CHECK(q.take_due(1'000 + kGrace) == Rings{1});
+    CHECK(q.take_due(1'000 + kGrace).empty()); // each ring comes out once
+    CHECK(!q.empty());
+    CHECK(q.wait_ms(1'000 + kGrace) == 40);
+    CHECK(q.take_due(1'040 + kGrace) == Rings{2});
+    CHECK(q.empty());
+
+    // After a stall of the cooks, all of them come out in one call.
+    q.add(3, 2'000);
+    q.add(4, 2'050);
+    CHECK(q.wait_ms(9'000) == 0); // not negative
+    CHECK((q.take_due(9'000) == Rings{3, 4}));
+    CHECK(q.empty());
+
+    // The queue takes a ring that can only be moved.
+    RetireQueue<std::unique_ptr<int>> owned;
+    owned.add(std::make_unique<int>(5), 0);
+    const std::vector<std::unique_ptr<int>> due = owned.take_due(kGrace);
+    CHECK(due.size() == 1 && *due.front() == 5);
+}
+
+#ifdef _WIN32
+void test_sender_names() {
+    g_ctx = "sender_names";
+    using cudalink::common::process_is_running;
+    using cudalink::common::SenderNameClaim;
+
+    CHECK(process_is_running(GetCurrentProcessId()));
+    CHECK(!process_is_running(0));
+    CHECK(!process_is_running(0xFFFFFFF0U)); // no process has this id
+    CHECK(process_is_running(4));            // System: exists, and may refuse the query
+
+    // A process that exited, while a handle keeps its id in use.
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    wchar_t cmd[] = L"cmd.exe /c exit 0";
+    const BOOL started =
+        CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CHECK(started);
+    if (started) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        CHECK(!process_is_running(pi.dwProcessId));
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    CHECK(!SenderNameClaim::is_held("a"));
+    {
+        SenderNameClaim one;
+        SenderNameClaim two;
+        CHECK(one.take("a"));
+        CHECK(SenderNameClaim::is_held("a"));
+        CHECK(!two.take("a")); // held by 'one'
+        two.release();         // an empty claim releases nothing
+        CHECK(SenderNameClaim::is_held("a"));
+        CHECK(two.take("b"));
+        CHECK(one.take("c")); // a new name gives up the old one
+        CHECK(!SenderNameClaim::is_held("a"));
+        CHECK(two.take("a"));
+        CHECK(!SenderNameClaim::is_held("b"));
+    }
+    CHECK(!SenderNameClaim::is_held("a"));
+    CHECK(!SenderNameClaim::is_held("c"));
+}
+#endif
 
 // --- Common page resolver (common_page.h) ------------------------------------------------
 // Expected sizes are the Phase 0 probe values TD itself returned (2026-11-18): the Out TOP's
@@ -773,9 +973,16 @@ int main(int argc, char** argv) {
     test_regression_version_commits_last();
     test_publish_footprint();
     test_frame_step_classification();
+    test_info_chop_counter();
     test_frame_wait_slice();
     test_frame_wait_cadence();
     test_doorbell_event_name();
+    test_running_sender_pid();
+    test_refused_name();
+    test_retire_queue();
+#ifdef _WIN32
+    test_sender_names();
+#endif
     test_common_resolve_size();
     test_half_float_bits();
     test_pixel_codec_roundtrip();

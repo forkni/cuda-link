@@ -94,7 +94,7 @@ class _FakeExporter:
             self.pending.clear()
         return self.recover_code
 
-    def close(self) -> None:
+    def close(self, *, wait: bool = True) -> None:
         """Like Exporter.close(): returns None, and waits only when no error is latched."""
         self.closed = True
         if self.recover_code == 0:
@@ -230,7 +230,7 @@ def test_cleanup_closes_the_exporter_before_it_drops_the_owners(fake_exporter_op
     assert engine.export_frame() is True
     exporter = engine._exporter
     order: list[str] = []
-    exporter.close = lambda: order.append(f"close held={len(engine._held_sources)}")
+    exporter.close = lambda *, wait: order.append(f"close held={len(engine._held_sources)}")
 
     engine.cleanup()
 

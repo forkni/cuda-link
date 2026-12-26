@@ -191,11 +191,9 @@ jobs:
         os: [ubuntu-latest, windows-2025]
         python: ["3.11", "3.12"]
         include:
-          # requires-python floor (>=3.9) and 3.10, Linux only: the code is version-sensitive,
-          # not OS-sensitive, below 3.11. These legs replace the old tests.yml and
+          # requires-python floor (>=3.10), Linux only: the code is version-sensitive,
+          # not OS-sensitive, below 3.11. This leg replaces the old tests.yml and
           # branch-protection.yml test jobs.
-          - os: ubuntu-latest
-            python: "3.9"
           - os: ubuntu-latest
             python: "3.10"
     runs-on: ${{ matrix.os }}

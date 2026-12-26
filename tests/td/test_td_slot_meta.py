@@ -50,7 +50,7 @@ class _FakeExporter:
         self.last_slot_meta = SlotMeta(1.0, pf, frame.source_timestamp_us, frame.stream_id, 0)
         return FrameOutcome.PUBLISHED
 
-    def close(self) -> None:
+    def close(self, *, wait: bool = True) -> None:
         pass
 
 

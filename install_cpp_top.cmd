@@ -20,7 +20,7 @@ if not defined PY (
     python --version >nul 2>&1 && set "PY=python"
 )
 if not defined PY (
-    echo [ERROR] No Python interpreter found. Install Python 3.9+ from https://www.python.org/
+    echo [ERROR] No Python interpreter found. Install Python 3.10+ from https://www.python.org/
     popd
     endlocal
     pause

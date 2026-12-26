@@ -176,9 +176,10 @@ def main() -> int:
     # Step 5 — clean shutdown
     # ------------------------------------------------------------------
     # exporter.close() writes a shutdown flag into SHM before releasing
-    # resources.  The consumer's NEXT get_frame*() call reports SHUTDOWN and
-    # closes the importer — this is how a TD consumer knows TD quit cleanly
-    # (versus TIMEOUT, which means the producer vanished without notice).
+    # resources.  The consumer's NEXT get_frame*() call reports SHUTDOWN.  A
+    # producer that crashes gives SHUTDOWN too (the importer watches its process;
+    # the log says which of the two it was).  TIMEOUT means that the producer
+    # still runs but does not finish its frame.
     _common.banner("Step 5 — shutdown handshake")
     producer_cuda.free(src_ptr)
     exporter.close()

@@ -24,6 +24,9 @@ Naming:
     ~260 characters (MAX_PATH); shared-memory names are normally short, so this
     is not a practical concern.
 
+ProcessWatch is here too, because it uses the same kernel32 bindings: a receiver asks it
+whether the sender's process ended without a shutdown flag (a crash).
+
 This module has no relative imports so sync_td_wrapper mirrors it as
 "byte_identical" (Doorbell.py in td_exporter/).
 """
@@ -31,6 +34,7 @@ This module has no relative imports so sync_td_wrapper mirrors it as
 import ctypes
 import logging
 import os
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +61,10 @@ if os.name == "nt":
 
     _k32.CloseHandle.argtypes = [ctypes.c_void_p]
     _k32.CloseHandle.restype = ctypes.c_int
+
+    # OpenProcess(dwDesiredAccess, bInheritHandle, dwProcessId) -> HANDLE
+    _k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    _k32.OpenProcess.restype = ctypes.c_void_p
 else:
     _k32 = None
 
@@ -66,6 +74,10 @@ _SYNCHRONIZE: int = 0x00100000
 _WAIT_OBJECT_0: int = 0x0
 _WAIT_TIMEOUT: int = 0x00000102
 _INFINITE: int = 0xFFFFFFFF
+_ERROR_INVALID_PARAMETER: int = 87
+
+# Off Windows, ProcessWatch asks the system at most this often.
+_PROCESS_POLL_S: float = 0.25
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -160,3 +172,59 @@ def close(handle: object) -> None:
     if not _k32.CloseHandle(handle):
         err = ctypes.get_last_error()
         logger.debug("CloseHandle doorbell failed: error %d", err)
+
+
+class ProcessWatch:
+    """Tells when the process that has this id now ends.
+
+    On Windows it holds a process handle. While the handle is open the system cannot give the
+    id to another process, so the answer stays exact. Elsewhere it asks for the id at most
+    every 250 ms, and a child that its parent did not reap still counts as running.
+
+    Without a watch exited() stays False: for id 0 (the sender gave none) and for a process
+    that this one may not open, for example one that runs as administrator.
+    """
+
+    def __init__(self, pid: int) -> None:
+        self._handle: object = None
+        self._poll_pid = 0
+        self._next_poll = 0.0
+        self._exited = False
+        if pid <= 0:
+            return
+        if _k32 is None:
+            self._poll_pid = pid
+            return
+        self._handle = _k32.OpenProcess(_SYNCHRONIZE, False, pid)
+        if not self._handle:
+            self._handle = None
+            err = ctypes.get_last_error()
+            # Error 87: the system has no process with this id.
+            self._exited = err == _ERROR_INVALID_PARAMETER
+            if not self._exited:
+                logger.debug("OpenProcess(%d) failed: error %d; its end will not be noticed", pid, err)
+
+    def exited(self) -> bool:
+        """True from the moment when the process ended. Never blocks."""
+        if self._exited:
+            return True
+        if self._handle is not None:
+            self._exited = _k32.WaitForSingleObject(self._handle, 0) == _WAIT_OBJECT_0
+        elif self._poll_pid:
+            now = time.monotonic()
+            if now >= self._next_poll:
+                self._next_poll = now + _PROCESS_POLL_S
+                try:
+                    os.kill(self._poll_pid, 0)
+                except (ProcessLookupError, OverflowError):  # OverflowError: above the pid type
+                    self._exited = True
+                except PermissionError:
+                    pass  # it runs, as another user
+        return self._exited
+
+    def close(self) -> None:
+        """Release the process handle and stop the watch. Idempotent."""
+        self._poll_pid = 0
+        if self._handle is not None:
+            close(self._handle)
+            self._handle = None
