@@ -19,6 +19,15 @@ concurrency:
 
 jobs:
   claude-review:
+    # Dependabot and fork PRs get no secrets, so a review cannot run there.
+    if: >-
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    # Every model alias that the review and its subagents can ask for.
+    env:
+      ANTHROPIC_DEFAULT_OPUS_MODEL: claude-sonnet-5-6
+      ANTHROPIC_DEFAULT_SONNET_MODEL: claude-sonnet-5-6
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: claude-sonnet-5-6
     runs-on: ubuntu-latest
     timeout-minutes: 10  # Prevent runaway workflows
     permissions:
@@ -37,16 +46,68 @@ jobs:
       - name: Run Claude Code Review
         id: claude-review
         continue-on-error: true  # Don't fail PR status if Claude has issues
-        uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df  # v1.0.294
+        uses: anthropics/claude-code-action@a1c1ca95b1c7d4bc259239f197fef687e3c00ebf  # main of 2026-12-24, Claude Code 2.1.358
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           allowed_bots: "*"  # Allow all bots (including claude[bot])
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
-          prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
+          # Without --comment the plugin posts nothing, and the inline comment tool exists only when
+          # claude_args names it.
+          prompt: '/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
+          claude_args: |
+            --model claude-sonnet-5-6
+            --allowedTools "mcp__github_inline_comment__create_inline_comment"
 
-      - name: Comment on failure
-        if: failure()
-        run: gh pr comment ${{ github.event.pull_request.number }} --body "Claude Code review encountered an error. Check the Actions log for details."
+      # The review step is continue-on-error, so this step alone decides the job's colour: red when the
+      # review did not run or could not post. Findings of a review that ran never make the job red.
+      - name: Confirm that the review ran
+        if: ${{ !cancelled() }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONCLUSION: ${{ steps.claude-review.outputs.conclusion }}
+          EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          workflow=.github/workflows/claude-code-review.yml
+
+          denied=0
+          if [ -s "$EXECUTION_FILE" ]; then
+            denied=$(jq '[.[] | select(.type == "result") | .permission_denials[]?
+              | select(.tool_name == "mcp__github_inline_comment__create_inline_comment"
+                  or (.tool_name == "Bash" and ((.tool_input.command // "") | test("gh pr comment"))))]
+              | length' "$EXECUTION_FILE")
+          fi
+          if [ "$CONCLUSION" = success ] && [ "$denied" = 0 ]; then
+            exit 0
+          fi
+
+          if [ "$denied" != 0 ]; then
+            reason="The review ran, but $denied call(s) that post to the PR were denied."
+          elif [ -s "$EXECUTION_FILE" ]; then
+            # Print the error text only: the repository is public.
+            reason=$(jq -r '[.[] | select(.type == "result")] | last
+              | if . == null then "The run has no result message."
+                elif .is_error then "\(.api_error_code // "error"): \(.result // "no text")"
+                else "The run did not report success." end' "$EXECUTION_FILE")
+          else
+            # The action skipped itself or did not start. It refuses a PR that edits this workflow.
+            # Read the whole list first: grep -q on a pipe can stop gh early, which pipefail counts as a failure.
+            files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate -q '.[].filename')
+            if grep -qxF "$workflow" <<<"$files"; then
+              echo "::notice::No Claude review: this PR edits $workflow, and the action refuses such a PR."
+              exit 0
+            fi
+            if gh api "repos/$REPO/contents/$workflow?ref=$DEFAULT_BRANCH" \
+              -H 'Accept: application/vnd.github.raw' | cmp -s - "$workflow"; then
+              reason="The action did not run. See the log of the review step."
+            else
+              reason="$workflow differs from the copy on $DEFAULT_BRANCH, so the action skipped the review."
+            fi
+          fi
+
+          echo "::error::Claude review did not run. $reason"
+          printf '## Claude review did not run\n\n%s\n' "$reason" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
