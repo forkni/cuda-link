@@ -175,6 +175,22 @@ def _allow_in_process_peer(request: pytest.FixtureRequest, monkeypatch: pytest.M
 
 
 @pytest.fixture(autouse=True)
+def _isolate_sender_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give each test a sender directory of its own, never the one of the running senders.
+
+    The production mapping is shared by the whole Windows session: a test sender would show in
+    the menu of a running TouchDesigner, and a running sender in the lists that the tests read.
+    """
+    import sys
+
+    name = f"cudalink_senders_test_{uuid.uuid4().hex[:8]}"
+    for module_name in ("cuda_link.sender_directory", "SenderDirectory"):
+        module = sys.modules.get(module_name)
+        if module is not None and hasattr(module, "MAP_NAME"):
+            monkeypatch.setattr(module, "MAP_NAME", name)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_native_tops_record(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:

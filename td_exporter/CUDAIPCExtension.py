@@ -22,6 +22,7 @@ import contextlib
 import logging
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol
@@ -44,6 +45,20 @@ except ImportError:
     from typing import Any as TOP
 
     CUDAMemoryShape = None
+
+try:
+    from tdu import Dependency
+except ImportError:
+
+    class Dependency:
+        """Outside TouchDesigner, no parameter depends on a value."""
+
+        def __init__(self, val: object = None) -> None:
+            self.val = val
+
+        def modified(self) -> None:
+            pass
+
 
 # The extension MUST compile even when cuda_link is unresolved.  If this module raises,
 # TD leaves ext.CUDAIPCExtension undefined and every Execute DAT callback throws
@@ -93,6 +108,7 @@ try:
     if _rejected:
         raise _RejectedInstallError(_rejected)
     from Exporter import free_retired_rings  # noqa: E402
+    from SenderDirectory import SenderInfo, list_senders  # noqa: E402
     from SHMProtocol import (  # noqa: E402
         FLAGS_BFLOAT16,
         FORMAT_KIND_FLOAT,
@@ -120,6 +136,10 @@ except Exception as _library_error:  # noqa: BLE001 -- any cuda_link load failur
 
     def free_retired_rings(*, wait: bool = False) -> None:  # noqa: ARG001
         """No library, so no Exporter that left a ring."""
+
+    def list_senders() -> list[SenderInfo]:
+        """No library, so no sender directory."""
+        return []
 
     from dataclasses import dataclass as _dataclass
 
@@ -463,6 +483,19 @@ def par_enable_state(mode: str, active: bool) -> dict[str, bool]:
     return {"Numslots": sender and not active, "Streamid": sender, "Framewaitms": not sender}
 
 
+# The Ipcmemname menu reads the sender directory at most this often: TouchDesigner can ask for
+# the menu on each frame. The C++ In TOP has the same limit.
+_SENDER_MENU_READ_S = 0.25
+
+
+@dataclass(frozen=True)
+class SenderMenu:
+    """What a menuSource expression must give: entries by these two TouchDesigner names."""
+
+    menuNames: tuple[str, ...] = ()  # noqa: N815 -- TouchDesigner's names
+    menuLabels: tuple[str, ...] = ()  # noqa: N815
+
+
 class CUDAIPCExtension:
     """TouchDesigner extension facade for dual-mode CUDA IPC texture sharing.
 
@@ -526,6 +559,11 @@ class CUDAIPCExtension:
         # callback: it must not send again a value that a handler already got and rejected,
         # or one that the Parameter Execute DAT already reported.
         self._dispatched: dict[str, Any] = {}
+        # The Ipcmemname menu of a Receiver, and when it was read (time.monotonic).
+        self._sender_menu = SenderMenu()
+        self._sender_menu_read: float | None = None
+        self._sender_menu_age = Dependency(0)
+        self._sender_menu_refresh_waits = False
         # TD absolute frame of the first resync_pars() call; None before it.
         self._resync_frame: int | None = None
         _hide_val = self._host.param_value("Hidebuiltin")
@@ -903,6 +941,47 @@ class CUDAIPCExtension:
         for name, enabled in par_enable_state(self._mode, self._host.is_active()).items():
             self._host.set_param_enabled(name, enabled)
 
+    def sender_menu(self) -> SenderMenu:
+        """The menuSource of Ipcmemname: the running senders, for a Receiver (ADR-0019).
+
+        Empty for a Sender, which needs a name that no sender has. Without the senders of this
+        process: CUDA IPC cannot loop back within one process. The par stays a text field, so a
+        name that is not here can be typed. scripts/tox_sender_menu.py puts the menu on the par.
+
+        TouchDesigner evaluates a menuSource once and keeps the result, also for a parameter window
+        that opens later. So each call asks for a new one after 250 ms. With no window open nobody
+        calls again, and the next window gets a new list.
+        """
+        _ = self._sender_menu_age.val  # the read makes the menu depend on it
+        self._refresh_sender_menu_later()
+        if self._mode != "Receiver":
+            return SenderMenu()
+        now = time.monotonic()
+        if self._sender_menu_read is None or now - self._sender_menu_read >= _SENDER_MENU_READ_S:
+            self._sender_menu_read = now
+            senders = [s for s in list_senders() if s.pid != os.getpid()]
+            self._sender_menu = SenderMenu(
+                tuple(s.name for s in senders),
+                tuple(f"{s.name} ({s.program} {s.pid}, {s.width}x{s.height})" for s in senders),
+            )
+        return self._sender_menu
+
+    def _refresh_sender_menu_later(self) -> None:
+        if self._sender_menu_refresh_waits:
+            return
+        with contextlib.suppress(NameError):  # no run() outside TouchDesigner
+            run(  # noqa: F821  -- td global
+                "args[0]()",
+                self._refresh_sender_menu,
+                delayMilliSeconds=round(_SENDER_MENU_READ_S * 1000),
+                delayRef=op.TDResources,  # noqa: F821
+            )
+            self._sender_menu_refresh_waits = True
+
+    def _refresh_sender_menu(self) -> None:
+        self._sender_menu_refresh_waits = False
+        self._sender_menu_age.modified()
+
     # ------------------------------------------------------------------
     # Parameter changes (Parameter Execute DAT) and the first-frame resync
     # ------------------------------------------------------------------
@@ -1177,7 +1256,10 @@ PARS: tuple[ParSpec, ...] = (
         str,
         lambda ext: ext.shm_name,
         CUDAIPCExtension._on_ipcmemname_change,
-        help="SharedMemory channel name used to exchange GPU handles.\nMust match exactly on both sender and receiver.",
+        help=(
+            "SharedMemory channel name used to exchange GPU handles.\nMust match exactly on both sender and receiver. \n"
+            "Receiver mode: the menu lists the senders that run now. A name can also be typed."
+        ),
     ),
     ParSpec(
         "Numslots",

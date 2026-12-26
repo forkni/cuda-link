@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 
 #include "CPlusPlus_Common.h"
@@ -137,8 +138,10 @@ public:
     void connect(const TD::OP_TOPInput* input) { myInput = input; }
 
     std::string name;
+    std::string sender = "-"; // the Sender menu of the In TOP
     bool active = true;
     bool connected = true;
+    mutable std::map<std::string, bool> enabled; // the last enablePar() of each parameter
 
     int32_t getNumInputs() const override { return 1; }
     int32_t getParInt(const char* par, int32_t) const override {
@@ -146,11 +149,12 @@ public:
         return p == "Active" ? (active ? 1 : 0) : (p == "Numslots" ? 1 : 0); // menu index 1: 3 slots
     }
     const char* getParString(const char* par) const override {
-        return std::string(par) == "Ipcmemname" ? name.c_str() : "";
+        const std::string p = par;
+        return p == "Ipcmemname" ? name.c_str() : (p == "Sender" ? sender.c_str() : "");
     }
     const TD::OP_TOPInput* getInputTOP(int32_t) const override { return connected ? myInput : nullptr; }
     const TD::OP_TimeInfo* getTimeInfo() const override { return nullptr; }
-    void enablePar(const char*, bool) const override {}
+    void enablePar(const char* par, bool on) const override { enabled[par] = on; }
 
     const TD::OP_CHOPInput* getInputCHOP(int32_t) const override { return nullptr; }
     const TD::OP_DATInput* getParDAT(const char*) const override { return nullptr; }

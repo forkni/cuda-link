@@ -234,6 +234,16 @@ and `importer.last_slot_meta` hold the `SlotMeta` of the last published or acqui
 
 On the TD side, set `CUDAIPCExtension` **Mode** to `Receiver` with matching `Ipcmemname`.
 
+`list_senders()` gives the senders that run now on this machine (Windows). A receiver can offer
+them, as the C++ In TOP and the `.tox` Receiver do in a menu:
+
+```python
+from cuda_link import list_senders
+
+for sender in list_senders():
+    print(f"{sender.name}: {sender.program} {sender.pid}, {sender.width}x{sender.height} {sender.dtype}")
+```
+
 > ▶ Runnable version: [examples/07_python_to_td_exporter_and_benchmark.py](examples/07_python_to_td_exporter_and_benchmark.py) — includes a per-frame `export()` cost benchmark (p50/p95/p99).
 
 ## Architecture
@@ -312,6 +322,7 @@ See [ADR-0015](docs/adr/0015-shm-protocol-v0-6-slot-meta.md).
 - **[Integration Examples](docs/INTEGRATION_EXAMPLES.md)** - TD→PyTorch, TD→OpenCV, multi-stream
 - **[Runnable Examples](examples/README.md)** - 8 standalone, heavily-commented scripts (`examples/`) — each spawns its own demo producer, so they run without TouchDesigner
 - **[Branching & Promotion](docs/BRANCHING.md)** - development-first PR rule, how the master promotion workflow runs
+- **[Releasing](docs/RELEASING.md)** - steps and checks for a release, before and after the tag
 
 ## Testing
 
@@ -599,7 +610,7 @@ Follow the manual build guide at [`docs/TOX_BUILD_GUIDE.md`](docs/TOX_BUILD_GUID
 #### Option C: Library mode (cleaner .tox — fewer Text DATs)
 
 Install `cuda_link` into a Python environment TouchDesigner can see. The `CUDALinkBootstrap`
-DAT then loads the package automatically — the 15 mirror Text DATs (Env, SHMProtocol,
+DAT then loads the package automatically — the 16 mirror Text DATs (Env, SHMProtocol,
 Exporter, Importer, …) are not in the release `.tox`, and are needed only in a `.tox` that
 you build from source for classic mode. Run the multi-target installer
 (one-time):
@@ -642,7 +653,7 @@ found automatically. A mismatching install is skipped without being imported, an
 `cuda_link` that is already loaded in the process is refused rather than mixed in, so several
 installs can coexist on one machine (a project venv next to a system copy) and each `.toe`
 still gets its own. If nothing resolves, the bootstrap falls back to the classic mirror DATs;
-only when none of the 15 mirrors are present does the COMP's Status additionally name the
+only when none of the 16 mirrors are present does the COMP's Status additionally name the
 specific cause and where to install a fix, with the full per-layer reason in the Textport. When
 the mirrors are present, the fallback is silent — classic mode is working as intended. See
 [`docs/TOX_BUILD_GUIDE.md`](docs/TOX_BUILD_GUIDE.md) for full instructions and

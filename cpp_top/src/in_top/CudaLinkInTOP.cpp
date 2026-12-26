@@ -58,6 +58,10 @@ constexpr int32_t kNumOwnInfoDATRows = 7; // ipc_version, status, last_error, la
 // ... then the shared version and build rows (info_page.h).
 constexpr int32_t kNumInfoDATRows = kNumOwnInfoDATRows + cudalink::common::kNumBuildInfoDATRows;
 
+// The Sender menu reads the sender directory at most this often: TouchDesigner asks for the
+// menu on each frame. The .tox Receiver has the same limit (_SENDER_MENU_READ_S).
+constexpr uint64_t kSenderListMs = 250;
+
 // CUDA IPC cannot open a handle in the process that exported it. Probed 2026-11-16 (runtime
 // 12.8, driver 13.05, RTX 4090): cudaIpcOpenMemHandle and cudaIpcOpenEventHandle on own-process
 // handles both return cudaErrorDeviceUninitialized (201, "invalid device context"). The error is
@@ -101,8 +105,7 @@ void FillTOPPluginInfo(TD::TOP_PluginInfo* info) {
     customInfo.opIcon->setString("CLI");
     customInfo.authorName->setString("forkni");
     customInfo.authorEmail->setString("forkni@gmail.com");
-    // Operator Help button. No minorVersion bump: no parameter changed, and a bump would make
-    // a .toe saved with this DLL ask older DLLs for a newer plugin for no reason.
+    // Operator Help button.
     cudalink::common::setOpHelpUrl(customInfo, "in-top-parameters");
 
     customInfo.minInputs = 0;
@@ -115,7 +118,8 @@ void FillTOPPluginInfo(TD::TOP_PluginInfo* info) {
     // 2: Info page added (Semverversion/Semverbuild/Semverauthor/Semvershowhelp).
     // 3: Semverversion/Semverbuild removed (a saved value hid the loaded build); version and
     //    build moved to the Info page header label and the Info DAT.
-    customInfo.minorVersion = 3;
+    // 4: Sender added. An older DLL does not have it and connects to Ipcmemname.
+    customInfo.minorVersion = 4;
 }
 
 DLLEXPORT
@@ -192,11 +196,46 @@ void CudaLinkInTOP::pulsePressed(const char* name, void*) {
     cudalink::common::handleInfoPulse(name);
 }
 
+void CudaLinkInTOP::buildDynamicMenu(const TD::OP_Inputs*, TD::OP_BuildDynamicMenuInfo* info, void*) {
+    if (std::strcmp(info->name, SenderName) != 0) {
+        return;
+    }
+    const uint64_t now = GetTickCount64();
+    if (mySendersReadAt == 0 || now - mySendersReadAt >= kSenderListMs) {
+        mySenders = cudalink::common::list_senders();
+        mySendersReadAt = now;
+    }
+    info->addMenuEntry(kNoSender, kNoSenderLabel);
+    bool selectedListed = mySelectedSender.empty();
+    for (const cudalink::common::SenderInfo& sender : mySenders) {
+        const bool selected = sender.name == mySelectedSender;
+        const bool own = sender.pid == GetCurrentProcessId();
+        if (own && !selected) {
+            continue; // CUDA IPC does not work inside one process
+        }
+        const std::string label =
+            sender.name +
+            (own ? std::string(" (in this process)")
+                 : " (" + sender.program + " " + std::to_string(sender.pid) + ", " +
+                       std::to_string(sender.width) + "x" + std::to_string(sender.height) + ")");
+        info->addMenuEntry(sender.name.c_str(), label.c_str());
+        selectedListed = selectedListed || selected;
+    }
+    if (!selectedListed) {
+        info->addMenuEntry(mySelectedSender.c_str(), (mySelectedSender + " (not running)").c_str());
+    }
+}
+
 void CudaLinkInTOP::checkParameterChanges(const TD::OP_Inputs* inputs) {
     cudalink::common::greyInfoPage(inputs);
     const bool active = Parameters::evalActive(inputs);
-    const char* ipcmemnameRaw = Parameters::evalIpcmemname(inputs);
-    const std::string ipcmemname = ipcmemnameRaw ? ipcmemnameRaw : "";
+    mySelectedSender = Parameters::evalSender(inputs);
+    inputs->enablePar(IpcmemnameName, mySelectedSender.empty());
+    std::string ipcmemname = mySelectedSender;
+    if (ipcmemname.empty()) {
+        const char* typed = Parameters::evalIpcmemname(inputs);
+        ipcmemname = typed ? typed : "";
+    }
 
     // Refreshed once per cook so other methods pick up the current Debug toggle
     // without needing OP_Inputs threaded through (mirrors the sender side).
@@ -214,7 +253,7 @@ void CudaLinkInTOP::checkParameterChanges(const TD::OP_Inputs* inputs) {
     if (active != myCachedActive) {
         teardown();
     }
-    // Ipcmemname changed while running: drop the current connection so step 1 attempts
+    // The name changed while running: drop the current connection so step 1 attempts
     // the new name this very cook (mirrors request_immediate_reconnect() -- there is no
     // backoff timer here to reset, since a Custom TOP's execute() already retries every
     // cook, unlike Python's exponential-backoff retry state machine).
@@ -654,8 +693,7 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
             return;
         }
         if (!myShmView) {
-            const char* name = Parameters::evalIpcmemname(inputs);
-            if (!name || !openSHM(name)) {
+            if (!openSHM(myCachedIpcmemname.c_str())) {
                 return; // status already set to "Waiting for producer"
             }
             // BUG FIX: myLayout must be built from the real num_slots *before* the first

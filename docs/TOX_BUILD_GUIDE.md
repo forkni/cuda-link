@@ -24,7 +24,7 @@ Requires `cuda_link` installed externally (for example, via `install_td_library.
 bootstrap can discover it. It first checks project-relative locations next to the `.toe` (including
 a venv, a `pip install --target` folder, or a repository `src` layout), then
 `CUDALINK_LIB_PATH`, and finally TouchDesigner Preferences → Python 32/64 bit Module Path. No
-per-COMP path is required. The bootstrap module loads the package and registers the 15 mirror names
+per-COMP path is required. The bootstrap module loads the package and registers the 16 mirror names
 in `sys.modules` — so those mirror Text DATs are not needed.
 
 ```text
@@ -54,8 +54,8 @@ CUDAIPCExporter (Base COMP)
 
 ### Classic / fallback mode (no install required — all mirror DATs included)
 
-All 15 mirror Text DATs must be present. If `cuda_link` is not importable, the bootstrap
-no-ops — sibling import resolution works as before, silently: with all 15 mirrors present,
+All 16 mirror Text DATs must be present. If `cuda_link` is not importable, the bootstrap
+no-ops — sibling import resolution works as before, silently: with all 16 mirrors present,
 the extension does not print a Textport notice or set the yellow status, since classic mode
 is working as intended.
 
@@ -75,6 +75,7 @@ CUDAIPCExporter (Base COMP)
 ├── ExporterPort      (Text DAT)     ← Copy from td_exporter/ExporterPort.py
 ├── ImporterPort      (Text DAT)     ← Copy from td_exporter/ImporterPort.py
 ├── CUDAAdapters      (Text DAT)     ← Copy from td_exporter/CUDAAdapters.py
+├── SenderDirectory   (Text DAT)     ← Copy from td_exporter/SenderDirectory.py
 ├── Exporter          (Text DAT)     ← Copy from td_exporter/Exporter.py
 ├── Importer          (Text DAT)     ← Copy from td_exporter/Importer.py
 ├── TDHost            (Text DAT)     ← Copy from td_exporter/TDHost.py
@@ -125,7 +126,7 @@ Semantic Version Control COMP (see [Info page](#info-page)).
 |------|-------|------|---------|-----------|
 | `Status` | Status | String (read-only) | `Idle` | Live status text. The extension writes it; users cannot edit it. |
 | `Mode` | Mode | String (Menu) | `Sender` | Operation mode: Sender exports TD textures to Python; Receiver imports frames from Python back into TD. |
-| `Ipcmemname` | IPC Memory Name | String | `cudalink_ipc_TD>>Python` (Sender) / `cudalink_ipc_Python>>TD` (Receiver) | SharedMemory name for IPC handle transfer. Must match Python's `shm_name`. |
+| `Ipcmemname` | IPC Memory Name | String (Menu) | `cudalink_ipc_TD>>Python` (Sender) / `cudalink_ipc_Python>>TD` (Receiver) | SharedMemory name for IPC handle transfer. Must match Python's `shm_name`. In Receiver mode, its menu lists the senders that run. |
 | `Active` | Active | Toggle | `False` (0) | Enable/disable IPC export. When off, export_frame() returns immediately. |
 | `Numslots` | Ring Buffer Slots | Int (Menu) | `3` | Number of ring buffer slots for pipelining. Menu: 2, 3 or 4, as in the shipped 1.14.1 and 2.0.0 `.tox` |
 | `Streamid` | Stream ID | Int | `0` | Sender mode: written as `stream_id` into the slot meta of each frame. Range 0 to 2^32 − 1; a value outside it is sent as 0. The extension greys it out in Receiver mode. |
@@ -139,6 +140,13 @@ the `PARS` table in `td_exporter/CUDAIPCExtension.py` (`par_help()`), which also
 `CUDAIPCExtension` DAT, then run `apply()` of `scripts/tox_par_help.py` on the COMP in
 TouchDesigner (the file's docstring gives the commands) and check that `missing()` returns
 an empty list.
+
+**For `Ipcmemname`**: this is a `StrMenu` parameter: a text field with a menu beside it. Its menu
+source is `me.ext.CUDAIPCExtension.sender_menu()`
+([ADR-0019](adr/0019-sender-directory.md)). In a `.tox` older than 2.5.0 it is a plain string
+parameter. To convert it, update the `CUDAIPCExtension` DAT, then run `apply()` of
+`scripts/tox_sender_menu.py` on the COMP in TouchDesigner. The value, an expression, the help and
+the place on the page stay. Run it before `scripts/tox_par_help.py`.
 
 **For `Numslots` menu parameter**:
 
@@ -175,7 +183,7 @@ A `.tox` without these pars still works: the extension skips the writes.
 ### Step 3: Create Text DATs
 
 **Library mode** (with `cuda_link` installed via `install_td_library.cmd`): create the 6 DATs
-in section 3a–3f only — the 15 mirror DATs (3g+) are resolved from the installed package.
+in section 3a–3f only — the 16 mirror DATs (3g+) are resolved from the installed package.
 
 **Classic/fallback mode** (no install): create ALL DATs in sections 3a–3i.
 
@@ -206,7 +214,7 @@ Textport — see below) and fallback mode takes effect automatically. See ADR-00
 > **Library mode verify**: After loading, you should see in the Textport:
 > `[CUDALinkBootstrap] Library mode active — cuda_link 2.2.0 from <folder>`
 >
-> **Library mode unavailable**: only when none of the 15 mirror Text DATs are present as COMP
+> **Library mode unavailable**: only when none of the 16 mirror Text DATs are present as COMP
 > siblings does the extension additionally print a cause-specific line, e.g.
 > `[CUDAIPCExtension] cuda_link 2.2.0 not found - install it next to this .toe or set
 > CUDALINK_LIB_PATH, then restart TD`, followed by the full per-layer reason (one clause per
@@ -270,7 +278,7 @@ This module provides `TDReceiverEngine` — the Receiver-mode engine that owns S
 
 ---
 
-**Classic/fallback mode only — add these 15 mirror DATs (Steps 3g–3i):**
+**Classic/fallback mode only — add these 16 mirror DATs (Steps 3g–3i):**
 
 #### 3g. Env / FrameProfile / CUDAIPCWrapper / CUDARuntimeTypes / CUDAGraphs Text DATs
 
@@ -294,13 +302,14 @@ For each, create a **Text DAT** with the name shown and paste the matching file:
 | `Doorbell` | `td_exporter/Doorbell.py` |
 | `NVTXShim` | `td_exporter/NVTXShim.py` |
 
-#### 3i. ExporterPort / ImporterPort / CUDAAdapters / Exporter / Importer Text DATs
+#### 3i. ExporterPort / ImporterPort / CUDAAdapters / SenderDirectory / Exporter / Importer Text DATs
 
 | DAT name | Source file |
 |---|---|
 | `ExporterPort` | `td_exporter/ExporterPort.py` |
 | `ImporterPort` | `td_exporter/ImporterPort.py` |
 | `CUDAAdapters` | `td_exporter/CUDAAdapters.py` |
+| `SenderDirectory` | `td_exporter/SenderDirectory.py` |
 | `Exporter` | `td_exporter/Exporter.py` |
 | `Importer` | `td_exporter/Importer.py` |
 
@@ -570,7 +579,7 @@ This error means the extension registration itself is missing. A missing or unre
 ### cuda_link not ready
 
 **Symptom**: The extension accessor exists, but no frames are transferred, and — only when
-none of the 15 mirror Text DATs are present as COMP siblings — the COMP's Status reports a
+none of the 16 mirror Text DATs are present as COMP siblings — the COMP's Status reports a
 cause-specific line, e.g. `cuda_link 2.2.0 not found - install it next to this .toe or set
 CUDALINK_LIB_PATH, then restart TD`. The same short line has its own wording for a version
 mismatch, a rival install already loaded, or this extension's own glue import failing after
@@ -591,7 +600,7 @@ printed on every COMP load regardless of whether the mirrors are present:
   Textport for the full per-layer reason — a version that is not compatible with the component's
   `MIRROR_VERSION` (another major, or older), a folder with no `cuda_link` in it, a different `cuda_link` already loaded
   (see 3a under [Step 3](#step-3-create-text-dats)).
-- Only when none of the 15 mirrors are present: a one-time `cuda_link.td.extension` WARNING
+- Only when none of the 16 mirrors are present: a one-time `cuda_link.td.extension` WARNING
   record with the same cause-specific short text followed by the full detail, logged once per TD process
   across all sibling COMPs (not once per COMP, and not suppressed across a later relaunch).
   When the mirrors ARE present, this second line never prints — classic mode falls back
@@ -720,6 +729,7 @@ The exporter **automatically re-initializes** when the source TOP resolution cha
 | `ExporterPort.py` | `td_exporter/` | `src/cuda_link/_exporter_port.py` |
 | `ImporterPort.py` | `td_exporter/` | `src/cuda_link/_importer_port.py` |
 | `CUDAAdapters.py` | `td_exporter/` | `src/cuda_link/_cuda_adapters.py` |
+| `SenderDirectory.py` | `td_exporter/` | `src/cuda_link/sender_directory.py` |
 | `Exporter.py` | `td_exporter/` | `src/cuda_link/exporter.py` |
 | `Importer.py` | `td_exporter/` | `src/cuda_link/importer.py` |
 

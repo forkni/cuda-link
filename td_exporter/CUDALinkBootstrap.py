@@ -40,8 +40,8 @@ Library mode (this module's purpose):
     ``pip install --target <folder> dist/cuda_link-<ver>-py3-none-any.whl``) next to the
     .toe, into a venv the project layer probes, or into a Python already on TD's
     sys.path -- see the layer list above; there is no per-COMP parameter to set.  The
-    resolved package is imported and all 15 mirror module names are registered in
-    sys.modules as aliases to its submodules.  The 15 mirror Text DATs (Env,
+    resolved package is imported and all 16 mirror module names are registered in
+    sys.modules as aliases to its submodules.  The 16 mirror Text DATs (Env,
     SHMProtocol, Exporter, …) can then be removed from the COMP.
 
 Fallback / classic mode:
@@ -75,7 +75,7 @@ from typing import Any
 # The MINIMUM install version for this COMP's TD glue (ADR-0018): an install of the same
 # major at this version or newer activates, unless its __td_glue_min__ is above this value.
 # A newer minor never ships a second copy of a module: every bare name aliases the install.
-MIRROR_VERSION = "2.4.0"
+MIRROR_VERSION = "2.5.0"
 
 logger = logging.getLogger("cuda_link.td.bootstrap")
 
@@ -105,6 +105,7 @@ _ALIAS_MAP: dict[str, str] = {
     "ExporterPort": "cuda_link._exporter_port",
     "ImporterPort": "cuda_link._importer_port",
     "CUDAAdapters": "cuda_link._cuda_adapters",
+    "SenderDirectory": "cuda_link.sender_directory",
     "Exporter": "cuda_link.exporter",
     "Importer": "cuda_link.importer",
 }

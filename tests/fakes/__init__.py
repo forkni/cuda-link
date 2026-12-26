@@ -354,7 +354,7 @@ def fake_exporter_open(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
     """
     fake_exporter_cls = request.module._FakeExporter
 
-    def _patched_open(spec, *, policy=None, cuda=None, barrier=None):  # noqa: ANN001, ARG001
+    def _patched_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
         return fake_exporter_cls(spec)
 
     monkeypatch.setattr(Exporter, "open", _patched_open)

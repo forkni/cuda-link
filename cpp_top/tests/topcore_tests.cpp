@@ -20,6 +20,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common_page.h"
@@ -30,10 +31,12 @@
 #include "retire_queue.h"
 #include "ring_reader.h"
 #include "ring_writer.h"
+#include "sender_directory.h"
 #include "sender_liveness.h"
 #include "shm_layout.h"
 
 #ifdef _WIN32
+#include "../src/common/sender_directory_win.h"
 #include "../src/common/sender_names.h"
 #undef near // a windows.h macro; test_pixel_codec_roundtrip has a local of this name
 #endif
@@ -803,6 +806,355 @@ void test_sender_names() {
 }
 #endif
 
+// --- Sender directory (sender_directory.h, sender_directory_win.h) ------------------------
+// The records of gen_golden_shm.py (DIRECTORY_RECORDS).
+const std::array<std::pair<uint32_t, SenderRecord>, 3> kDirectoryRecords{{
+    {0, {0x0A0B0C0DU, SenderKind::Python, 0x0102030405060708ULL, "cudalink_ipc_Python>>TD", "python.exe"}},
+    {1, {4242, SenderKind::Tox, 5000, "K\xC3\xA4mera \xE5\xB7\xA6", "TouchDesigner.exe"}},
+    {3, {0xFFFFFFFCU, SenderKind::Cpp, 1, std::string(127, 'n'), std::string(63, 'p')}},
+}};
+
+bool same_record(const std::optional<SenderRecord>& a, const SenderRecord& b) {
+    return a && a->pid == b.pid && a->kind == b.kind && a->claimed_at == b.claimed_at && a->name == b.name &&
+           a->program == b.program;
+}
+
+Bytes new_directory() {
+    Bytes buf(DIRECTORY_TOTAL_SIZE, 0);
+    CHECK(init_directory(buf.data()));
+    return buf;
+}
+
+// A judge for which every process runs and no segment is live, 100 s after the start.
+SenderJudge test_judge() {
+    return {1, 100000, [](uint32_t) { return true; }, [](const std::string&, uint32_t) { return false; }};
+}
+
+void test_directory_fixture() {
+    g_ctx = "directory_fixture";
+    const Bytes fixture = load_fixture("sender_directory.bin");
+    Bytes buf = new_directory();
+    for (const auto& [index, record] : kDirectoryRecords) {
+        write_sender_record(buf.data(), index, record);
+    }
+    CHECK(bytes_equal(buf, fixture));
+    if (fixture.size() != DIRECTORY_TOTAL_SIZE) return;
+    CHECK(directory_is_ours(fixture.data()));
+    for (const auto& [index, record] : kDirectoryRecords) {
+        CHECK(same_record(read_sender_record(fixture.data(), index), record));
+    }
+    CHECK(!read_sender_record(fixture.data(), 2));
+
+    for (const auto& [index, record] : kDirectoryRecords) {
+        clear_sender_record(buf.data(), index);
+    }
+    CHECK(buf == new_directory()); // no byte is left behind
+}
+
+void test_directory_bad_records() {
+    g_ctx = "directory_bad_records";
+    // A mapping with another layout is not used, and not changed.
+    for (const uint32_t at : {0U, 4U, 8U, 12U}) {
+        Bytes other = new_directory();
+        other[at] ^= 0xFFU;
+        const Bytes before = other;
+        CHECK(!directory_is_ours(other.data()));
+        CHECK(!init_directory(other.data()));
+        CHECK(other == before);
+    }
+
+    const SenderRecord good{77, SenderKind::Tox, 5, "name", "program"};
+    const size_t at = DIRECTORY_HEADER_SIZE + DIRECTORY_RECORD_SIZE; // record 1
+    struct Bad {
+        const char* what;
+        uint32_t offset;
+        std::string bytes;
+    };
+    const std::array<Bad, 7> bads{{
+        {"no pid", DIRECTORY_PID_OFFSET, std::string(4, '\0')},
+        {"kind 0", DIRECTORY_KIND_OFFSET, std::string(4, '\0')},
+        {"kind 4", DIRECTORY_KIND_OFFSET, std::string("\x04\0\0\0", 4)},
+        {"empty name", DIRECTORY_NAME_OFFSET, std::string(1, '\0')},
+        {"name without end", DIRECTORY_NAME_OFFSET, std::string(DIRECTORY_NAME_SIZE, 'x')},
+        {"name not UTF-8", DIRECTORY_NAME_OFFSET, "\xFF"},
+        {"name with a cut character", DIRECTORY_NAME_OFFSET, std::string("ab\xC3\0", 4)},
+    }};
+    for (const Bad& bad : bads) {
+        g_ctx = std::string("directory_bad_records ") + bad.what;
+        Bytes buf = new_directory();
+        write_sender_record(buf.data(), 1, good);
+        CHECK(same_record(read_sender_record(buf.data(), 1), good));
+        std::memcpy(buf.data() + at + bad.offset, bad.bytes.data(), bad.bytes.size());
+        CHECK(!read_sender_record(buf.data(), 1));
+        CHECK(directory_holder(buf.data(), "name", test_judge()) == 0);
+    }
+
+    g_ctx = "directory_bad_program"; // a bad program name does not hide the sender
+    Bytes buf = new_directory();
+    write_sender_record(buf.data(), 1, good);
+    std::memset(buf.data() + at + DIRECTORY_PROGRAM_OFFSET, 'x', DIRECTORY_PROGRAM_SIZE);
+    const std::optional<SenderRecord> record = read_sender_record(buf.data(), 1);
+    CHECK(record && record->name == "name" && record->program.empty());
+}
+
+void test_directory_text() {
+    g_ctx = "directory_text";
+    using detail::is_utf8;
+    for (const char* text : {"", "abc", "\xC2\x80", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEF\xBF\xBF",
+                             "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF"}) {
+        CHECK(is_utf8(text));
+    }
+    // A lone tail, overlong forms, a surrogate, above U+10FFFF, a cut character, a bad tail.
+    for (const char* text : {"\x80", "\xC1\xBF", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xF0\x8F\xBF\xBF",
+                             "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "a\xE5\xB7", "\xE5\xB7z", "\xE5z\xB7"}) {
+        CHECK(!is_utf8(text));
+    }
+    CHECK(fit_text("abc", 4) == "abc");
+    CHECK(fit_text("abcd", 4) == "abc");
+    CHECK(fit_text("ab\xC3\xA4", 4) == "ab"); // not half a character
+    CHECK(fit_text("a\xC3\xA4z", 4) == "a\xC3\xA4");
+
+    CHECK(fits_directory(std::string(127, 'n')));
+    CHECK(!fits_directory(std::string(128, 'n')));
+    CHECK(!fits_directory(""));
+    CHECK(!fits_directory("\xFF"));
+}
+
+void test_directory_holder() {
+    constexpr uint32_t kOther = 77;
+    struct Case {
+        const char* what;
+        SenderRecord record;
+        bool running;
+        bool live;
+        uint32_t holder;
+    };
+    const uint64_t now = test_judge().now_ms;
+    const uint32_t own = test_judge().own_pid;
+    const std::array<Case, 11> cases{{
+        {"claimed now", {kOther, SenderKind::Cpp, now, "a", "p"}, true, false, kOther},
+        {"claim ahead of the clock", {kOther, SenderKind::Cpp, now + 16, "a", "p"}, true, false, kOther},
+        {"last fresh ms", {kOther, SenderKind::Cpp, now - kClaimFreshMs + 1, "a", "p"}, true, false, kOther},
+        {"stale claim", {kOther, SenderKind::Cpp, now - kClaimFreshMs, "a", "p"}, true, false, 0},
+        {"stale claim far ahead", {kOther, SenderKind::Cpp, now + kClaimFreshMs, "a", "p"}, true, false, 0},
+        {"old and live", {kOther, SenderKind::Python, 0, "a", "p"}, true, true, kOther},
+        {"ended process", {kOther, SenderKind::Python, now, "a", "p"}, false, true, 0},
+        {"another name", {kOther, SenderKind::Python, now, "b", "p"}, true, true, 0},
+        {"an Out TOP of this process", {own, SenderKind::Cpp, now, "a", "p"}, true, true, 0},
+        {"a .tox Sender of this process", {own, SenderKind::Tox, now, "a", "p"}, true, true, own},
+        {"a Python sender of this process", {own, SenderKind::Python, now, "a", "p"}, true, true, own},
+    }};
+    for (const Case& c : cases) {
+        g_ctx = std::string("directory_holder ") + c.what;
+        Bytes buf = new_directory();
+        write_sender_record(buf.data(), DIRECTORY_MAX_RECORDS - 1, c.record);
+        SenderJudge judge = test_judge();
+        judge.is_running = [&](uint32_t pid) { return c.running && pid == c.record.pid; };
+        judge.is_live = [&](const std::string& name, uint32_t pid) {
+            return c.live && name == c.record.name && pid == c.record.pid;
+        };
+        CHECK(directory_holder(buf.data(), "a", judge) == c.holder);
+    }
+}
+
+void test_directory_place() {
+    g_ctx = "directory_place";
+    SenderJudge judge = test_judge();
+    Bytes buf = new_directory();
+    CHECK(directory_place(buf.data(), "a", judge) == 0U);
+    write_sender_record(buf.data(), 0, {77, SenderKind::Cpp, judge.now_ms, "x", "p"});
+    CHECK(directory_place(buf.data(), "a", judge) == 1U);
+    write_sender_record(buf.data(), 5, {77, SenderKind::Cpp, 0, "a", "p"});
+    CHECK(directory_place(buf.data(), "a", judge) == 5U); // the old record of the name
+
+    for (uint32_t i = 0; i < DIRECTORY_MAX_RECORDS; ++i) {
+        write_sender_record(buf.data(), i,
+                            {100 + i, SenderKind::Cpp, judge.now_ms, "n" + std::to_string(i), ""});
+    }
+    CHECK(!directory_place(buf.data(), "a", judge)); // full
+    judge.is_running = [](uint32_t pid) { return pid != 140; };
+    CHECK(directory_place(buf.data(), "a", judge) == 40U); // the record of an ended process
+
+    // A new claim of this process is later than the one it replaces; that of another is not.
+    write_sender_record(buf.data(), 0, {judge.own_pid, SenderKind::Cpp, judge.now_ms, "a", ""});
+    CHECK(next_claim_time(buf.data(), 0, judge) == judge.now_ms + 1);
+    CHECK(next_claim_time(buf.data(), 1, judge) == judge.now_ms);
+    clear_sender_record(buf.data(), 0);
+    CHECK(next_claim_time(buf.data(), 0, judge) == judge.now_ms);
+}
+
+#ifdef _WIN32
+using cudalink::common::DirectoryClaim;
+using cudalink::common::SenderDirectory;
+using cudalink::common::directory_name_holder;
+using cudalink::common::list_senders;
+
+// A directory of its own for one test.
+void private_directory(const char* test) {
+    g_ctx = test;
+    const std::string name = "cudalink_topcore_tests_" + std::to_string(GetCurrentProcessId()) + "_" + test;
+    cudalink::common::sender_directory_name() = std::wstring(name.begin(), name.end());
+}
+
+// A segment with the header, metadata and state of a sender. Open while this object exists.
+class TestSegment {
+public:
+    TestSegment(const std::string& name, uint32_t pid, uint32_t size = SHMLayout(2).total_size())
+        : myMapping(CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, name.c_str())),
+          view(static_cast<uint8_t*>(MapViewOfFile(myMapping, FILE_MAP_ALL_ACCESS, 0, 0, 0))) {
+        const SHMLayout layout(2);
+        write_init_header(view, layout, 2, pid);
+        Metadata{640, 360, 4, FORMAT_KIND_UNSIGNED, 8, 0, 640 * 360 * 4}.pack_into(view, layout);
+    }
+    ~TestSegment() {
+        UnmapViewOfFile(view);
+        CloseHandle(myMapping);
+    }
+    TestSegment(const TestSegment&) = delete;
+    TestSegment& operator=(const TestSegment&) = delete;
+
+private:
+    HANDLE myMapping;
+
+public:
+    uint8_t* view;
+};
+
+void test_directory_claim_and_list() {
+    private_directory("claim_and_list");
+    const uint32_t own = GetCurrentProcessId();
+    CHECK(list_senders().empty());
+    CHECK(directory_name_holder("a") == 0);
+
+    const std::string first = "cudalink_topcore_seg_b_" + std::to_string(own);
+    const std::string second = "cudalink_topcore_seg_a_" + std::to_string(own);
+    DirectoryClaim one;
+    CHECK(one.take(first) == 0);
+    CHECK(one.listed());
+    CHECK(list_senders().empty()); // claimed, but no segment yet
+
+    {
+        const TestSegment segmentOne(first, own);
+        const TestSegment segmentTwo(second, own);
+        DirectoryClaim two;
+        CHECK(two.take(second) == 0);
+        const auto senders = list_senders();
+        CHECK(senders.size() == 2);
+        if (senders.size() == 2) {
+            CHECK(senders[0].name == second && senders[1].name == first); // sorted
+            CHECK(senders[0].pid == own && senders[0].width == 640 && senders[0].height == 360);
+            CHECK(senders[0].program.find("topcore_tests") == 0);
+        }
+        set_shutdown(segmentOne.view, SHMLayout(2));
+        CHECK(list_senders().size() == 1);
+        two.release();
+        CHECK(!two.listed());
+        CHECK(list_senders().empty());
+        two.release(); // again: nothing happens
+    }
+
+    // The segment names another process than the record.
+    const TestSegment stranger(first, own + 4);
+    CHECK(list_senders().empty());
+}
+
+void test_directory_same_process() {
+    private_directory("same_process");
+    const uint32_t own = GetCurrentProcessId();
+    const SenderDirectory directory(SenderDirectory::Access::Write);
+    CHECK(init_directory(directory.buf()));
+    // A .tox Sender of this process that allocates now.
+    write_sender_record(directory.buf(), 3, {own, SenderKind::Tox, GetTickCount64(), "a", "p"});
+    DirectoryClaim claim;
+    CHECK(directory_name_holder("a") == own);
+    CHECK(claim.take("a") == own);
+    CHECK(!claim.listed());
+    CHECK(read_sender_record(directory.buf(), 3)->kind == SenderKind::Tox); // not touched
+    clear_sender_record(directory.buf(), 3);
+    CHECK(claim.take("a") == 0);
+    CHECK(claim.listed());
+
+    // Another Out TOP takes the record over; the older claim must not remove the new one.
+    DirectoryClaim newer;
+    CHECK(newer.take("a") == 0);
+    claim.release();
+    CHECK(read_sender_record(directory.buf(), 0).has_value());
+    newer.release();
+    CHECK(!read_sender_record(directory.buf(), 0));
+}
+
+void test_directory_unusable() {
+    private_directory("unusable");
+    DirectoryClaim claim;
+    CHECK(claim.take(std::string(128, 'n')) == 0); // no place for the name: starts unlisted
+    CHECK(!claim.listed());
+    {
+        const SenderDirectory directory(SenderDirectory::Access::Write);
+        CHECK(init_directory(directory.buf()));
+        for (uint32_t i = 0; i < DIRECTORY_MAX_RECORDS; ++i) {
+            write_sender_record(
+                directory.buf(), i,
+                {GetCurrentProcessId(), SenderKind::Tox, GetTickCount64(), "n" + std::to_string(i), ""});
+        }
+        CHECK(claim.take("a") == 0);
+        CHECK(!claim.listed()); // full
+        directory.buf()[0] ^= 0xFFU;
+        CHECK(claim.take("n1") == 0);
+        CHECK(!claim.listed()); // another layout
+        CHECK(directory_name_holder("n1") == 0);
+        CHECK(list_senders().empty());
+    }
+
+    private_directory("unusable_small");
+    HANDLE small = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096,
+                                      cudalink::common::sender_directory_name().c_str());
+    CHECK(claim.take("a") == 0);
+    CHECK(!claim.listed());
+    CHECK(list_senders().empty());
+    CloseHandle(small);
+}
+
+void test_directory_mutex() {
+    private_directory("mutex");
+    const std::string name = "cudalink_topcore_seg_m_" + std::to_string(GetCurrentProcessId());
+    const TestSegment segment(name, GetCurrentProcessId());
+    DirectoryClaim held;
+    CHECK(held.take(name) == 0);
+    const std::wstring mutexName = cudalink::common::sender_directory_name() + L"_mutex";
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+
+    // A thread that ends with the mutex leaves it abandoned, as a killed process does.
+    std::thread([&] { WaitForSingleObject(mutex, 5000); }).join();
+    DirectoryClaim after;
+    CHECK(after.take("after") == 0);
+    CHECK(after.listed());
+
+    // Busy: nobody waits long, the list still works, and a sender starts unlisted.
+    HANDLE taken = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread holder([&] {
+        WaitForSingleObject(mutex, 5000);
+        SetEvent(taken);
+        WaitForSingleObject(done, INFINITE);
+        ReleaseMutex(mutex);
+    });
+    WaitForSingleObject(taken, 10000);
+    CHECK(list_senders().size() == 1);
+    const ULONGLONG start = GetTickCount64();
+    CHECK(directory_name_holder(name) == 0);
+    CHECK(GetTickCount64() - start < 50); // no wait
+    DirectoryClaim busy;
+    CHECK(busy.take("busy") == 0);
+    CHECK(!busy.listed());
+    CHECK(GetTickCount64() - start >= 80); // waited about kDirectoryWriteWaitMs
+    SetEvent(done);
+    holder.join();
+    CloseHandle(taken);
+    CloseHandle(done);
+    CloseHandle(mutex);
+}
+#endif
+
 // --- Common page resolver (common_page.h) ------------------------------------------------
 // Expected sizes are the Phase 0 probe values TD itself returned (2026-11-18): the Out TOP's
 // suggested desc for a 1280x1280 input, and the In TOP's 127x127 placeholder base.
@@ -980,8 +1332,17 @@ int main(int argc, char** argv) {
     test_running_sender_pid();
     test_refused_name();
     test_retire_queue();
+    test_directory_fixture();
+    test_directory_bad_records();
+    test_directory_text();
+    test_directory_holder();
+    test_directory_place();
 #ifdef _WIN32
     test_sender_names();
+    test_directory_claim_and_list();
+    test_directory_same_process();
+    test_directory_unusable();
+    test_directory_mutex();
 #endif
     test_common_resolve_size();
     test_half_float_bits();

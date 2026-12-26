@@ -43,6 +43,7 @@ from Exporter import (  # noqa: E402
 from FrameProfile import ReportWindow  # noqa: E402
 from NVTXShim import pop_range as _nvtx_pop  # noqa: E402
 from NVTXShim import push_range as _nvtx_push  # noqa: E402
+from SenderDirectory import SenderKind  # noqa: E402
 from SHMProtocol import (  # noqa: E402
     INFO_CHOP_FRAME_MOD,
     SLOT_META_CHANNELS,
@@ -731,7 +732,8 @@ class TDSenderEngine:
             )
 
             # Exporter.open() with cuda=None creates CTypesCUDAAdapter.for_device(spec.device).
-            self._exporter = Exporter.open(spec, policy=policy, cuda=None)
+            # The kind keeps it apart from a C++ Out TOP of this TouchDesigner on the same name.
+            self._exporter = Exporter.open(spec, policy=policy, cuda=None, sender_kind=SenderKind.TOX)
             self._current_spec = spec
             self._policy = policy
 
@@ -794,7 +796,7 @@ class TDSenderEngine:
     def _name_conflict(self) -> str | None:
         """Why this Sender may not take its name now; None when the name is free. Does not raise."""
         try:
-            return sender_conflict(self.shm_name)
+            return sender_conflict(self.shm_name, SenderKind.TOX)
         except (OSError, ValueError) as e:
             # The segment exists, but this process may not open it (its sender runs as
             # administrator, for example). Not free, and it must not raise into the cook.
@@ -1095,7 +1097,7 @@ class TDSenderEngine:
                     extra_flags=_extra_flags,
                 )
                 try:
-                    self._exporter = Exporter.open(new_spec, policy=self._policy, cuda=None)
+                    self._exporter = Exporter.open(new_spec, policy=self._policy, cuda=None, sender_kind=SenderKind.TOX)
                 except (OSError, RuntimeError, ValueError) as open_err:
                     # The old Exporter is already closed: drop it so the next cook takes
                     # the lazy-init path instead of exporting through a dead handle.

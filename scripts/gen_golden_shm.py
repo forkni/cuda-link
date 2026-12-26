@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Write the golden SHM fixtures that cpp_top/tests/topcore_tests.cpp byte-compares.
 
-Every fixture is built only through src/cuda_link/shm_protocol.py, the source of truth
-for the wire layout. The C++ test runs the same operations through ring_writer and
+Every ring fixture is built only through src/cuda_link/shm_protocol.py, the source of truth
+for the wire layout, and sender_directory.bin only through src/cuda_link/sender_directory.py. The C++ test runs the same operations through ring_writer and
 shm_layout.h and must produce identical bytes; it also runs ring_reader::acquire_slot on
 these buffers.
 
@@ -21,8 +21,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.util
 import sys
+import types
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -40,7 +42,17 @@ def _load_shm_protocol():  # noqa: ANN202
     return module
 
 
+def _load_sender_directory():  # noqa: ANN202
+    # It has relative imports, so it needs a package around it: an empty one with the same path,
+    # which does not run the __init__ of cuda_link.
+    package = types.ModuleType("_golden_cuda_link")
+    package.__path__ = [str(_REPO_ROOT / "src" / "cuda_link")]
+    sys.modules[package.__name__] = package
+    return importlib.import_module(f"{package.__name__}.sender_directory")
+
+
 sp = _load_shm_protocol()
+sd = _load_sender_directory()
 
 FIXTURE_DIR = _REPO_ROOT / "cpp_top" / "tests" / "fixtures"
 
@@ -95,6 +107,13 @@ METADATA_CASES: tuple[tuple[str, int, int, int, str, int], ...] = (
     ("int16_rg", 256, 256, 2, "int16", 0),
 )
 RING_METADATA_CASE = "uint8_bgra"  # nonzero flags in every ring fixture
+
+# (index, pid, kind, claimed_at, segment name, program). Index 2 stays empty.
+DIRECTORY_RECORDS = (
+    (0, 0x0A0B0C0D, sd.SenderKind.PYTHON, 0x0102030405060708, "cudalink_ipc_Python>>TD", "python.exe"),
+    (1, 4242, sd.SenderKind.TOX, 5000, "K\u00e4mera \u5de6", "TouchDesigner.exe"),
+    (3, 0xFFFFFFFC, sd.SenderKind.CPP, 1, "n" * (sd.NAME_SIZE - 1), "p" * (sd.PROGRAM_SIZE - 1)),
+)
 
 
 def mem_handle(slot: int) -> bytes:
@@ -156,6 +175,12 @@ def build_fixtures() -> dict[str, bytes]:
         off = scratch_layout.metadata_offset
         records += scratch[off : off + sp.METADATA_SIZE]
     fixtures["meta_formats.bin"] = bytes(records)
+
+    directory = memoryview(bytearray(sd.TOTAL_SIZE))
+    sd._init_header(directory)
+    for index, pid, kind, claimed_at, name, program in DIRECTORY_RECORDS:
+        sd._write_record(directory, index, pid, kind, claimed_at, name.encode(), program.encode())
+    fixtures["sender_directory.bin"] = bytes(directory)
 
     return fixtures
 

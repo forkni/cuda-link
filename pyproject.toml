@@ -330,6 +330,7 @@ omit = [
     "td_exporter/ExporterPort.py",
     "td_exporter/ImporterPort.py",
     "td_exporter/CUDAAdapters.py",
+    "td_exporter/SenderDirectory.py",
     "td_exporter/Exporter.py",
     "td_exporter/Importer.py",
     # TouchDesigner demo/benchmark scripts: run only inside a live TD process,
