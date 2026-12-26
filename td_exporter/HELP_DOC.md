@@ -118,6 +118,8 @@ The name of the OS shared memory segment used to exchange GPU handles between th
 
 Both sides **must use the exact same name**. On Windows, this maps to a named `CreateFileMapping` kernel object.
 
+One name has one Sender. A Sender on a name that another running Sender holds shows an error and publishes nothing. It starts by itself when the name was free for 1 second.
+
 Changing this parameter while active triggers a full cleanup and reconnection:
 
 - In Sender mode: re-initializes on the next frame export.

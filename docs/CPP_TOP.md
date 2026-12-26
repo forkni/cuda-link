@@ -211,6 +211,45 @@ the input image. On the dev box (RTX 4090) this copy costs about 14 µs CPU
 the copy was considered and rejected (2026-11-17). Reopen it only if a show stream, for
 example 4K float32, makes the copy expensive.
 
+### One sender per name
+
+An Out TOP does not start on an `Ipcmemname` that a live sender holds: another Out TOP, a
+`.tox` Sender or a Python `Exporter`, in this TouchDesigner or in another process. The usual
+case is a copied Out TOP, which keeps the name of the original. The refused TOP shows an error
+that names the segment and the other process, allocates no GPU memory and does not write to the
+segment, so the running stream does not change. A sender that closed or crashed leaves its name
+free.
+
+A refused TOP asks for the name on each cook. It starts by itself when the name was free for
+1 second without a break. During that second it shows a warning. The delay keeps the name for a
+sender that closes and opens again at a size change, as the `.tox` Sender does. The time between two
+cooks counts for at most 250 ms, because nobody checks the name while the cooks stall. A TOP that was
+not refused starts at once, also after a new `Ipcmemname` or an `Active` toggle. The `.tox`
+Sender has the same rule.
+
+A segment that the TOP may not open, for example of a sender that runs as administrator, is also
+not free. The error then has the name and the Windows error.
+
+A TOP with a latched fatal CUDA error publishes nothing until it is created again, so it gives its
+name back on the next cook. Its receivers see a sender that closed. A new Out TOP can take the name
+at once, while the broken TOP still exists.
+
+Not covered:
+
+- Two senders that start in the same instant can both take the name.
+- A `.tox` Sender still takes over the name of an Out TOP in the same TouchDesigner process.
+  The process id in the segment does not tell the two apart. The other direction is refused.
+  The same happens when both wait for one name: when it is free, both start.
+- A Python `Exporter` that this TouchDesigner process dropped without `close()` blocks the name
+  for the Out TOP while a receiver keeps the segment open.
+- The check trusts the process id in the segment. A crashed sender whose id the system gave to a
+  new process blocks the name until that process exits.
+
+The code is `core/sender_liveness.h` (the segment rule and the 1 second rule) and
+`common/sender_names.h` (the process check and the names that this DLL holds).
+`cpp_top/tests/out_top_tests.cpp` runs the Out TOP class with fakes of the TouchDesigner interfaces
+and with CUDA calls that fail on request. It runs in ctest when a GPU is present.
+
 ## In TOP parameters
 
 These parameters are on the page "Settings". The TOP also has the pages "Info" and "Common"
