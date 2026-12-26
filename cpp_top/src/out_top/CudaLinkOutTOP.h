@@ -18,6 +18,7 @@
 #include "../common/debug_log.h"
 #include "../common/gpu_timer.h"
 #include "../common/raii_handles.h"
+#include "../common/sender_directory_win.h"
 #include "../common/sender_names.h"
 #include "../core/retire_queue.h"
 #include "../core/ring_writer.h"
@@ -90,7 +91,7 @@ private:
     // True when this TOP, which has no segment yet, may take 'name' now. Else sets myError
     // (a live sender holds the name) or myWarning (the name is free, but this refused
     // sender waits until it was free for kRefusedNameFreeMs). Opens the segment read-only
-    // and writes nothing.
+    // and writes only the claim in the sender directory (myDirectoryClaim).
     bool mayTakeName(const char* name);
 
     // A live sender holds the name: sets myError and the status, and logs it once.
@@ -129,6 +130,8 @@ private:
     void* myDoorbellHandle = nullptr; // HANDLE
     uint8_t* myShmView = nullptr;
     cudalink::common::SenderNameClaim myNameClaim; // held while myShmView is open
+    // The record in the list of running senders: from mayTakeName() until closeSegment().
+    cudalink::common::DirectoryClaim myDirectoryClaim;
     cudalink::core::RefusedName myRefusedName;
     cudalink::core::SHMLayout myLayout{0};
     uint64_t myVersion = 0;

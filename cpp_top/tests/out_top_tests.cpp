@@ -322,6 +322,75 @@ void test_a_segment_that_may_not_be_opened_is_not_free(const FakeInput& input) {
     CHECK(contains(node.warning, "is free again"));
 }
 
+// --- The sender directory (ADR-0019) -----------------------------------------------------
+using cudalink::common::SenderDirectory;
+using cudalink::core::SenderKind;
+
+// True when a record of the directory has this name.
+bool claimed(const std::string& name) {
+    const SenderDirectory directory(SenderDirectory::Access::Read);
+    for (uint32_t i = 0; directory.buf() && i < cudalink::core::DIRECTORY_MAX_RECORDS; ++i) {
+        const auto record = cudalink::core::read_sender_record(directory.buf(), i);
+        if (record && record->name == name) {
+            return record->pid == GetCurrentProcessId() && record->kind == SenderKind::Cpp;
+        }
+    }
+    return false;
+}
+
+void test_the_name_is_claimed_from_the_first_allocation_to_the_close(const FakeInput& input) {
+    const std::string name = begin("claimed");
+    Node node(&input, name);
+    bool duringAllocation = false;
+    g_on_malloc = [&] { duringAllocation = claimed(name); };
+    CHECK(node.cook().empty());
+    CHECK(duringAllocation);
+    const auto senders = cudalink::common::list_senders();
+    CHECK(senders.size() == 1);
+    if (senders.size() == 1) {
+        CHECK(senders[0].name == name && senders[0].pid == GetCurrentProcessId());
+        CHECK(senders[0].width == kWidth && senders[0].height == kHeight);
+    }
+
+    node.inputs.active = false;
+    CHECK(node.cook().empty());
+    CHECK(!claimed(name));
+
+    node.inputs.active = true;
+    Sleep(cudalink::core::kIpcCloseGracePeriodMs + 20); // the old ring is freed first
+    g_fail_event_handle = true;                         // a first connect that fails after the allocations
+    CHECK(!node.cook().empty());
+    g_fail_event_handle = false;
+    CHECK(!claimed(name));
+
+    CHECK(node.cook().empty());
+    CHECK(claimed(name));
+    g_fatal_record = true;
+    CHECK(!node.cook().empty());
+    g_fatal_record = false;
+    node.cook();
+    CHECK(!claimed(name));
+}
+
+void test_a_tox_sender_that_allocates_keeps_its_name(const FakeInput& input) {
+    const std::string name = begin("tox_allocates");
+    const SenderDirectory directory(SenderDirectory::Access::Write);
+    CHECK(cudalink::core::init_directory(directory.buf()));
+    // No segment yet, and the process id is ours: only the kind tells it from an Out TOP.
+    cudalink::core::write_sender_record(
+        directory.buf(), 9, {GetCurrentProcessId(), SenderKind::Tox, GetTickCount64(), name, "p"});
+    Node node(&input, name);
+    g_mallocs = 0;
+    CHECK(contains(node.cook(), kInProcess));
+    CHECK(contains(node.cook(), kInProcess));
+    CHECK(node.status() == kRefused);
+    CHECK(g_mallocs == 0);
+
+    cudalink::core::clear_sender_record(directory.buf(), 9);
+    CHECK(node.cook().empty());
+    CHECK(contains(node.warning, "is free again"));
+}
+
 // --- The rings that a receiver can still have open ---------------------------------------
 
 constexpr DWORD kGraceMs = static_cast<DWORD>(cudalink::core::kIpcCloseGracePeriodMs);
@@ -505,6 +574,9 @@ int main() {
         std::printf("out_top_tests: no CUDA device with IPC events, skipped\n");
         return 77;
     }
+    // Not the list of this machine.
+    cudalink::common::sender_directory_name() =
+        L"cudalink_out_top_tests_" + std::to_wstring(GetCurrentProcessId());
     {
         const FakeInput input;
         test_a_second_node_waits_for_the_name(input);
@@ -512,6 +584,8 @@ int main() {
         test_a_sender_that_starts_during_the_allocation(input);
         test_a_failed_first_connect_does_not_block_its_own_name(input);
         test_a_segment_that_may_not_be_opened_is_not_free(input);
+        test_the_name_is_claimed_from_the_first_allocation_to_the_close(input);
+        test_a_tox_sender_that_allocates_keeps_its_name(input);
         test_a_resize_does_not_wait(input);
         test_active_off_does_not_wait(input);
         test_a_new_name_does_not_wait(input);

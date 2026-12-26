@@ -624,7 +624,7 @@ def test_stream_restart_that_cannot_open_stops_until_cleanup(
     _fault_until_restart(engine, clock)
     opens: list[int] = []
 
-    def failing_open(spec, *, policy=None, cuda=None, barrier=None):
+    def failing_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):
         opens.append(1)
         raise RuntimeError("CUDA error 400")
 

@@ -16,6 +16,7 @@ from .cuda_ipc_wrapper import CUDARuntimeAPI, get_cuda_runtime
 from .exporter import Exporter
 from .importer import Format, Importer, IPCConnection
 from .nvml_observer import NVML_AVAILABLE, NVMLObserver
+from .sender_directory import SenderInfo, SenderKind, list_senders
 from .shm_protocol import (
     AcquireResult,
     DtypeCodec,
@@ -39,6 +40,10 @@ __all__ = [
     "GpuFrame",
     "FrameOutcome",
     "CudaPort",
+    # Sender directory (v2.5.0+)
+    "list_senders",
+    "SenderInfo",
+    "SenderKind",
     # Importer API (v1.5.x)
     "Importer",
     "IPCConnection",

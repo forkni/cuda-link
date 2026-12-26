@@ -1,0 +1,522 @@
+# SPDX-FileCopyrightText: 2026 Alexander Korneev
+# SPDX-License-Identifier: MIT
+"""
+Sender directory — the list of the live senders of this Windows session (ADR-0019).
+
+Public surface:
+  list_senders() -> list[SenderInfo]      the names a receiver can connect to now
+
+For senders (Exporter uses these; an application does not need them):
+  claim(name, kind) -> Claim              take the name before the first GPU allocation
+  claim.release()                         give it back
+  name_holder(name, kind) -> int | None   who holds the name, without taking it
+
+The senders keep the list themselves in a named mapping, guarded by a named mutex. The mapping
+lives while a process holds it, so a claim keeps its handle open. The segment of a sender decides
+if that sender is live; the directory adds the names, and the time before the segment exists.
+
+Windows only. Elsewhere list_senders() returns [] and claim() returns a claim that is not listed.
+
+The layout is also in cpp_top/src/core/sender_directory.h. tests/fixtures of the C++ TOPs hold
+the two together (scripts/gen_golden_shm.py, sender_directory.bin).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import logging
+import os
+import struct
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from enum import IntEnum
+from multiprocessing.shared_memory import SharedMemory
+
+from Doorbell import ProcessWatch
+from SHMProtocol import DtypeCodec, Metadata, SHMLayout, read_num_slots, running_sender_pid
+
+logger = logging.getLogger(__name__)
+
+# A changed layout gets a new mapping name (_v2), so two layouts never share one mapping.
+MAP_NAME = "cudalink_senders_v1"
+
+MAGIC = 0x44534C43  # "CLSD" in memory
+LAYOUT_VERSION = 1
+MAX_RECORDS = 64
+HEADER_SIZE = 32
+RECORD_SIZE = 224
+TOTAL_SIZE = HEADER_SIZE + MAX_RECORDS * RECORD_SIZE
+NAME_SIZE = 128  # with the terminating zero
+PROGRAM_SIZE = 64  # with the terminating zero
+
+_HEADER = struct.Struct("<IIII16x")  # magic, layout version, record count, record size
+_RECORD = struct.Struct(f"<IIQ{NAME_SIZE}s{PROGRAM_SIZE}s16x")  # pid, kind, claimed_at, name, program
+_PID = struct.Struct("<I")
+
+# A claim blocks its name for this long while its segment does not exist yet. The sender allocates
+# its GPU buffers in that time. An older claim with no live segment is one whose removal failed.
+CLAIM_FRESH_MS = 5000
+
+_READ_WAIT_MS = 10
+_WRITE_WAIT_MS = 100
+
+_FILE_MAP_READ = 0x0004
+_FILE_MAP_ALL_ACCESS = 0xF001F
+_PAGE_READWRITE = 0x04
+_SYNCHRONIZE = 0x00100000
+_WAIT_OBJECT_0 = 0x0
+_WAIT_ABANDONED = 0x80
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+if os.name == "nt":
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateFileMappingW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+    ]
+    _k32.CreateFileMappingW.restype = ctypes.c_void_p
+    _k32.OpenFileMappingW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+    _k32.OpenFileMappingW.restype = ctypes.c_void_p
+    _k32.MapViewOfFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+    ]
+    _k32.MapViewOfFile.restype = ctypes.c_void_p
+    _k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+    _k32.UnmapViewOfFile.restype = ctypes.c_int
+    _k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    _k32.CreateMutexW.restype = ctypes.c_void_p
+    _k32.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+    _k32.OpenMutexW.restype = ctypes.c_void_p
+    _k32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    _k32.ReleaseMutex.restype = ctypes.c_int
+    _k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    _k32.WaitForSingleObject.restype = ctypes.c_uint32
+    _k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _k32.CloseHandle.restype = ctypes.c_int
+    _k32.GetTickCount64.argtypes = []
+    _k32.GetTickCount64.restype = ctypes.c_uint64
+    _k32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    _k32.GetModuleFileNameW.restype = ctypes.c_uint32
+else:
+    _k32 = None
+
+
+class SenderKind(IntEnum):
+    """Which code publishes. It tells two senders of one TouchDesigner process apart."""
+
+    PYTHON = 1
+    TOX = 2
+    CPP = 3
+
+
+@dataclass(frozen=True)
+class SenderInfo:
+    """One live sender. Size and format are the ones its segment has now."""
+
+    name: str
+    pid: int
+    kind: SenderKind
+    program: str
+    width: int
+    height: int
+    channels: int
+    dtype: str
+
+
+class NameHeldError(Exception):
+    """claim(): another sender holds the name."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(f"process {pid} holds the name")
+        self.pid = pid
+
+
+# ---------------------------------------------------------------------------
+# The records: pure code on a buffer, no system call. The caller holds the mutex.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Record:
+    index: int
+    pid: int
+    kind: SenderKind
+    claimed_at: int
+    name: str
+    program: str
+
+
+def _text(raw: bytes) -> str | None:
+    """The zero-terminated UTF-8 text of a field; None when it is empty or not valid."""
+    head, zero, _ = raw.partition(b"\0")
+    if not zero or not head:
+        return None
+    try:
+        return head.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _fit(text: str, size: int) -> bytes:
+    """*text* as UTF-8, cut at a character so that a zero still fits in *size* bytes."""
+    return text.encode("utf-8", "replace")[: size - 1].decode("utf-8", "ignore").encode("utf-8")
+
+
+def _offset(index: int) -> int:
+    return HEADER_SIZE + index * RECORD_SIZE
+
+
+def _header_is_ours(buf: memoryview) -> bool:
+    return _HEADER.unpack_from(buf, 0) == (MAGIC, LAYOUT_VERSION, MAX_RECORDS, RECORD_SIZE)
+
+
+def _init_header(buf: memoryview) -> bool:
+    """Write the header of a new mapping (all zero). False for a mapping with another layout."""
+    if not any(buf[:HEADER_SIZE]):
+        _HEADER.pack_into(buf, 0, MAGIC, LAYOUT_VERSION, MAX_RECORDS, RECORD_SIZE)
+    return _header_is_ours(buf)
+
+
+def _read_record(buf: memoryview, index: int) -> _Record | None:
+    """The record at *index*; None when it is empty or a field is not valid."""
+    pid, kind, claimed_at, raw_name, raw_program = _RECORD.unpack_from(buf, _offset(index))
+    name = _text(raw_name)
+    if pid == 0 or name is None or kind not in SenderKind._value2member_map_:
+        return None
+    return _Record(index, pid, SenderKind(kind), claimed_at, name, _text(raw_program) or "")
+
+
+def _read_records(buf: memoryview) -> list[_Record]:
+    return [record for i in range(MAX_RECORDS) if (record := _read_record(buf, i)) is not None]
+
+
+def _write_record(
+    buf: memoryview, index: int, pid: int, kind: SenderKind, claimed_at: int, name: bytes, program: bytes
+) -> None:
+    """The pid goes in last: a process that is killed in between leaves an empty record."""
+    _clear_record(buf, index)
+    _RECORD.pack_into(buf, _offset(index), 0, kind, claimed_at, name, program)
+    _PID.pack_into(buf, _offset(index), pid)
+
+
+def _clear_record(buf: memoryview, index: int) -> None:
+    _PID.pack_into(buf, _offset(index), 0)
+    buf[_offset(index) : _offset(index) + RECORD_SIZE] = bytes(RECORD_SIZE)
+
+
+def _same_side(a: SenderKind, b: SenderKind) -> bool:
+    """Two senders whose own code tells them apart in one process (Exporter knows all Exporters)."""
+    return (a is SenderKind.CPP) == (b is SenderKind.CPP)
+
+
+@dataclass(frozen=True)
+class _Judge:
+    """What the claim rule asks about a record, so that the rule itself is pure."""
+
+    own_pid: int
+    now_ms: int
+    is_running: Callable[[int], bool]
+    is_live: Callable[[str, int], bool]
+
+    def holds_its_name(self, record: _Record) -> bool:
+        """True while the sender of the record runs and publishes, or is about to."""
+        if not self.is_running(record.pid):
+            return False
+        # abs(): _take() can write a claim that is a few ms ahead of the clock.
+        fresh = abs(self.now_ms - record.claimed_at) < CLAIM_FRESH_MS
+        return fresh or self.is_live(record.name, record.pid)
+
+
+def _holder(buf: memoryview, name: str, kind: SenderKind, judge: _Judge) -> int | None:
+    """The pid of the sender that keeps a sender of *kind* in this process off *name*."""
+    for record in _read_records(buf):
+        if record.name != name:
+            continue
+        if record.pid == judge.own_pid and _same_side(record.kind, kind):
+            continue
+        if judge.holds_its_name(record):
+            return record.pid
+    return None
+
+
+def _slot_for(buf: memoryview, name: str, kind: SenderKind, judge: _Judge) -> int | None:
+    """Where a sender that may take *name* writes its record; None when the table is full.
+
+    The caller checked _holder(), so a record that has this name is ours or an old one.
+    """
+    records = {record.index: record for record in _read_records(buf)}
+    for record in records.values():
+        if record.name == name:
+            return record.index
+    for index in range(MAX_RECORDS):
+        if index not in records:
+            return index
+    for record in records.values():
+        if not judge.holds_its_name(record):
+            return record.index
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The mapping and the mutex (Windows)
+# ---------------------------------------------------------------------------
+
+
+class _Directory:
+    """An open view of the mapping. create=True makes the mapping when no sender runs yet."""
+
+    def __init__(self, *, create: bool) -> None:
+        self._mapping: object = None
+        self._mutex: object = None
+        self._address: int | None = None
+        self.buf: memoryview | None = None
+        mutex_name = MAP_NAME + "_mutex"
+        if create:
+            self._mapping = _k32.CreateFileMappingW(
+                _INVALID_HANDLE_VALUE, None, _PAGE_READWRITE, 0, TOTAL_SIZE, MAP_NAME
+            )
+            self._mutex = _k32.CreateMutexW(None, False, mutex_name)
+        else:
+            self._mapping = _k32.OpenFileMappingW(_FILE_MAP_READ, False, MAP_NAME)
+            self._mutex = _k32.OpenMutexW(_SYNCHRONIZE, False, mutex_name)
+        if not self._mapping or (create and not self._mutex):
+            self.close()
+            return
+        # Fails for a mapping that is smaller than TOTAL_SIZE, so each read stays inside the view.
+        access = _FILE_MAP_ALL_ACCESS if create else _FILE_MAP_READ
+        self._address = _k32.MapViewOfFile(self._mapping, access, 0, 0, TOTAL_SIZE)
+        if not self._address:
+            self.close()
+            return
+        self.buf = memoryview((ctypes.c_ubyte * TOTAL_SIZE).from_address(self._address)).cast("B")
+
+    @contextlib.contextmanager
+    def locked(self, wait_ms: int) -> Iterator[bool]:
+        """Hold the mutex. Gives False when it did not come in time; nothing is held then.
+
+        A mutex that a killed process held counts as taken: each record is checked when it is read.
+        """
+        got = bool(self._mutex) and _k32.WaitForSingleObject(self._mutex, wait_ms) in (_WAIT_OBJECT_0, _WAIT_ABANDONED)
+        try:
+            yield got
+        finally:
+            if got:
+                _k32.ReleaseMutex(self._mutex)
+
+    def close(self) -> None:
+        self.buf = None
+        if self._address:
+            _k32.UnmapViewOfFile(self._address)
+            self._address = None
+        for handle in (self._mapping, self._mutex):
+            if handle:
+                _k32.CloseHandle(handle)
+        self._mapping = self._mutex = None
+
+
+def _is_running(pid: int) -> bool:
+    watch = ProcessWatch(pid)
+    try:
+        return not watch.exited()
+    finally:
+        watch.close()
+
+
+@contextlib.contextmanager
+def _segment(name: str) -> Iterator[memoryview | None]:
+    """The bytes of the segment *name*; None when it does not exist or may not be opened."""
+    try:
+        segment = SharedMemory(name=name)
+    except (OSError, ValueError):
+        segment = None
+    try:
+        yield segment.buf if segment else None
+    finally:
+        if segment:
+            segment.close()
+
+
+def _is_live(name: str, pid: int) -> bool:
+    """True when the segment *name* says that process *pid* publishes now."""
+    with _segment(name) as buf:
+        return buf is not None and running_sender_pid(buf) == pid
+
+
+def _judge() -> _Judge:
+    return _Judge(os.getpid(), _k32.GetTickCount64(), _is_running, _is_live)
+
+
+def _program() -> str:
+    """File name of this program, for example TouchDesigner.exe."""
+    path = ctypes.create_unicode_buffer(1024)
+    _k32.GetModuleFileNameW(None, path, len(path))
+    return path.value.rpartition("\\")[2]
+
+
+# ---------------------------------------------------------------------------
+# For senders
+# ---------------------------------------------------------------------------
+
+
+class Claim:
+    """The record of one sender. Without a place in the directory (listed is False) it does nothing."""
+
+    def __init__(self) -> None:
+        self._directory: _Directory | None = None
+        self._record: tuple[int, int, str] | None = None  # index, claimed_at, name
+
+    @property
+    def listed(self) -> bool:
+        return self._record is not None
+
+    def _take(self, directory: _Directory, name: str, kind: SenderKind) -> None:
+        try:
+            raw_name = name.encode("utf-8")
+        except UnicodeEncodeError:
+            return
+        if not raw_name or len(raw_name) >= NAME_SIZE or 0 in raw_name:
+            return
+        with directory.locked(_WRITE_WAIT_MS) as got:
+            if not got or directory.buf is None or not _init_header(directory.buf):
+                return
+            judge = _judge()
+            holder = _holder(directory.buf, name, kind, judge)
+            if holder is not None:
+                raise NameHeldError(holder)
+            index = _slot_for(directory.buf, name, kind, judge)
+            if index is None:
+                return
+            # Later than the record that it replaces: release() of an older claim of this process
+            # must not find this one (GetTickCount64 has steps of about 16 ms).
+            old = _read_record(directory.buf, index)
+            claimed_at = max(judge.now_ms, old.claimed_at + 1) if old and old.pid == judge.own_pid else judge.now_ms
+            _write_record(
+                directory.buf, index, judge.own_pid, kind, claimed_at, raw_name, _fit(_program(), PROGRAM_SIZE)
+            )
+            self._directory = directory
+            self._record = (index, claimed_at, name)
+
+    def release(self) -> None:
+        """Remove the record. Safe to call more than once. Never raises."""
+        directory, self._directory = self._directory, None
+        record, self._record = self._record, None
+        if directory is None or record is None:
+            return
+        index, claimed_at, name = record
+        with directory.locked(_WRITE_WAIT_MS) as got:
+            if got and directory.buf is not None:
+                now = _read_record(directory.buf, index)
+                if now and (now.pid, now.claimed_at, now.name) == (os.getpid(), claimed_at, name):
+                    _clear_record(directory.buf, index)
+            else:
+                logger.debug("Sender directory is busy; the claim of %r ends by its age", name)
+        directory.close()
+
+
+def claim(name: str, kind: SenderKind = SenderKind.PYTHON) -> Claim:
+    """Take *name* in the directory, before the sender allocates or writes anything.
+
+    Raises:
+        NameHeldError: another sender publishes on the name, or claimed it a moment ago.
+
+    When the directory cannot be used (not Windows, busy, full, a name over 127 bytes) the claim
+    is not listed: the sender starts, and only the check of the segment protects the name.
+    """
+    taken = Claim()
+    if _k32 is None:
+        return taken
+    directory = _Directory(create=True)
+    try:
+        if directory.buf is not None:
+            taken._take(directory, name, kind)
+    finally:
+        if not taken.listed:
+            directory.close()
+    if not taken.listed:
+        logger.debug("Sender %r is not in the sender directory", name)
+    return taken
+
+
+def name_holder(name: str, kind: SenderKind = SenderKind.PYTHON) -> int | None:
+    """The process whose record keeps a sender of *kind* off *name*; None when there is none.
+
+    Never waits: a refused sender asks on each cook. None also when the directory is busy, so
+    claim() still decides.
+    """
+    if _k32 is None:
+        return None
+    directory = _Directory(create=False)
+    try:
+        if directory.buf is None:
+            return None
+        with directory.locked(0) as got:
+            if not got or not _header_is_ours(directory.buf):
+                return None
+            return _holder(directory.buf, name, kind, _judge())
+    finally:
+        directory.close()
+
+
+# ---------------------------------------------------------------------------
+# For receivers
+# ---------------------------------------------------------------------------
+
+
+def _describe(record: _Record) -> SenderInfo | None:
+    """The live sender of a record; None when its segment does not confirm it."""
+    with _segment(record.name) as buf:
+        if buf is None or running_sender_pid(buf) != record.pid:
+            return None
+        layout = SHMLayout(read_num_slots(buf))
+        if len(buf) < layout.total_size:
+            return None
+        meta = Metadata.read_from(buf, layout)
+    if not _is_running(record.pid):
+        return None  # it crashed, and a receiver still holds its segment
+    return SenderInfo(
+        name=record.name,
+        pid=record.pid,
+        kind=record.kind,
+        program=record.program,
+        width=meta.width,
+        height=meta.height,
+        channels=meta.num_comps,
+        dtype=DtypeCodec.decode(meta.format_kind, meta.bits_per_comp, meta.flags),
+    )
+
+
+def list_senders() -> list[SenderInfo]:
+    """The senders that publish now in this Windows session, by name. [] on other systems.
+
+    A sender is in the list only while its own segment confirms it, so a sender that crashed is
+    gone at the next call. Not listed: a sender older than cuda-link 2.5.0, and one that found no
+    place in the directory (see claim()).
+    """
+    if _k32 is None:
+        return []
+    directory = _Directory(create=False)
+    try:
+        if directory.buf is None:
+            return []
+        # Without the mutex the copy can hold a half-written record. Each one is checked below.
+        with directory.locked(_READ_WAIT_MS):
+            image = memoryview(bytes(directory.buf))
+    finally:
+        directory.close()
+    if not _header_is_ours(image):
+        return []
+    found: dict[str, SenderInfo] = {}
+    for record in _read_records(image):
+        info = _describe(record)
+        if info is not None:
+            found.setdefault(info.name, info)
+    return [found[name] for name in sorted(found)]

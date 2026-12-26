@@ -105,7 +105,7 @@ def test_unsupported_format_emits_warning_then_clear(fake_exporter_open: None) -
 
 
 def test_initialization_failure_emits_error_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _raise_open(spec, *, policy=None, cuda=None, barrier=None):  # noqa: ANN001, ARG001
+    def _raise_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
         raise OSError("simulated CUDA IPC failure")
 
     monkeypatch.setattr(Exporter, "open", _raise_open)

@@ -24,6 +24,7 @@ should be revisited. See [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md#design-deci
 | [0016](0016-install-record.md) | Install record of the C++ TOPs system install | Accepted | 2026-11-22 |
 | [0017](0017-minimum-td-build-2025-32820.md) | Minimum TD build 2025.32820 | Accepted | 2026-11-21 |
 | [0018](0018-same-major-minimum-for-td-glue.md) | Same-major minimum version for the TD glue | Accepted | 2026-11-28 |
+| [0019](0019-sender-directory.md) | Sender directory | Accepted | 2026-12-26 |
 
 ## Numbering gap (0007)
 

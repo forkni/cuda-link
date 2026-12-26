@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A list of the running senders.** `cuda_link.list_senders()` returns the name, process, program,
+  size and format of each sender that publishes now in the Windows session. The C++ In TOP has a new
+  menu `Sender` that shows them. A sender that is selected there is used in place of `Ipcmemname`. The
+  `.tox` Receiver shows them in a menu beside its `Ipcmemname` field. Both name fields still take any
+  name, and a saved project works as before. A sender older than 2.5.0 is not listed, but a receiver
+  still connects to it. See "The list of running senders" in `docs/CPP_TOP.md` and ADR-0019.
+
+### Fixed
+
+- **Two senders that start in the same instant no longer share a name.** The name check read only the
+  segment, which has its header after the GPU allocations, so both senders passed. A sender now takes
+  its name in the list before it allocates. The limits are in `docs/CPP_TOP.md`.
+- **A `.tox` Sender no longer takes over the name of an Out TOP in the same TouchDesigner process.** The
+  segment has only the process id, which is the same for both. The list also has the kind of the
+  sender.
+
 ## [2.4.0] - 2026-12-26
 
 ### Removed

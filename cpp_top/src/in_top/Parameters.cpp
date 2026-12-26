@@ -15,6 +15,12 @@ const char* Parameters::evalIpcmemname(const TD::OP_Inputs* inputs) {
     return inputs->getParString(IpcmemnameName);
 }
 
+std::string Parameters::evalSender(const TD::OP_Inputs* inputs) {
+    const char* value = inputs->getParString(SenderName);
+    const std::string sender = value ? value : "";
+    return sender == kNoSender ? std::string() : sender;
+}
+
 bool Parameters::evalActive(const TD::OP_Inputs* inputs) {
     return inputs->getParInt(ActiveName) != 0;
 }
@@ -46,6 +52,17 @@ void Parameters::setup(TD::OP_ParameterManager* manager) {
 
         TD::OP_ParAppendResult res = manager->appendString(p);
         checkParamAppend(res, IpcmemnameName, "CudaLinkInTOP");
+    }
+
+    {
+        TD::OP_StringParameter p;
+        p.name = SenderName;
+        p.label = SenderLabel;
+        p.page = "Settings";
+        p.defaultValue = kNoSender; // a project of an older version keeps its IPC Mem Name
+
+        TD::OP_ParAppendResult res = manager->appendDynamicStringMenu(p);
+        checkParamAppend(res, SenderName, "CudaLinkInTOP");
     }
 
     {

@@ -63,6 +63,7 @@ PAIRS: list[tuple[Path, Path, Literal["byte_identical", "rewrite_relative"]]] = 
     (_SRC / "_exporter_port.py", _TD / "ExporterPort.py", "rewrite_relative"),
     (_SRC / "_importer_port.py", _TD / "ImporterPort.py", "rewrite_relative"),
     (_SRC / "_cuda_adapters.py", _TD / "CUDAAdapters.py", "rewrite_relative"),
+    (_SRC / "sender_directory.py", _TD / "SenderDirectory.py", "rewrite_relative"),
     (_SRC / "exporter.py", _TD / "Exporter.py", "rewrite_relative"),
     (_SRC / "importer.py", _TD / "Importer.py", "rewrite_relative"),
 ]

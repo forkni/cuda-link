@@ -129,14 +129,14 @@ private:
 // One In TOP node.
 class Node {
 public:
-    explicit Node(const std::string& name) : myInputs(nullptr) {
-        myInputs.name = name;
+    explicit Node(const std::string& name) : inputs(nullptr) {
+        inputs.name = name;
         myTop = std::make_unique<CudaLinkInTOP>(nullptr, &myContext);
     }
 
     // Cooks once and returns the error that TD would show; empty when there is none.
     std::string cook() {
-        myTop->execute(&myOutput, &myInputs, nullptr);
+        myTop->execute(&myOutput, &inputs, nullptr);
         FakeString error;
         myTop->getErrorString(&error, nullptr);
         return error.text;
@@ -144,6 +144,24 @@ public:
 
     std::string status() { return info(1); }
     std::string last_error() { return info(2); }
+
+    // The entries of the Sender menu, value and label, as TouchDesigner asks for them.
+    std::vector<std::pair<std::string, std::string>> menu() {
+        class Info : public TD::OP_BuildDynamicMenuInfo {
+        public:
+            virtual ~Info() = default;
+            bool addMenuEntry(const char* value, const char* label) override {
+                entries.emplace_back(value, label);
+                return true;
+            }
+            std::vector<std::pair<std::string, std::string>> entries;
+        } info;
+        info.name = "Sender";
+        myTop->buildDynamicMenu(&inputs, &info, nullptr);
+        return info.entries;
+    }
+
+    FakeInputs inputs;
 
 private:
     std::string info(int32_t row) {
@@ -156,7 +174,6 @@ private:
         return value.text;
     }
 
-    FakeInputs myInputs;
     FakeContext myContext;
     FakeOutput myOutput;
     std::unique_ptr<CudaLinkInTOP> myTop;
@@ -381,6 +398,81 @@ void test_a_sender_that_cannot_be_watched() {
     }
 }
 
+// --- The Sender menu (ADR-0019) ------------------------------------------------------------
+
+using Entry = std::pair<std::string, std::string>;
+const Entry kUseName{"-", "Use IPC Mem Name"};
+constexpr DWORD kListMs = 300; // longer than kSenderListMs
+
+// The record that a sender has in the directory while it runs.
+class Listed {
+public:
+    Listed(uint32_t index, uint32_t pid, const std::string& name) : myIndex(index) {
+        CHECK(cudalink::core::init_directory(myDirectory.buf()));
+        cudalink::core::write_sender_record(
+            myDirectory.buf(), index,
+            {pid, cudalink::core::SenderKind::Python, GetTickCount64(), name, "python.exe"});
+    }
+    ~Listed() { cudalink::core::clear_sender_record(myDirectory.buf(), myIndex); }
+    Listed(const Listed&) = delete;
+    Listed& operator=(const Listed&) = delete;
+
+private:
+    cudalink::common::SenderDirectory myDirectory{cudalink::common::SenderDirectory::Access::Write};
+    uint32_t myIndex;
+};
+
+void test_the_menu_lists_the_running_senders() {
+    const std::string name = begin("menu");
+    const std::string own = name + "_own";
+    Node node("typed");
+    CHECK(node.menu() == std::vector<Entry>{kUseName});
+
+    const Segment segment(name);
+    const Sender sender;
+    segment.start(sender.pid());
+    const Listed listed(0, sender.pid(), name);
+    const Segment ownSegment(own);
+    ownSegment.start(GetCurrentProcessId());
+    const Listed ownListed(1, GetCurrentProcessId(), own);
+    CHECK(node.menu().size() == 1); // the list is read again only after kSenderListMs
+    Sleep(kListMs);
+    const Entry entry{name, name + " (python.exe " + std::to_string(sender.pid()) + ", 64x32)"};
+    CHECK((node.menu() == std::vector<Entry>{kUseName, entry})); // not the one of this process
+
+    // Selected before it ended: still shown, or the field would be empty.
+    node.inputs.sender = name;
+    node.cook();
+    CHECK((node.menu() == std::vector<Entry>{kUseName, entry}));
+    sender.end();
+    Sleep(kListMs);
+    CHECK((node.menu() == std::vector<Entry>{kUseName, {name, name + " (not running)"}}));
+
+    node.inputs.sender = own;
+    node.cook();
+    CHECK((node.menu() == std::vector<Entry>{kUseName, {own, own + " (in this process)"}}));
+}
+
+void test_a_selected_sender_overrides_the_name() {
+    const std::string typed = begin("typed");
+    const std::string picked = begin("picked");
+    const Segment segment(picked);
+    const Sender sender;
+    segment.start(sender.pid());
+    Node node(typed);
+    segment.announce_frame();
+
+    CHECK(node.cook().empty()); // no segment has the typed name
+    CHECK(node.inputs.enabled.at("Ipcmemname"));
+    node.inputs.sender = picked;
+    CHECK(!node.cook().empty()); // connected: the fake handles of the picked one cannot be opened
+    CHECK(!node.inputs.enabled.at("Ipcmemname"));
+    node.inputs.sender = "-";
+    CHECK(node.cook().empty());
+    CHECK(node.status() == kWaiting);
+    CHECK(node.inputs.enabled.at("Ipcmemname"));
+}
+
 // The child with real handles: allocates the slots and starts on the segment.
 int send(const char* name) {
     const SHMLayout layout(2);
@@ -425,6 +517,9 @@ int main(int argc, char** argv) {
         std::printf("in_top_tests: no CUDA device with IPC events, skipped\n");
         return 77;
     }
+    // Not the list of this machine.
+    cudalink::common::sender_directory_name() =
+        L"cudalink_in_top_tests_" + std::to_wstring(GetCurrentProcessId());
     test_a_crash_ends_the_connection();
     test_a_clean_close_is_not_a_crash();
     test_a_dead_sender_is_not_connected();
@@ -436,6 +531,8 @@ int main(int argc, char** argv) {
     test_a_header_without_a_version();
     test_a_frame_that_cannot_be_shown();
     test_a_sender_that_cannot_be_watched();
+    test_the_menu_lists_the_running_senders();
+    test_a_selected_sender_overrides_the_name();
     std::printf("in_top_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
