@@ -92,6 +92,7 @@ try:
     _rejected = _rejected_install_error(CUDALinkBootstrap)
     if _rejected:
         raise _RejectedInstallError(_rejected)
+    from Exporter import free_retired_rings  # noqa: E402
     from SHMProtocol import (  # noqa: E402
         FLAGS_BFLOAT16,
         FORMAT_KIND_FLOAT,
@@ -116,6 +117,9 @@ except Exception as _library_error:  # noqa: BLE001 -- any cuda_link load failur
     FLAGS_BFLOAT16 = FORMAT_KIND_FLOAT = FORMAT_KIND_SIGNED = FORMAT_KIND_UNSIGNED = None
     PROTOCOL_MAGIC = SHM_HEADER_SIZE = SLOT_SIZE = None
     TDSenderEngine = TDReceiverEngine = None  # type: ignore[assignment]
+
+    def free_retired_rings(*, wait: bool = False) -> None:  # noqa: ARG001
+        """No library, so no Exporter that left a ring."""
 
     from dataclasses import dataclass as _dataclass
 
@@ -849,8 +853,16 @@ class CUDAIPCExtension:
         """Delegate to receiver engine's initialize_receiver() (backward compat)."""
         return self._engine.initialize_receiver()
 
-    def cleanup(self) -> None:
+    def cleanup(self, wait: bool = True) -> None:
+        """Close the stream of this COMP.
+
+        A Sender leaves GPU buffers behind that its receivers can still have open. They are
+        freed about 100 ms later: here with ``wait``, else by _check_deferred_cleanup() at a
+        later frame start. Wait when no such frame may come: the COMP is deleted, or TD exits.
+        """
         self._engine.cleanup()
+        if wait:
+            free_retired_rings(wait=True)
 
     def __delTD__(self) -> None:
         self.cleanup()
@@ -870,7 +882,7 @@ class CUDAIPCExtension:
             return
         self._log(f"Switching mode: {self._mode} -> {new_mode}", force=True)
         # Tear down old engine via full cleanup() so the receiver registry is updated.
-        self.cleanup()
+        self.cleanup(wait=False)
         self._mode = new_mode
         # When switching to Sender: re-read num_slots from UI (receiver may have updated it)
         if new_mode == "Sender":
@@ -961,7 +973,7 @@ class CUDAIPCExtension:
                 self._log("Receiver mode activated - will attempt connection", force=False)
         else:
             self._log("Component deactivated - cleaning up", force=True)
-            self.cleanup()
+            self.cleanup(wait=False)
             self.clear_status()
         self.sync_par_enable()  # Numslots is editable only in an inactive Sender
 
@@ -1007,7 +1019,7 @@ class CUDAIPCExtension:
             return
         # The device is fixed when the engine is made, so make a new engine.
         self._log("device changed - reinitializing", force=True)
-        self.cleanup()
+        self.cleanup(wait=False)
         self._device = new_device
         self._engine = self._make_engine()
         self.request_immediate_reconnect()  # a no-op in Sender mode
@@ -1076,7 +1088,7 @@ class CUDAIPCExtension:
         The new engine initialises lazily on the next export_frame / import_frame call.
         """
         self._log(f"{field_name} changed - reinitializing", force=True)
-        self.cleanup()
+        self.cleanup(wait=False)
         self._runtime_state.update(field_name, new_value)
         self._engine = self._make_engine()
         self.request_immediate_reconnect()  # a no-op in Sender mode

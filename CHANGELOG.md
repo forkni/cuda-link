@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two senders that start in the same instant, and a `.tox` Sender that starts on the name of an Out
   TOP in the same TouchDesigner process. See "One sender per name" in `docs/CPP_TOP.md`.
 - **A refused sender no longer takes the name in the middle of a size change.** A `.tox` Sender
-  closes and opens again when its input size changes, which leaves its name free for about 100 ms.
+  closes and opens again when its input size changes, which leaves its name free for a moment.
   A second Sender that was refused on this name tried again on each cook and could take it, and the
   first one then stayed out. A refused `.tox` Sender or Out TOP now takes a name only after it was
   free for 1 second. A sender that was not refused starts at once, as before. A name whose segment
@@ -45,6 +45,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now stay allocated for the same 100 ms, and a later cook frees them. A second change inside the
   100 ms skips the cook: receivers keep the last frame until the new size can start. Only a delete
   of the Out TOP or the exit of TD still waits. See "Teardown grace period" in `docs/CPP_TOP.md`.
+- **The `.tox` Sender no longer freezes TouchDesigner for 100 ms.** It had the same wait at each
+  change of input size, pixel format, `Ipcmemname`, `Cudadevice` or `Mode`, and at `Active` Off.
+  It now follows the same rules as the Out TOP: a later frame start frees the old GPU buffers,
+  and a second change inside the 100 ms skips frames until the old buffers are freed. For these
+  100 ms the GPU holds the old and the new buffers. Before, the Sender freed the old ones first.
+  With a paused timeline the old buffers stay until it plays again. Only a delete of the COMP or
+  the exit of TD still waits.
+- **A closing Python sender destroys its IPC events only after the 100 ms.** `Exporter.close()`
+  destroyed them before the wait that lets receivers close their handles, so a receiver could
+  still use an event that no longer existed. CUDA leaves the result of that undefined.
+- **A Python sender that cannot open no longer keeps GPU memory.** When the GPU memory ended
+  between two slots, `Exporter.open()` raised but kept the slots before until the process ended.
+  Now it frees them. A `.tox` Sender whose new size does not fit beside the old one shows an error
+  for about 100 ms, and starts when the old buffers are freed.
 - **The Info CHOP channels `frames` and `write_idx` stay exact after 2^24 frames.** Both TOPs
   showed them as a plain float32 cast, which is exact only below 2^24. Above it the value
   changed only at each 2nd, 4th, 8th... frame, so a receiver that finds new frames by a change
@@ -55,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Exporter.close(wait=False)`** returns without the 100 ms wait, for a producer that must not
+  block its thread. The caller then calls `free_retired_rings()` of `cuda_link.exporter` later,
+  which frees the GPU buffers. `close()` still waits.
 - **`scripts/gpu_gate.ps1`, a local GPU gate.** Run on the RTX 4090 box, it runs every
   `requires_cuda` and `requires_native` test (a skip counts as a failure), builds `cpp_top` with
   CUDA 12.8 and runs its CTest suite, runs `resize_convert_tests` on the native `sm_89` code, and

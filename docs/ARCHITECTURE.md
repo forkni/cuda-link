@@ -668,7 +668,7 @@ return tensors[read_slot]                        ← Zero-copy, 0µs
 
 **Performance**: Re-initialization takes ~50-100μs (one-time cost), does NOT disrupt frame flow.
 
-**The C++ Out TOP does not wait at a resize.** The numbers above are the Python producer's. The Out
+**The TouchDesigner senders do not wait at a resize.** The C++ Out
 TOP's `reallocate()` makes a new slot ring and publishes it. The old ring must stay allocated for
 100 ms more (`kIpcCloseGracePeriodMs`), so that receivers can drop their IPC mappings. The Out TOP
 does not sleep for that time: it puts the old ring in a queue (`cpp_top/src/core/retire_queue.h`),
@@ -676,6 +676,14 @@ and a later cook frees it. A second resize inside the 100 ms skips the cook, so 
 rings exist at one time. Only the destructor waits, because no cook comes after it. Before this
 queue, a live resolution/format change stalled TD's entire render pipeline for ~100–140 ms (measured
 2026-07-06 at 1080p→4K).
+
+The `.tox` Sender follows the same rules in Python. It closes its `Exporter` with
+`close(wait=False)`, which puts the old ring in a list of the process, and opens a new one in the
+same cook. `free_retired_rings()` frees the due rings at each frame start. While the old ring of
+its name waits, the Sender starts no new one: at a second size change it skips the cook, and after
+`Active` Off and On it starts up to 100 ms later. A delete of the COMP and the exit of TD wait.
+TD calls no frame start while the timeline is paused, so an old ring stays until it plays again.
+A standalone Python producer that calls `Exporter.close()` waits for the 100 ms, as before.
 
 What stays is `cudaMalloc`/`cudaFree`: both perform an implicit **device-wide synchronization**. In
 TouchDesigner a resize to 4K RGBA8 took about 7 ms (`reallocate: complete, elapsed=...`) and the
@@ -691,7 +699,7 @@ users report resize hitches in practice.
 
 1. Set `shm.buf[shutdown_offset] = 1`
 2. Close SharedMemory (but don't unlink - consumer may still need it)
-3. Free GPU buffers
+3. After 100 ms: destroy the IPC events and free the GPU buffers
 
 **Consumer**:
 

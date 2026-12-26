@@ -36,6 +36,8 @@ from Exporter import (  # noqa: E402
     FrameSpec,
     GpuFrame,
     SenderConflictError,
+    free_retired_rings,
+    has_retired_ring,
     sender_conflict,
 )
 from FrameProfile import ReportWindow  # noqa: E402
@@ -87,8 +89,8 @@ _HOLD_RETRY_S = 1.0
 # Failed recovery attempts before the Sender closes the Exporter and opens a new stream.
 _HOLD_RESTART_AFTER = 3
 # Seconds that a name must stay free before a refused Sender takes it. The holder can close and
-# open again at a size change, which leaves its name free for about 100 ms. The C++ Out TOP has
-# the same rule (cpp_top/src/core/sender_liveness.h, kRefusedNameFreeMs).
+# open again (a size change, an Active toggle), which leaves its name free for up to about
+# 100 ms. The C++ Out TOP has the same rule (cpp_top/src/core/sender_liveness.h, kRefusedNameFreeMs).
 _REFUSED_NAME_FREE_S = 1.0
 # The most that one check adds to that time. The name is only seen at each cook: after a stall
 # of the cooks, a holder that changes its size again and again can be in the next gap.
@@ -571,7 +573,7 @@ class TDSenderEngine:
             except Exception:  # noqa: BLE001  # teardown path: no proof is the safe answer
                 proven = False
         with contextlib.suppress(Exception):  # noqa: BLE001  # best-effort teardown; must not raise inside a cook callback
-            exporter.close()
+            exporter.close(wait=False)  # _check_deferred_cleanup() frees the GPU buffers
         if not proven:
             _keep_for_process_life(cm for _slot, cm in self._held_sources)
             self._log(
@@ -619,11 +621,21 @@ class TDSenderEngine:
         return export_sync is not False
 
     def _check_deferred_cleanup(self) -> None:
-        """No-op: Exporter.close() handles all cleanup immediately; no deferred queue.
+        """Free the GPU buffers of closed Exporters whose consumers had time to let go.
 
-        This method MUST exist — called by CUDAIPCExtension._check_deferred_cleanup()
-        and by callbacks_template.py:onFrameStart every cook.
+        _close_exporter() does not wait for them, because it runs on TD's main thread. Called
+        by CUDAIPCExtension._check_deferred_cleanup() and by callbacks_template.py:onFrameStart
+        at each frame, also while Active is Off.
         """
+        free_retired_rings()
+
+    def _old_ring_waits(self) -> bool:
+        """True while the last ring of this name is still allocated: no new one starts then.
+
+        So a slider drag through many sizes holds one old ring, and not one for each frame.
+        """
+        free_retired_rings()
+        return has_retired_ring(self.shm_name)
 
     def _is_unsupported_format(self, top_op: object) -> bool:
         """Return True if TOP pixel format is unsupported by cudaMemory() in TD 2025.
@@ -864,8 +876,9 @@ class TDSenderEngine:
         if self._exporter is None or not self._initialized:
             # Lazy init: probe geometry from the first available frame, then skip this
             # cook.  The Exporter opens here; the actual export starts on the next cook.
-            if self._restart_init_failed:
-                return False  # the stream restart did not open: stopped until cleanup()
+            # A stream restart that did not open stays stopped until cleanup().
+            if self._restart_init_failed or self._old_ring_waits():
+                return False
             if self._conflict_logged and not self._refused_name_is_free():
                 return False
             try:
@@ -1060,6 +1073,8 @@ class TDSenderEngine:
                 or _extra_flags
                 != self._current_spec.extra_flags  # e.g. rg <-> monoalpha: same shape+dtype, different flags
             ):
+                if self._old_ring_waits():
+                    return False  # the receivers keep the last frame of the live stream
                 self._log(
                     f"Geometry/dtype change: "
                     f"{self._current_spec.width}x{self._current_spec.height}"

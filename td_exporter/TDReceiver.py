@@ -29,6 +29,7 @@ except ImportError:
 import Doorbell as _doorbell  # noqa: E402
 from CUDAAdapters import CTypesCUDAAdapter  # noqa: E402
 from CUDAIPCWrapper import get_cuda_runtime  # noqa: E402
+from Exporter import free_retired_rings  # noqa: E402
 from NVTXShim import pop_range as _nvtx_pop  # noqa: E402
 from NVTXShim import push_range as _nvtx_push
 from NVTXShim import verbose_range as _nvtx_verbose
@@ -438,7 +439,7 @@ class TDReceiverEngine:
         return False
 
     def _check_deferred_cleanup(self) -> None:
-        return None
+        free_retired_rings()  # of the Sender that this COMP was before a Mode change
 
     # --- Core API ---
 

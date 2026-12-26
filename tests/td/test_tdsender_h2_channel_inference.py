@@ -46,7 +46,7 @@ class _FakeExporter:
         self.write_idx += 1
         return FrameOutcome.PUBLISHED
 
-    def close(self) -> None:
+    def close(self, *, wait: bool = True) -> None:
         pass
 
 

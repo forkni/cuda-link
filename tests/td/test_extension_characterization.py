@@ -708,11 +708,11 @@ def test_reconfigure_and_reinit_calls_cleanup_then_sets_field() -> None:
     host = _make_sender_host("original_name", num_slots=3)
     ext = CUDAIPCExtension(None, host=host)
 
-    cleanup_calls: list[None] = []
-    with patch.object(ext, "cleanup", side_effect=lambda: cleanup_calls.append(None)):
+    cleanup_calls: list[bool] = []
+    with patch.object(ext, "cleanup", side_effect=lambda wait: cleanup_calls.append(wait)):
         ext.reconfigure_and_reinit("shm_name", "new_name")
 
-    assert len(cleanup_calls) == 1, "cleanup() must be called exactly once"
+    assert cleanup_calls == [False], "cleanup() must be called exactly once, without a wait"
     assert ext.shm_name == "new_name", "field must be updated after cleanup"
 
 

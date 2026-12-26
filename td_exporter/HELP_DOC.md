@@ -435,7 +435,7 @@ producer-side write alone 4–19× faster. Numbers from `docs/BENCHMARKS.md`
 
 ### GPU memory not freed after deactivation
 
-- `cudaFree` of ring buffer slots is deferred briefly after cleanup (a 100 ms grace period) to allow the consumer to finish its current frame. This is normal behavior.
+- The Sender keeps its GPU buffers for 100 ms after a deactivation or a size change, so that receivers can close them. A later frame start frees them. With a paused timeline there is no frame start: they stay until it plays again. This is normal behavior.
 
 **`Numslots` is greyed out**
 
