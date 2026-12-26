@@ -1097,7 +1097,7 @@ class TDSenderEngine:
                     extra_flags=_extra_flags,
                 )
                 try:
-                    self._exporter = Exporter.open(new_spec, policy=self._policy, cuda=None)
+                    self._exporter = Exporter.open(new_spec, policy=self._policy, cuda=None, sender_kind=SenderKind.TOX)
                 except (OSError, RuntimeError, ValueError) as open_err:
                     # The old Exporter is already closed: drop it so the next cook takes
                     # the lazy-init path instead of exporting through a dead handle.

@@ -316,6 +316,21 @@ def test_the_sender_says_that_it_is_a_tox_sender(monkeypatch: pytest.MonkeyPatch
     assert name.kinds == {SenderKind.TOX}
 
 
+def test_the_sender_stays_a_tox_sender_after_a_size_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A size change opens a new Exporter, which claims the name again."""
+    name = _Name(monkeypatch, None)
+    engine, host = _engine([])
+    engine.export_frame()
+    assert engine.export_frame() is True
+
+    top = host.find_top("ExportBuffer")
+    top._width, top._height, top._cuda_size = 128, 128, 128 * 128 * 4 * 4
+    assert engine.export_frame() is True
+
+    assert name.opens == 2, "the size change must open a new Exporter"
+    assert name.kinds == {SenderKind.TOX}
+
+
 def test_an_access_error_that_is_not_about_the_name_keeps_its_traceback(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
