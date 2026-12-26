@@ -118,6 +118,55 @@ def test_a_restart_moves_the_watch_to_the_new_process(rig: _Rig, processes: Fake
     assert _crash_logs(rig) == 0
 
 
+def test_a_restarted_sender_that_died_too_is_not_opened(rig: _Rig, processes: FakeProcesses) -> None:
+    opened = len(rig.cuda.mem_opened)
+    restarted = _segment(version=8, mem_tags=[9])
+    write_sender_pid(memoryview(restarted), _SECOND)
+    rig.shm.buf[:] = restarted
+    processes.dead.update({_FIRST, _SECOND})
+
+    assert rig.engine.import_frame(None) is False
+
+    assert len(rig.cuda.mem_opened) == opened
+    assert any("Sender process 4343 has ended" in message for message in rig.logs)
+    assert rig.engine._initialized is False
+    assert processes.watched == []
+
+
+def test_the_watch_is_open_while_the_receiver_connects(rig: _Rig, processes: FakeProcesses) -> None:
+    """The system may give the process id to another process when no handle is open."""
+    rig.engine.cleanup()
+    rig.shm.closed = False
+    opened = rig.engine.cuda.ipc_open_mem_handle
+    seen: list[list[int]] = []
+
+    def open_and_look(handle: object, flags: int = 1) -> object:
+        seen.append(list(processes.watched))
+        return opened(handle, flags)
+
+    rig.engine.cuda.ipc_open_mem_handle = open_and_look
+    assert rig.engine.initialize_receiver() is True
+    assert seen == [[_FIRST]]
+    assert processes.watched == [_FIRST]
+
+
+@pytest.mark.parametrize("step", ["ipc_open_mem_handle", "make_cuda_shape"])
+def test_a_failed_connect_leaves_no_watch_open(
+    rig: _Rig, processes: FakeProcesses, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """The first step fails before the connection owns the watch, the second one after."""
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("no")
+
+    rig.engine.cleanup()
+    rig.shm.closed = False
+    monkeypatch.setattr(rig.engine.cuda if step == "ipc_open_mem_handle" else rig.engine._host, step, fail)
+
+    assert rig.engine.initialize_receiver() is False
+    assert processes.watched == []
+
+
 def test_a_sender_that_dies_while_the_receiver_connects(rig: _Rig, processes: FakeProcesses) -> None:
     """The watch of the connection says so on the next frame start."""
     rig.engine.cleanup()

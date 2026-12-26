@@ -879,6 +879,9 @@ class TDReceiverEngine:
         # guards' shm_handle.close() calls and _cleanup_partial's coverage, so without this it
         # leaks the SHM mapping on every failed attempt / backoff retry.
         shm_handle = None
+        # The watch on the sender's process. It stays open from the first check until the
+        # connection owns it, so the system cannot give the process id to another process.
+        sender = None
         try:
             # The `cuda` constructor argument wins (tests, and a caller that already holds a
             # port). Without one, wrap the process-wide runtime in the production adapter.
@@ -915,9 +918,7 @@ class TDReceiverEngine:
             # it, and its handles lead nowhere.
             sender_pid = read_sender_pid(shm_handle.buf)
             sender = _doorbell.ProcessWatch(sender_pid)
-            sender_exited = sender.exited()
-            sender.close()  # the connection opens its own watch when it is complete
-            if sender_exited:
+            if sender.exited():
                 self._log(f"Sender process {sender_pid} has ended. SharedMemory '{self.shm_name}' is stale.")
                 shm_handle.close()
                 return False
@@ -1074,9 +1075,9 @@ class TDReceiverEngine:
                 ipc_version=ipc_version,
                 shutdown_offset=shutdown_offset,
                 last_write_idx=0,
+                sender_watch=sender,
             )
             connection_committed = True
-            self._connection.watch_sender(sender_pid)
             self._format = Format.from_metadata(_md)
             self._last_fmt_status = ""  # force status string rebuild on first imported frame
 
@@ -1141,6 +1142,10 @@ class TDReceiverEngine:
 
             traceback.print_exc()
             return False
+
+        finally:
+            if sender is not None and not connection_committed:
+                sender.close()
 
     def _cleanup_partial(
         self,
@@ -1369,6 +1374,14 @@ class TDReceiverEngine:
         width, height, num_comps = _md.width, _md.height, _md.num_comps
         format_kind, bits_per_comp = _md.format_kind, _md.bits_per_comp
 
+        # A restarted sender is another process. A watch on the old one would end this stream.
+        # If the new one has ended too, its handles lead nowhere.
+        sender_pid = read_sender_pid(shm.buf)
+        conn.watch_sender(sender_pid)
+        if conn.sender_exited():
+            self._log(f"Sender process {sender_pid} has ended. SharedMemory '{self.shm_name}' is stale.")
+            return False
+
         # Detect whether IPC handles changed (metadata-only bump vs genuine sender re-init)
         handles_changed = False
         if self.cuda is not None and conn.ipc_handles:
@@ -1435,8 +1448,6 @@ class TDReceiverEngine:
         # The re-initialized sender counts write_idx from scratch; a stale index from the
         # previous session would make its first frame read as already consumed.
         conn.last_write_idx = 0
-        # A restarted sender is another process. A watch on the old one would end this stream.
-        conn.watch_sender(read_sender_pid(shm.buf))
         if width != prev_format.width or height != prev_format.height:
             self._pending.resolution = True
         if (

@@ -236,6 +236,43 @@ void test_a_restarted_sender_is_the_one_that_counts() {
     CHECK(contains(node.last_error(), kCrash));
 }
 
+void test_a_restart_before_the_first_frame() {
+    const std::string name = begin("restart_no_frame");
+    const Segment segment(name);
+    const Sender first;
+    segment.start(first.pid());
+    Node node(name);
+    CHECK(node.cook().empty());
+
+    const Sender second;
+    first.end();
+    segment.start(second.pid());
+    CHECK(contains(node.cook(), "cudaIpcOpen")); // the new version, not "exited"
+    CHECK(!contains(node.last_error(), kCrash));
+
+    second.end();
+    CHECK(node.cook().empty());
+    CHECK(node.status() == kExited);
+    CHECK(contains(node.last_error(), kCrash));
+}
+
+void test_a_header_without_a_version() {
+    const std::string name = begin("no_version");
+    const Segment segment(name);
+    const Sender first;
+    cudalink::core::write_init_header(segment.view, segment.layout, segment.layout.num_slots(), first.pid());
+    Node node(name);
+    CHECK(node.cook().empty());
+    CHECK(node.status() == kWaiting);
+
+    // The first sender ended before its session was complete: the node was never connected to it.
+    const Sender second;
+    first.end();
+    segment.start(second.pid());
+    CHECK(node.cook().empty());
+    CHECK(node.last_error().empty());
+}
+
 void test_a_frame_that_cannot_be_shown() {
     const std::string name = begin("not_shown");
     const Segment segment(name);
@@ -319,6 +356,8 @@ int main(int argc, char** argv) {
     test_a_clean_close_is_not_a_crash();
     test_a_dead_sender_is_not_connected();
     test_a_restarted_sender_is_the_one_that_counts();
+    test_a_restart_before_the_first_frame();
+    test_a_header_without_a_version();
     test_a_frame_that_cannot_be_shown();
     test_a_sender_that_cannot_be_watched();
     std::printf("in_top_tests: %d checks, %d failures\n", g_checks, g_failures);

@@ -349,6 +349,15 @@ bool CudaLinkInTOP::openSHM(const char* name) {
         return false;
     }
 
+    // Version 0: the first sender still writes its header. The version is adopted here, not at
+    // the first frame, so a sender that starts again before that frame shows as VersionChanged.
+    // It is read before the process id: a restart between the two reads then shows too.
+    const uint64_t version = read_version(guard.view());
+    if (version == 0) {
+        myStatus = "Waiting for producer";
+        return false;
+    }
+
     // A crash leaves the segment without a shutdown flag while another process holds it, and
     // its IPC handles lead nowhere. Same state as no segment.
     cudalink::common::ProcessWatch watch(read_sender_pid(guard.view()));
@@ -358,6 +367,7 @@ bool CudaLinkInTOP::openSHM(const char* name) {
     }
 
     myProducerWatch = std::move(watch);
+    myLastVersion = version;
     myShmHandle = guard.mapping();
     myShmView = guard.view();
     myShmMappedSize = mbi.RegionSize;
@@ -522,12 +532,6 @@ bool CudaLinkInTOP::openSlotHandlesIfNeeded() {
         return false;
     }
     myLayout = SHMLayout(numSlots);
-    if (myLastVersion == 0) {
-        // True first connect (never adopted a version yet): acquire_slot() deliberately
-        // does not report VERSION_CHANGED when last_version==0, so this is the only place
-        // the initial version gets adopted.
-        myLastVersion = read_version(myShmView);
-    }
 
     myMetadata = Metadata::read_from(myShmView, myLayout);
     if (!validateMetadata(myMetadata)) {
