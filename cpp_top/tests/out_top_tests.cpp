@@ -8,12 +8,10 @@
 // Needs a CUDA device with IPC events: ctest marks the test skipped (exit 77) without one.
 
 #include "cuda_hooks.h"
-#undef cudaMalloc // the hooks below call the real functions
-#undef cudaEventRecord
-#undef cudaIpcGetEventHandle
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -23,16 +21,26 @@
 #include "CudaLinkOutTOP.h"
 #include "sender_liveness.h"
 
+#include <sddl.h>
+
+// Only here: the headers above must read the same in this file and in CudaLinkOutTOP.cpp,
+// because their inline functions call these too.
+#undef cudaMalloc // the hooks below call the real functions
+#undef cudaEventRecord
+#undef cudaIpcGetEventHandle
+
 using cudalink::core::SHMLayout;
 
 // --- The hooks ---------------------------------------------------------------------------
 namespace {
 std::function<void()> g_on_malloc; // runs once, before the next allocation
+int g_mallocs = 0;
 bool g_fatal_record = false;
 bool g_fail_event_handle = false;
 } // namespace
 
 cudaError_t cuda_hooks::malloc_device(void** ptr, size_t bytes) {
+    ++g_mallocs;
     if (g_on_malloc) {
         const std::function<void()> hook = std::move(g_on_malloc);
         g_on_malloc = nullptr;
@@ -331,6 +339,11 @@ void test_a_second_node_waits_for_the_name(const FakeInput& input) {
     CHECK(receiver.sender() == 0); // it waits for 1 second
     Sleep(static_cast<DWORD>(cudalink::core::kRefusedNameFreeMs) + 50);
     CHECK(second.cook().empty());
+    CHECK(receiver.sender() == 0); // nobody checked the name during that second
+    for (int cook = 0; cook < 20 && receiver.sender() == 0; ++cook) {
+        Sleep(100);
+        CHECK(second.cook().empty());
+    }
     CHECK(receiver.sender() == GetCurrentProcessId());
 }
 
@@ -386,6 +399,13 @@ void test_a_failed_first_connect_does_not_block_its_own_name(const FakeInput& in
     const Holder receiver(name); // the segment outlives its sender
     old.reset();
     CHECK(receiver.sender() == 0);
+    if (!receiver.view) return;
+    // As a crashed sender leaves it: shutdown flag clear, and the id of a process that is gone.
+    // With the flag already set, the test could not see if the failed connect sets it.
+    const uint32_t gone = 0xFFFFFFF0U;
+    std::memcpy(receiver.view + cudalink::core::SENDER_PID_OFFSET, &gone, sizeof(gone));
+    receiver.view[SHMLayout(3).shutdown_offset()] = 0;
+    CHECK(receiver.sender() == gone);
 
     Node node(&input, name);
     g_fail_event_handle = true;
@@ -395,6 +415,32 @@ void test_a_failed_first_connect_does_not_block_its_own_name(const FakeInput& in
     g_fail_event_handle = false;
     CHECK(node.cook().empty());
     CHECK(receiver.sender() == GetCurrentProcessId());
+}
+
+void test_a_segment_that_may_not_be_opened_is_not_free(const FakeInput& input) {
+    const std::string name = begin("denied");
+    // An empty access list: nobody may open it, as for the segment of an elevated sender.
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:", SDDL_REVISION_1,
+                                                               &sa.lpSecurityDescriptor, nullptr));
+    HANDLE denied = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, name.c_str());
+    CHECK(denied != nullptr);
+
+    Node node(&input, name);
+    g_mallocs = 0;
+    for (int cook = 0; cook < 3; ++cook) {
+        const std::string error = node.cook();
+        CHECK(contains(error, name.c_str()));
+        CHECK(contains(error, "access denied"));
+        CHECK(node.warning.empty()); // not "is free again"
+    }
+    CHECK(node.status() == kRefused);
+    CHECK(g_mallocs == 0);
+
+    if (denied) CloseHandle(denied);
+    LocalFree(sa.lpSecurityDescriptor);
+    CHECK(node.cook().empty());
+    CHECK(contains(node.warning, "is free again"));
 }
 
 } // namespace
@@ -413,6 +459,7 @@ int main() {
         test_a_fatal_error_gives_the_name_back(input);
         test_a_sender_that_starts_during_the_allocation(input);
         test_a_failed_first_connect_does_not_block_its_own_name(input);
+        test_a_segment_that_may_not_be_opened_is_not_free(input);
     }
     std::printf("out_top_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -90,6 +90,14 @@ std::string segmentConflict(const char* name, const uint8_t* view) {
     return {};
 }
 
+// The segment exists, but this process may not open it: its sender runs as administrator, for
+// example. This TOP could not create it either, so it must not allocate for it on each cook.
+std::string cannotOpen(const char* name, DWORD error) {
+    return std::string("SharedMemory '") + name + "' cannot be opened (Windows error " +
+           std::to_string(error) + (error == ERROR_ACCESS_DENIED ? ", access denied" : "") +
+           "); close its sender or use a different Ipcmemname";
+}
+
 // segmentConflict() for a name whose segment is not open yet. Creates nothing.
 std::string nameConflict(const char* name) {
     if (cudalink::common::SenderNameClaim::is_held(name)) {
@@ -97,11 +105,13 @@ std::string nameConflict(const char* name) {
     }
     HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, widen(name).c_str());
     if (!mapping) {
-        return {};
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND ? std::string() : cannotOpen(name, error);
     }
     void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    const DWORD error = view ? ERROR_SUCCESS : GetLastError();
     const cudalink::common::ShmViewGuard guard(mapping, static_cast<uint8_t*>(view));
-    return view ? segmentConflict(name, guard.view()) : std::string();
+    return view ? segmentConflict(name, guard.view()) : cannotOpen(name, error);
 }
 
 // A first connect that fails after write_init_header() leaves this live process in the header

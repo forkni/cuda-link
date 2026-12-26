@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closes and opens again when its input size changes, which leaves its name free for about 100 ms.
   A second Sender that was refused on this name tried again on each cook and could take it, and the
   first one then stayed out. A refused `.tox` Sender or Out TOP now takes a name only after it was
-  free for 1 second. A sender that was not refused starts at once, as before.
+  free for 1 second. A sender that was not refused starts at once, as before. A name whose segment
+  may not be opened, for example of a sender that runs as administrator, counts as held.
 - **An Out TOP with a latched fatal CUDA error tells its receivers that it stopped.** Before, it
   published nothing more but its segment still named a live sender, so receivers waited for frames
   that never came. It now sets the shutdown flag and gives its name back on the next cook, so a

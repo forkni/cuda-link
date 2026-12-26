@@ -222,9 +222,13 @@ free.
 
 A refused TOP asks for the name on each cook. It starts by itself when the name was free for
 1 second without a break. During that second it shows a warning. The delay keeps the name for a
-sender that closes and opens again at a size change, as the `.tox` Sender does. A TOP that was
+sender that closes and opens again at a size change, as the `.tox` Sender does. The time between two
+cooks counts for at most 250 ms, because nobody checks the name while the cooks stall. A TOP that was
 not refused starts at once, also after a new `Ipcmemname` or an `Active` toggle. The `.tox`
 Sender has the same rule.
+
+A segment that the TOP may not open, for example of a sender that runs as administrator, is also
+not free. The error then has the name and the Windows error.
 
 A TOP with a latched fatal CUDA error publishes nothing until it is created again, so it gives its
 name back on the next cook. Its receivers see a sender that closed. A new Out TOP can take the name

@@ -12,9 +12,11 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <cstdint>
 #include <mutex>
 #include <set>
 #include <string>
+#include <utility>
 
 namespace cudalink::common {
 
@@ -49,12 +51,13 @@ public:
     // Holds 'name' from now on. False when another claim has it; this claim is then empty.
     bool take(const std::string& name) {
         release();
+        std::string copy = name; // first: a failed copy after the insert would block the name for good
         Names& n = names();
         const std::scoped_lock lock(n.mutex);
-        if (!n.held.insert(name).second) {
+        if (!n.held.insert(copy).second) {
             return false;
         }
-        myName = name;
+        myName = std::move(copy);
         return true;
     }
 

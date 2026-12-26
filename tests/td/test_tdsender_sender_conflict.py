@@ -18,7 +18,7 @@ from Exporter import Exporter, FrameOutcome, SenderConflictError
 from fakes import FakeTDHost, FakeTOPHandle
 from SHMProtocol import DtypeCodec
 from TDConfig import TDSenderConfig
-from TDSender import _REFUSED_NAME_FREE_S, TDSenderEngine
+from TDSender import _REFUSED_NAME_FREE_S, _REFUSED_NAME_MAX_STEP_S, TDSenderEngine
 
 _IN_PROCESS = "SharedMemory 'x' already has a sender in this process"
 _OTHER_PROCESS = "SharedMemory 'x' already has a running sender (process 4242)"
@@ -107,6 +107,14 @@ def _engine(log: list[str], clock: _Clock | None = None) -> tuple[TDSenderEngine
     return engine, host
 
 
+def _cook_for(engine: TDSenderEngine, clock: _Clock, seconds: float) -> None:
+    """Cook each 1/8 s (exact in binary, and shorter than _REFUSED_NAME_MAX_STEP_S)."""
+    end = clock.now + seconds
+    while clock.now < end:
+        clock.now += 0.125
+        assert engine.export_frame() is False
+
+
 def _failure_lines(log: list[str]) -> list[str]:
     return [line for line in log if "Initialization failed" in line]
 
@@ -167,8 +175,7 @@ def test_the_holder_keeps_its_name_when_it_closes_and_opens_again(monkeypatch: p
     for _ in range(3):  # three size changes, each just short of the limit
         name.error = None
         engine.export_frame()
-        clock.now += _REFUSED_NAME_FREE_S * 0.99
-        engine.export_frame()
+        _cook_for(engine, clock, _REFUSED_NAME_FREE_S - 0.125)
         name.error = SenderConflictError(_OTHER_PROCESS)
         engine.export_frame()
 
@@ -187,15 +194,46 @@ def test_the_engine_opens_when_the_name_stays_free(monkeypatch: pytest.MonkeyPat
 
     name.error = None
     assert engine.export_frame() is False
-    clock.now += _REFUSED_NAME_FREE_S
+    _cook_for(engine, clock, _REFUSED_NAME_FREE_S - 0.125)
     assert name.opens == 1
-    assert engine.export_frame() is False, "The cook that opens the Exporter publishes nothing."
+    _cook_for(engine, clock, 0.125)  # the cook that opens the Exporter publishes nothing
     assert name.opens == 2
     assert engine.export_frame() is True
 
     kinds = [kind for kind, _ in host.status_calls]
     assert "clear" in kinds[len(kinds) - kinds[::-1].index("error") :], "The error status must be cleared."
     assert any("Initialization complete" in line for line in log)
+
+
+def test_a_stall_of_the_cooks_does_not_count_as_free_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The holder drags its size: the name is free at the cook before the stall and at the one after."""
+    name = _Name(monkeypatch, SenderConflictError(_OTHER_PROCESS))
+    clock = _Clock()
+    engine, _host = _engine([], clock)
+    engine.export_frame()
+
+    name.error = None
+    engine.export_frame()
+    clock.now += 60.0
+    engine.export_frame()
+
+    assert name.opens == 1
+
+
+def test_cooks_that_are_always_slow_still_get_the_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    name = _Name(monkeypatch, SenderConflictError(_OTHER_PROCESS))
+    clock = _Clock()
+    engine, _host = _engine([], clock)
+    engine.export_frame()
+
+    name.error = None
+    engine.export_frame()
+    for _ in range(int(_REFUSED_NAME_FREE_S / _REFUSED_NAME_MAX_STEP_S)):
+        assert name.opens == 1
+        clock.now += 5.0
+        engine.export_frame()
+
+    assert name.opens == 2
 
 
 def test_cleanup_ends_the_refused_state(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -236,6 +274,45 @@ def test_a_name_that_may_not_be_opened_is_not_free(
     assert "Traceback" not in capsys.readouterr().err
 
 
+def test_a_start_on_a_name_that_may_not_be_opened_is_refused(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Not refused before: the first open itself gets the access error."""
+    name = _Name(monkeypatch, PermissionError("access denied"))
+    clock = _Clock()
+    log: list[str] = []
+    engine, host = _engine(log, clock)
+
+    for _ in range(5):
+        assert engine.export_frame() is False
+
+    message = f"Initialization failed: SharedMemory {engine.shm_name!r} cannot be opened: access denied"
+    assert name.opens == 1
+    assert _failure_lines(log) == [message]
+    assert host.status_calls[-1] == ("error", message)
+    assert "Traceback" not in capsys.readouterr().err
+
+    name.error = None
+    engine.export_frame()
+    _cook_for(engine, clock, _REFUSED_NAME_FREE_S)
+    assert name.opens == 2
+    assert engine.export_frame() is True
+
+
+def test_an_access_error_that_is_not_about_the_name_keeps_its_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _Name(monkeypatch, PermissionError("a DLL that may not be loaded"))
+    monkeypatch.setattr("TDSender.sender_conflict", lambda _shm_name: None)
+    log: list[str] = []
+    engine, _host = _engine(log)
+
+    engine.export_frame()
+
+    assert _failure_lines(log) == ["Initialization failed: a DLL that may not be loaded"]
+    assert "Traceback" in capsys.readouterr().err
+
+
 def test_another_failure_ends_the_refused_state(monkeypatch: pytest.MonkeyPatch) -> None:
     """The name was free, the open failed for a different reason: a later conflict is a new one."""
     name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
@@ -246,8 +323,7 @@ def test_another_failure_ends_the_refused_state(monkeypatch: pytest.MonkeyPatch)
 
     name.error = RuntimeError("segment too small")
     engine.export_frame()
-    clock.now += _REFUSED_NAME_FREE_S
-    engine.export_frame()
+    _cook_for(engine, clock, _REFUSED_NAME_FREE_S)
     name.error = SenderConflictError(_IN_PROCESS)
     engine.export_frame()
 

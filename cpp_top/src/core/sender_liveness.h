@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -37,6 +38,10 @@ inline uint32_t running_sender_pid(const uint8_t* buf, size_t mapped_size) noexc
 // for it. The .tox Sender has the same rule (td_exporter/TDSender.py, _REFUSED_NAME_FREE_S).
 constexpr int64_t kRefusedNameFreeMs = 1000;
 
+// The most that one check adds to the free time. The name is only seen at each cook: after a
+// stall of the cooks, a holder that changes its size again and again can be in the next gap.
+constexpr int64_t kRefusedNameMaxStepMs = 250;
+
 // A sender that found its name held by a live sender (a "refused sender", CONTEXT.md).
 // Call may_take() once per cook while the sender has no segment.
 class RefusedName {
@@ -54,10 +59,13 @@ public:
         }
         if (!free_seen_) {
             free_seen_ = true;
-            free_since_ms_ = now_ms;
+            free_ms_ = 0;
+            last_check_ms_ = now_ms;
             return false;
         }
-        if (now_ms - free_since_ms_ < kRefusedNameFreeMs) {
+        free_ms_ += std::min(now_ms - last_check_ms_, kRefusedNameMaxStepMs);
+        last_check_ms_ = now_ms;
+        if (free_ms_ < kRefusedNameFreeMs) {
             return false;
         }
         reset();
@@ -75,7 +83,8 @@ public:
 private:
     bool refused_ = false;
     bool free_seen_ = false;
-    int64_t free_since_ms_ = 0;
+    int64_t free_ms_ = 0;
+    int64_t last_check_ms_ = 0;
 };
 
 } // namespace cudalink::core

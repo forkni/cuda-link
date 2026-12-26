@@ -90,6 +90,9 @@ _HOLD_RESTART_AFTER = 3
 # open again at a size change, which leaves its name free for about 100 ms. The C++ Out TOP has
 # the same rule (cpp_top/src/core/sender_liveness.h, kRefusedNameFreeMs).
 _REFUSED_NAME_FREE_S = 1.0
+# The most that one check adds to that time. The name is only seen at each cook: after a stall
+# of the cooks, a holder that changes its size again and again can be in the next gap.
+_REFUSED_NAME_MAX_STEP_S = 0.25
 # sys.modules key of the store for source blocks that must never be freed. Not a module
 # global: TD drops those when it recompiles this DAT.
 _KEPT_SOURCES_KEY = "_cudalink_kept_sources"
@@ -233,7 +236,8 @@ class TDSenderEngine:
         self._error_shown: bool = False  # an init or reopen error is the engine status; cleared on recovery
         # The sender-conflict message already in the log; not "" while this Sender is refused.
         self._conflict_logged: str = ""
-        self._name_free_since: float | None = None  # refused: when the name was first seen free
+        self._name_free_s: float = 0.0  # refused: how long the checks saw the name free
+        self._name_free_checked: float | None = None  # refused: the last check, if it saw the name free
         self._f16_convert_to: str | None = None  # float32 target while the source is float16
         self._warned_dtype_size: bool = False  # one-shot: unresolvable bytes-per-pixel
         self._export_buffer: object = None
@@ -733,7 +737,7 @@ class TDSenderEngine:
 
             self._initialized = True
             self._conflict_logged = ""
-            self._name_free_since = None
+            self._name_free_checked = None
             self._clear_error_status()
             self._barrier.arm_settle_countdown()
             self._log("Initialization complete — ready for zero-copy GPU transfer", force=True)
@@ -743,8 +747,14 @@ class TDSenderEngine:
             self._refuse(str(e))
             return False
         except (OSError, RuntimeError, ValueError) as e:
+            if isinstance(e, PermissionError):
+                # The segment of a sender that this process may not open is a held name too.
+                conflict = self._name_conflict()
+                if conflict is not None:
+                    self._refuse(conflict)
+                    return False
             self._conflict_logged = ""  # not refused now: the name was ours to take
-            self._name_free_since = None
+            self._name_free_checked = None
             self._log(f"Initialization failed: {e}", force=True)
             self._show_error_status(f"Initialization failed: {e}")
             traceback.print_exc()
@@ -762,12 +772,21 @@ class TDSenderEngine:
         export_frame() asks again on each cook until the name is free, so the log gets one
         line for each different message and no traceback.
         """
-        self._name_free_since = None
+        self._name_free_checked = None
         message = f"Initialization failed: {conflict}"
         if message != self._conflict_logged:
             self._log(message, force=True)
             self._conflict_logged = message
         self._show_error_status(message)
+
+    def _name_conflict(self) -> str | None:
+        """Why this Sender may not take its name now; None when the name is free. Does not raise."""
+        try:
+            return sender_conflict(self.shm_name)
+        except (OSError, ValueError) as e:
+            # The segment exists, but this process may not open it (its sender runs as
+            # administrator, for example). Not free, and it must not raise into the cook.
+            return f"SharedMemory {self.shm_name!r} cannot be opened: {e}"
 
     def _refused_name_is_free(self) -> bool:
         """True when the name of this refused Sender was free for _REFUSED_NAME_FREE_S.
@@ -775,19 +794,17 @@ class TDSenderEngine:
         A sender that closes and opens again at a size change keeps its name this way. The
         error status stays until the Exporter opens.
         """
-        try:
-            conflict = sender_conflict(self.shm_name)
-        except (OSError, ValueError) as e:
-            # The segment exists, but this process may not open it (its sender runs as
-            # administrator, for example). Not free, and it must not raise into the cook.
-            conflict = f"SharedMemory {self.shm_name!r} cannot be opened: {e}"
+        conflict = self._name_conflict()
         if conflict is not None:
             self._refuse(conflict)
             return False
         now = self._clock()
-        if self._name_free_since is None:
-            self._name_free_since = now
-        return now - self._name_free_since >= _REFUSED_NAME_FREE_S
+        if self._name_free_checked is None:
+            self._name_free_s = 0.0
+        else:
+            self._name_free_s += min(now - self._name_free_checked, _REFUSED_NAME_MAX_STEP_S)
+        self._name_free_checked = now
+        return self._name_free_s >= _REFUSED_NAME_FREE_S
 
     def export_frame(self, top_op: object = None) -> bool:
         """Export the ExportBuffer TOP texture via CUDA IPC.
@@ -1200,7 +1217,7 @@ class TDSenderEngine:
         self._warned_format = False
         self._error_shown = False  # the clear_status() below clears it
         self._conflict_logged = ""
-        self._name_free_since = None
+        self._name_free_checked = None
         self._f16_convert_to = None
 
         # Reset windowed-report state so the next activation starts with a fresh window.

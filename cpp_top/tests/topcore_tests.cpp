@@ -673,6 +673,9 @@ void test_refused_name() {
     CHECK(!r.may_take(true, 0));
     CHECK(r.refused());
     CHECK(!r.may_take(false, 10'000)); // the free time starts at the first free cook
+    for (int64_t ms = 100; ms < kRefusedNameFreeMs; ms += 100) {
+        CHECK(!r.may_take(false, 10'000 + ms));
+    }
     CHECK(!r.may_take(false, 10'000 + kRefusedNameFreeMs - 1));
     CHECK(r.may_take(false, 10'000 + kRefusedNameFreeMs));
     CHECK(!r.refused());
@@ -684,9 +687,27 @@ void test_refused_name() {
     CHECK(!gap.may_take(false, 100));
     CHECK(!gap.may_take(false, 200));
     CHECK(!gap.may_take(true, 216));
-    CHECK(!gap.may_take(false, 1'200));
-    CHECK(!gap.may_take(false, 2'199));
+    for (int64_t ms = 1'200; ms < 2'200; ms += 200) {
+        CHECK(!gap.may_take(false, ms));
+    }
     CHECK(gap.may_take(false, 2'200));
+
+    // The cooks stall: the time that nobody checked counts as one step only.
+    RefusedName stalled;
+    CHECK(!stalled.may_take(true, 0));
+    CHECK(!stalled.may_take(false, 100));
+    CHECK(!stalled.may_take(false, 60'000));
+    CHECK(!stalled.may_take(true, 60'016)); // it was a gap of a holder that still runs
+    CHECK(stalled.refused());
+
+    // Cooks that are always slow still get the name, after a few free checks.
+    RefusedName slow;
+    CHECK(!slow.may_take(true, 0));
+    int64_t checks = 0;
+    while (!slow.may_take(false, 5'000 * (checks + 1)) && checks < 100) {
+        ++checks;
+    }
+    CHECK(checks == kRefusedNameFreeMs / kRefusedNameMaxStepMs);
 
     // A new name or an Active toggle ends the refused state.
     RefusedName toggled;
