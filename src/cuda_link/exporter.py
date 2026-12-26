@@ -415,9 +415,35 @@ class Exporter:
         try:
             exp._initialize()
         except Exception:
-            exp._do_cleanup(cuda_valid=False)
+            exp._free_failed_open()
             raise
         return exp
+
+    def _free_failed_open(self) -> None:
+        """Release what an _initialize() that raised had already made.
+
+        The .tox Sender opens the new size while its old ring is still allocated, so the GPU
+        memory can end between two slots. The caller tries again: slots left behind here would
+        take the room that the next try needs.
+        """
+        published = self._initialized  # it raised after the handles were written
+        ring = _RetiredRing(self._spec.shm_name, self._cuda, self.dev_ptrs, self.ipc_events)
+        self._do_cleanup(cuda_valid=False)  # not the GPU objects: a failed call latches its error
+        if self.ipc_stream is None:
+            return  # nothing is made before the stream
+        if published:
+            time.sleep(_IPC_CLOSE_GRACE_S)
+        ring.free()
+        if self.source_sync_event:
+            with contextlib.suppress(RuntimeError, OSError):
+                self._cuda.destroy_event(self.source_sync_event)
+            self.source_sync_event = None
+        with contextlib.suppress(RuntimeError, OSError):
+            self._cuda.destroy_stream(self.ipc_stream)
+        self.ipc_stream = None
+        # As in close(): left latched, the error makes the first export() of the next Exporter fail.
+        with contextlib.suppress(OSError, RuntimeError, AttributeError):
+            self._cuda.clear_last_error()
 
     # ------------------------------------------------------------------
     # Initialization (called only from open())

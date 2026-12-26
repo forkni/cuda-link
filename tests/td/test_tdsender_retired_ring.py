@@ -158,6 +158,34 @@ def test_a_size_change_inside_the_grace_period_keeps_the_live_stream(clock: _Tim
     engine.cleanup()
 
 
+def test_a_size_change_with_no_room_for_two_rings_starts_after_the_old_one(
+    clock: _Time, cuda: FakeCUDAAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The new size does not fit beside the old ring. It must fit when the old ring is freed."""
+    malloc = cuda.malloc
+
+    def _full_gpu(size: int) -> c_void_p:
+        if len(cuda.allocations) >= 2 * _SLOTS - 1:
+            raise RuntimeError("cudaMalloc failed: out of memory")
+        return malloc(size)
+
+    monkeypatch.setattr(cuda, "malloc", _full_gpu)
+    top = _top()
+    engine = _streaming(top)
+
+    _resize(top, 128)
+    assert engine.export_frame() is False
+    assert len(cuda.allocations) == _SLOTS, "only the old ring is left"
+
+    clock.now += _GRACE
+    assert engine.export_frame() is False  # opens the Exporter
+    assert engine.export_frame() is True
+    assert engine._current_spec.width == 128
+    assert len(cuda.allocations) == _SLOTS
+    assert clock.sleeps == 0
+    engine.cleanup()
+
+
 def test_a_new_start_waits_for_the_old_ring(clock: _Time, cuda: FakeCUDAAdapter) -> None:
     """Active Off and On: the engine opens nothing until the ring of the last session is freed."""
     engine = _streaming(_top())
@@ -224,11 +252,19 @@ def _rename(ext: CUDAIPCExtension) -> None:
     ext.on_par_change("Ipcmemname", _name(), ext.shm_name)
 
 
+def _change_device(ext: CUDAIPCExtension) -> None:
+    ext.on_par_change("Cudadevice", 1, 0)
+
+
 def _to_receiver(ext: CUDAIPCExtension) -> None:
     ext.switch_mode("Receiver")
 
 
-@pytest.mark.parametrize("change", [_deactivate, _rename, _to_receiver], ids=["active-off", "rename", "mode"])
+@pytest.mark.parametrize(
+    "change",
+    [_deactivate, _rename, _change_device, _to_receiver],
+    ids=["active-off", "rename", "device", "mode"],
+)
 def test_a_parameter_change_does_not_wait(clock: _Time, cuda: FakeCUDAAdapter, change) -> None:  # noqa: ANN001
     ext = _streaming_ext(_top())
 

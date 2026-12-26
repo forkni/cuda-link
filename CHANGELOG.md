@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A closing Python sender destroys its IPC events only after the 100 ms.** `Exporter.close()`
   destroyed them before the wait that lets receivers close their handles, so a receiver could
   still use an event that no longer existed. CUDA leaves the result of that undefined.
+- **A Python sender that cannot open no longer keeps GPU memory.** When the GPU memory ended
+  between two slots, `Exporter.open()` raised but kept the slots before until the process ended.
+  Now it frees them. A `.tox` Sender whose new size does not fit beside the old one shows an error
+  for about 100 ms, and starts when the old buffers are freed.
 - **The Info CHOP channels `frames` and `write_idx` stay exact after 2^24 frames.** Both TOPs
   showed them as a plain float32 cast, which is exact only below 2^24. Above it the value
   changed only at each 2nd, 4th, 8th... frame, so a receiver that finds new frames by a change

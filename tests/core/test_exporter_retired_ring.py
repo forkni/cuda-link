@@ -164,6 +164,71 @@ def test_the_name_is_free_while_its_old_ring_waits(clock: _Time, order: list[str
     second.close()
 
 
+class _FailingCuda(_Cuda):
+    """Fails at one call, latches its error as CUDA does, and logs what is destroyed."""
+
+    def __init__(self, order: list[str], fail_at: str) -> None:
+        super().__init__(order)
+        self._fail_at = fail_at
+
+    def _fail(self, call: str) -> None:
+        if call == self._fail_at:
+            self._sticky_error = 2
+            raise RuntimeError(f"{call} failed")
+
+    def malloc(self, size: int) -> object:
+        if len(self.allocations) == _SLOTS - 1:
+            self._fail("last malloc")
+        return super().malloc(size)
+
+    def get_runtime_version(self) -> int:
+        self._order.append("published")
+        return super().get_runtime_version()
+
+    def stream_synchronize(self, stream: object) -> None:
+        self._fail("graph warm-up")
+        super().stream_synchronize(stream)
+
+    def destroy_stream(self, stream: object) -> None:
+        self._order.append("stream")
+        super().destroy_stream(stream)
+
+
+def _open_with_graphs(cuda: FakeCUDAAdapter) -> Exporter:
+    spec = FrameSpec(
+        shm_name=f"test_retired_{uuid.uuid4().hex[:8]}",
+        height=4,
+        width=4,
+        channels=4,
+        dtype="uint8",
+        num_slots=_SLOTS,
+    )
+    return Exporter.open(spec, policy=ExportPolicy(use_graphs=True, barrier_enabled=False), cuda=cuda)
+
+
+def test_an_open_without_gpu_memory_for_all_slots_leaves_nothing(clock: _Time, order: list[str]) -> None:
+    """The caller tries again: a slot left behind would take the room that the next try needs."""
+    cuda = _FailingCuda(order, "last malloc")
+
+    with pytest.raises(RuntimeError, match="last malloc failed"):
+        _open(cuda)
+
+    assert cuda.allocations == {}
+    # No consumer saw a handle, so there is no wait. Each slot before the last one has an event.
+    assert order == ["event"] * (_SLOTS - 1) + ["free"] * (_SLOTS - 1) + ["stream"]
+    assert cuda.peek_last_error() == 0, "The next Exporter on this thread would fail its first export."
+
+
+def test_an_open_that_fails_after_it_published_gives_the_consumers_their_time(clock: _Time, order: list[str]) -> None:
+    cuda = _FailingCuda(order, "graph warm-up")
+
+    with pytest.raises(RuntimeError, match="graph warm-up failed"):
+        _open_with_graphs(cuda)
+
+    assert cuda.allocations == {}
+    assert order == ["published", f"sleep {_GRACE:.3f}"] + ["event"] * _SLOTS + ["free"] * _SLOTS + ["stream"]
+
+
 def test_a_dead_cuda_context_leaves_no_ring(clock: _Time, order: list[str]) -> None:
     """Nothing can be freed then, so nobody may wait for it."""
     cuda = _Cuda(order)
