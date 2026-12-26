@@ -24,7 +24,7 @@ import cuda_link._doorbell as db
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link._importer_port import ImportOutcome, ImportPolicy, ImportSpec
 from cuda_link.cuda_runtime_types import ProtocolError
-from cuda_link.importer import Importer
+from cuda_link.importer import Importer, _NumpyBackend
 from cuda_link.shm_protocol import (
     FORMAT_KIND_UNSIGNED,
     Metadata,
@@ -197,7 +197,8 @@ def _crash_logs(caplog: pytest.LogCaptureFixture) -> int:
     return sum(_CRASH_LOG in record.getMessage() for record in caplog.records)
 
 
-def test_the_end_of_a_real_process_is_a_shutdown(segment: _Segment) -> None:
+def test_the_end_of_a_real_process_is_a_shutdown(segment: _Segment, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(db, "_PROCESS_POLL_S", 0.0)
     with _child() as sender:
         segment.start(sender.pid)
         with _importer(segment) as importer:
@@ -348,6 +349,42 @@ def test_what_happens_during_the_wait_is_not_a_crash(
         monkeypatch.setattr(importer._cuda, "query_event", lambda event: True)
         assert _outcome(importer) is outcome
         assert _crash_logs(caplog) == 0
+
+
+def test_a_frame_that_cannot_be_delivered_does_not_hide_the_crash(
+    segment: _Segment,
+    processes: FakeProcesses,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each call reads the same frame again, so no call is a NO_FRAME read of the segment."""
+
+    def fail(*args: object) -> None:
+        raise RuntimeError("cannot read the frame")
+
+    segment.start(_FIRST)
+    with _importer(segment) as importer:
+        with monkeypatch.context() as broken:
+            broken.setattr(_NumpyBackend, "materialize", fail)
+            segment.publish(1)
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="cannot read the frame"):
+                    _outcome(importer)
+
+            processes.dead.add(_FIRST)
+            processes.at_exit = lambda: segment.publish(2)  # a last frame gets its own try
+            with pytest.raises(RuntimeError, match="cannot read the frame"):
+                _outcome(importer)
+            assert _crash_logs(caplog) == 0
+            assert _outcome(importer) is ImportOutcome.SHUTDOWN
+            assert _crash_logs(caplog) == 1
+
+        # Frame 2 of the next sender is a new frame.
+        processes.at_exit = lambda: None
+        segment.start(_SECOND)
+        segment.publish(2)
+        importer.request_immediate_reconnect()
+        assert _outcome(importer) is ImportOutcome.NEW_FRAME
 
 
 def test_open_refuses_a_segment_of_a_dead_sender(segment: _Segment, processes: FakeProcesses) -> None:

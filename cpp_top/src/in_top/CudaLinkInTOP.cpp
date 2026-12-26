@@ -278,6 +278,7 @@ void CudaLinkInTOP::teardown() {
     myProducerWatch = {};
     myLastVersion = 0;
     myLastWriteIdx = 0;
+    myTriedWriteIdx = 0;
     myPublishCadence = {};
     myLayout = SHMLayout(0);
     myShmMappedSize = 0;
@@ -680,11 +681,16 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
             }
         }
 
-        if (result.state == SlotState::NoFrame && myProducerWatch.exited()) {
+        // No frame, or the one that an earlier cook could not show.
+        const auto nothingNew = [this](const AcquireResult& r) {
+            return r.state == SlotState::NoFrame ||
+                   (r.state == SlotState::NewFrame && r.write_idx == myTriedWriteIdx);
+        };
+        if (nothingNew(result) && myProducerWatch.exited()) {
             // The producer may have written between the read above and its exit (a frame, the
             // shutdown flag), or a new producer may have started. Read once more.
             result = acquire_slot(myShmView, myLayout, myLastWriteIdx, myLastVersion);
-            if (result.state == SlotState::NoFrame) {
+            if (nothingNew(result)) {
                 onProducerCrash();
                 return;
             }
@@ -722,6 +728,7 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
                 // would cause acquire_slot() to silently report NO_FRAME and miss a
                 // real frame.
                 myLastWriteIdx = 0;
+                myTriedWriteIdx = 0;
                 break; // fall through to handle-opening below
             case SlotState::NewFrame:
                 if (myDebugLog.enabled()) {
@@ -746,6 +753,8 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
             // next NEW_FRAME classification (mirrors _refresh_on_version_change).
             return;
         }
+
+        myTriedWriteIdx = result.write_idx;
 
         // Defensive bound check: result.slot is derived from wire-sourced write_idx and
         // num_slots (both untrusted -- see validateNumSlots()); a malformed or malicious

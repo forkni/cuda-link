@@ -1271,6 +1271,9 @@ class Importer:
         # write_idx whose wait already timed out in full; while it is still the pending
         # frame, later calls only re-check the event once instead of blocking again
         self._timed_out_write_idx: int | None = None
+        # write_idx of the frame that could not be delivered because of an error; each later
+        # call tries it again
+        self._failed_write_idx: int | None = None
         # True once an event-open connect failure was logged at WARNING this streak
         self._event_open_warned = False
         self.frame_count = 0
@@ -1768,6 +1771,12 @@ class Importer:
             self._conn.ipc_version,
         )
 
+    def _nothing_new(self, result: AcquireResult) -> bool:
+        """True for no frame, and for the frame that already could not be delivered."""
+        return result.state is SlotState.NO_FRAME or (
+            result.state is SlotState.NEW_FRAME and result.write_idx == self._failed_write_idx
+        )
+
     def _sender_exited(self) -> bool:
         """True when the watched process of the sender has ended."""
         watch = self._conn.sender_watch
@@ -1780,7 +1789,9 @@ class Importer:
 
     def _end_session(self) -> ImportOutcome:
         """Release the connection of a sender that is gone. Wait for the next one, or close."""
-        self._timed_out_write_idx = None  # the next session counts write_idx from scratch
+        # The next session counts write_idx from scratch.
+        self._timed_out_write_idx = None
+        self._failed_write_idx = None
         if self._policy.reconnect_enabled:
             self._partial_cleanup_for_reconnect()
         else:
@@ -1796,7 +1807,7 @@ class Importer:
         """
         try:
             result = self._acquire_slot()
-            sender_exited = result.state is SlotState.NO_FRAME and self._sender_exited()
+            sender_exited = self._nothing_new(result) and self._sender_exited()
             if sender_exited:
                 # The sender may have written between the read above and its exit (a frame,
                 # the shutdown flag), or a new sender may have started. Read once more.
@@ -1805,7 +1816,7 @@ class Importer:
             logger.debug("SHM buffer inaccessible: %s", e)
             return None, ImportOutcome.NO_FRAME
 
-        if sender_exited and result.state is SlotState.NO_FRAME:
+        if sender_exited and self._nothing_new(result):
             return None, self._on_sender_crash()
 
         if result.state is SlotState.SHUTDOWN:
@@ -2011,6 +2022,7 @@ class Importer:
             frame = backend.materialize(conn, read_slot)
 
             self._timed_out_write_idx = None
+            self._failed_write_idx = None
             self.frame_count += 1
             if debug:
                 frame_time = (time.perf_counter() - frame_start) * 1_000_000
@@ -2020,6 +2032,7 @@ class Importer:
             return ImportResult(outcome=ImportOutcome.NEW_FRAME, frame=frame)
         except Exception:
             # The frame was never delivered: un-consume it so the next call re-evaluates.
+            self._failed_write_idx = self._last_write_idx
             self._last_write_idx = self._prev_write_idx
             raise
         finally:
@@ -2279,6 +2292,7 @@ class Importer:
             # the old session would make its first frame read as already consumed.
             self._last_write_idx = 0
             self._timed_out_write_idx = None
+            self._failed_write_idx = None
 
             self._apply_format_change(new_fmt)
             # A1: a genuine SHM read makes geometry authoritative, so _try_acquire() stops

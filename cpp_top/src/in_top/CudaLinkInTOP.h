@@ -157,6 +157,9 @@ private:
     cudalink::core::SHMLayout myLayout{0};
     uint64_t myLastVersion = 0;
     uint32_t myLastWriteIdx = 0;
+    // The frame that a cook tried last. While it is newer than myLastWriteIdx, that cook could
+    // not show it (an error or a warning says why), and each cook tries it again.
+    uint32_t myTriedWriteIdx = 0;
     bool myHandlesOpen = false;
 
     // Per-slot IPC resources, sized to myLayout.num_slots() once handles are open.

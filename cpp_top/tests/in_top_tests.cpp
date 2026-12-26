@@ -2,7 +2,8 @@
 //
 // The "sender" is a child process that only waits, and this test writes the segment in its
 // name. So a test can end the sender at any point, and hold the segment open afterwards as a
-// second receiver does. The IPC handles in the segment are zeros: no frame is ever copied.
+// second receiver does. The IPC handles in the segment are zeros, except in the one test whose
+// child allocates the slots. No frame is ever copied: FakeOutput gives no array.
 //
 // Needs a CUDA device with IPC events: ctest marks the test skipped (exit 77) without one.
 
@@ -22,14 +23,18 @@ using namespace td_fakes;
 namespace {
 
 const char* const kIdle = "--idle"; // the child: wait until the parent ends it
+const char* const kSend = "--send"; // the child: start on the segment of this name, then wait
+
+// The parent ends the child; the limit is for a parent that died.
+constexpr DWORD kChildLimitMs = 60000;
 
 // A process that stands for the sender.
 class Sender {
 public:
-    Sender() {
+    explicit Sender(const std::string& arguments = kIdle) {
         char exe[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        std::string command = "\"" + std::string(exe) + "\" " + kIdle;
+        std::string command = "\"" + std::string(exe) + "\" " + arguments;
         STARTUPINFOA startup{};
         startup.cb = sizeof(startup);
         CHECK(CreateProcessA(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
@@ -54,6 +59,22 @@ private:
     PROCESS_INFORMATION myInfo{};
 };
 
+// A sender starts on the segment, as CudaLinkOutTOP::reallocate() does. Its handles must be
+// there already.
+void start_session(uint8_t* view, const SHMLayout& layout, uint32_t pid) {
+    cudalink::core::write_init_header(view, layout, layout.num_slots(), pid);
+    cudalink::core::Metadata metadata;
+    metadata.width = kWidth;
+    metadata.height = kHeight;
+    metadata.num_comps = 4;
+    metadata.format_kind = cudalink::core::FORMAT_KIND_UNSIGNED;
+    metadata.bits_per_comp = 8;
+    metadata.data_size = kWidth * kHeight * 4;
+    metadata.pack_into(view, layout);
+    cudalink::core::clear_shutdown(view, layout);
+    cudalink::core::commit_version(view, layout, cudalink::core::read_version(view) + 1);
+}
+
 // The segment. This test holds it open, so it outlives each sender.
 class Segment {
 public:
@@ -69,24 +90,18 @@ public:
     Segment(const Segment&) = delete;
     Segment& operator=(const Segment&) = delete;
 
-    // A sender starts on the segment, as CudaLinkOutTOP::reallocate() does.
-    void start(uint32_t pid) const {
-        cudalink::core::write_init_header(view, layout, layout.num_slots(), pid);
-        cudalink::core::Metadata metadata;
-        metadata.width = kWidth;
-        metadata.height = kHeight;
-        metadata.num_comps = 4;
-        metadata.format_kind = cudalink::core::FORMAT_KIND_UNSIGNED;
-        metadata.bits_per_comp = 8;
-        metadata.data_size = kWidth * kHeight * 4;
-        metadata.pack_into(view, layout);
-        cudalink::core::clear_shutdown(view, layout);
-        cudalink::core::commit_version(view, layout, cudalink::core::read_version(view) + 1);
+    void start(uint32_t pid) const { start_session(view, layout, pid); }
+
+    // True when a sender has started on the segment. Waits for it, at most 20 s.
+    bool wait_for_start() const {
+        for (int i = 0; i < 2000 && cudalink::core::read_version(view) == 0; ++i) {
+            Sleep(10);
+        }
+        return cudalink::core::read_version(view) != 0;
     }
 
-    void announce_frame() const {
-        const uint32_t one = 1;
-        std::memcpy(view + cudalink::core::WRITE_IDX_OFFSET, &one, sizeof(one));
+    void announce_frame(uint32_t write_idx = 1) const {
+        std::memcpy(view + cudalink::core::WRITE_IDX_OFFSET, &write_idx, sizeof(write_idx));
     }
 
     SHMLayout layout{2};
@@ -221,6 +236,26 @@ void test_a_restarted_sender_is_the_one_that_counts() {
     CHECK(contains(node.last_error(), kCrash));
 }
 
+void test_a_frame_that_cannot_be_shown() {
+    const std::string name = begin("not_shown");
+    const Segment segment(name);
+    const Sender sender(std::string(kSend) + " " + name);
+    CHECK(segment.wait_for_start());
+    Node node(name);
+    segment.announce_frame(1);
+    // The frame stays pending, so no cook is a no-frame cook.
+    const char* const kNoArray = "createCUDAArray failed";
+    CHECK(contains(node.cook(), kNoArray));
+    CHECK(contains(node.cook(), kNoArray));
+
+    segment.announce_frame(2); // a last frame gets its own try
+    sender.end();
+    CHECK(contains(node.cook(), kNoArray));
+    CHECK(node.cook().empty());
+    CHECK(node.status() == kExited);
+    CHECK(contains(node.last_error(), kCrash));
+}
+
 void test_a_sender_that_cannot_be_watched() {
     const std::string name = begin("no_watch");
     const Segment segment(name);
@@ -236,12 +271,42 @@ void test_a_sender_that_cannot_be_watched() {
     }
 }
 
+// The child with real handles: allocates the slots and starts on the segment.
+int send(const char* name) {
+    const SHMLayout layout(2);
+    HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
+    auto* view = static_cast<uint8_t*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0));
+    if (view == nullptr) {
+        return 1;
+    }
+    for (uint32_t slot = 0; slot < layout.num_slots(); ++slot) {
+        void* memory = nullptr;
+        cudaEvent_t event = nullptr;
+        cudaIpcMemHandle_t memoryHandle{};
+        cudaIpcEventHandle_t eventHandle{};
+        if (cudaMalloc(&memory, kWidth * kHeight * 4) != cudaSuccess ||
+            cudaEventCreateWithFlags(&event, cudaEventDisableTiming | cudaEventInterprocess) != cudaSuccess ||
+            cudaIpcGetMemHandle(&memoryHandle, memory) != cudaSuccess ||
+            cudaIpcGetEventHandle(&eventHandle, event) != cudaSuccess) {
+            return 1;
+        }
+        cudalink::core::write_slot_handle(view, layout, slot, reinterpret_cast<const uint8_t*>(&memoryHandle),
+                                          reinterpret_cast<const uint8_t*>(&eventHandle));
+    }
+    start_session(view, layout, GetCurrentProcessId());
+    Sleep(kChildLimitMs);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], kIdle) == 0) {
-        Sleep(60000); // the parent ends this process; the limit is for a parent that died
+        Sleep(kChildLimitMs);
         return 0;
+    }
+    if (argc > 2 && std::strcmp(argv[1], kSend) == 0) {
+        return send(argv[2]);
     }
     int devices = 0;
     int ipcEvents = 0;
@@ -254,6 +319,7 @@ int main(int argc, char** argv) {
     test_a_clean_close_is_not_a_crash();
     test_a_dead_sender_is_not_connected();
     test_a_restarted_sender_is_the_one_that_counts();
+    test_a_frame_that_cannot_be_shown();
     test_a_sender_that_cannot_be_watched();
     std::printf("in_top_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
