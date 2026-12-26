@@ -245,6 +245,12 @@ Not covered:
 - The check trusts the process id in the segment. A crashed sender whose id the system gave to a
   new process blocks the name until that process exits.
 
+**No input, no cook.** TouchDesigner does not cook an Out TOP while its input is disconnected. The
+node shows TouchDesigner's own error, "Not enough sources specified", and the code of the TOP does
+not run (TouchDesigner 2025.33550, 2026-12-26). So the status in the Info DAT stays as it was at the
+last cook, and a TOP that has started keeps its segment and its name. The code for a missing input
+("no input connected") runs only in `out_top_tests`, whose fakes cook the TOP in that state too.
+
 The code is `core/sender_liveness.h` (the segment rule and the 1 second rule) and
 `common/sender_names.h` (the process check and the names that this DLL holds).
 `cpp_top/tests/out_top_tests.cpp` runs the Out TOP class with fakes of the TouchDesigner interfaces
