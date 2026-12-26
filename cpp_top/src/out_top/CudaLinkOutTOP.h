@@ -18,7 +18,9 @@
 #include "../common/debug_log.h"
 #include "../common/gpu_timer.h"
 #include "../common/raii_handles.h"
+#include "../common/sender_names.h"
 #include "../core/ring_writer.h"
+#include "../core/sender_liveness.h"
 #include "../core/shm_layout.h"
 #include "pixel_format_map.h"
 
@@ -67,9 +69,16 @@ private:
     // (Re)allocates device buffers/events, exports their IPC handles, creates/re-creates
     // the named SHM mapping + doorbell, and writes the initial header + slot handles +
     // metadata. Called on first cook and whenever resolution/format/numslots changes.
-    // Returns false (myError set) on any allocation/export failure.
+    // Returns false (myError or myWarning set) on any allocation/export failure, and when
+    // another live sender holds the name.
     bool reallocate(uint32_t width, uint32_t height, const cudalink::out_top::WireFormat& fmt, int numSlots,
                     const char* name);
+
+    // True when this TOP, which has no segment yet, may take 'name' now. Else sets myError
+    // (a live sender holds the name) or myWarning (the name is free, but this refused
+    // sender waits until it was free for kRefusedNameFreeMs). Opens the segment read-only
+    // and writes nothing.
+    bool mayTakeName(const char* name);
 
     // Debug-gated diagnostics: neither the error/warning badges nor GPU% are enough to
     // diagnose a transient failure (see getErrorString/getWarningString for the sticky
@@ -103,6 +112,8 @@ private:
     void* myShmHandle = nullptr;      // HANDLE, void* to avoid <windows.h> in the header
     void* myDoorbellHandle = nullptr; // HANDLE
     uint8_t* myShmView = nullptr;
+    cudalink::common::SenderNameClaim myNameClaim; // held while myShmView is open
+    cudalink::core::RefusedName myRefusedName;
     cudalink::core::SHMLayout myLayout{0};
     uint64_t myVersion = 0;
     uint32_t myWriteIdx = 0;

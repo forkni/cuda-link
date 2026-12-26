@@ -28,7 +28,13 @@
 #include "pixel_codec.h"
 #include "ring_reader.h"
 #include "ring_writer.h"
+#include "sender_liveness.h"
 #include "shm_layout.h"
+
+#ifdef _WIN32
+#include "../src/common/sender_names.h"
+#undef near // a windows.h macro; test_pixel_codec_roundtrip has a local of this name
+#endif
 
 using namespace cudalink::core; // NOLINT(google-build-using-namespace)
 
@@ -622,6 +628,119 @@ void test_frame_wait_cadence() {
     CHECK(slow.period_s > 0.099 && slow.period_s < 0.101);
 }
 
+// --- Sender liveness (sender_liveness.h) -------------------------------------------------
+void test_running_sender_pid() {
+    g_ctx = "running_sender_pid";
+    const SHMLayout layout(3);
+    const Bytes live = cpp_ring(3, true);
+    CHECK(running_sender_pid(live.data(), live.size()) == kSenderPid);
+
+    Bytes closed = live;
+    set_shutdown(closed.data(), layout);
+    CHECK(running_sender_pid(closed.data(), closed.size()) == 0);
+
+    Bytes other = live;
+    other[MAGIC_OFFSET] ^= 0xFFU;
+    CHECK(running_sender_pid(other.data(), other.size()) == 0);
+
+    Bytes no_pid = live;
+    std::memset(no_pid.data() + SENDER_PID_OFFSET, 0, SENDER_PID_SIZE);
+    CHECK(running_sender_pid(no_pid.data(), no_pid.size()) == 0);
+
+    // num_slots is untrusted: 0, above the limit, and a value that would wrap the offset.
+    for (const uint32_t bad : {0U, MAX_SLOTS + 1U, 0xFFFFFFFFU}) {
+        Bytes slots = live;
+        std::memcpy(slots.data() + NUM_SLOTS_OFFSET, &bad, NUM_SLOTS_SIZE);
+        CHECK(running_sender_pid(slots.data(), slots.size()) == 0);
+    }
+
+    // Too short for the header, and too short for the shutdown flag.
+    CHECK(running_sender_pid(live.data(), SHM_HEADER_SIZE - 1) == 0);
+    CHECK(running_sender_pid(live.data(), layout.shutdown_offset()) == 0);
+    CHECK(running_sender_pid(live.data(), layout.shutdown_offset() + 1) == kSenderPid);
+    CHECK(running_sender_pid(nullptr, 4096) == 0);
+}
+
+void test_refused_name() {
+    g_ctx = "refused_name";
+    // Never refused: no delay.
+    RefusedName first;
+    CHECK(first.may_take(false, 5));
+    CHECK(!first.refused());
+
+    // Refused, then free for the whole time.
+    RefusedName r;
+    CHECK(!r.may_take(true, 0));
+    CHECK(r.refused());
+    CHECK(!r.may_take(false, 10'000)); // the free time starts at the first free cook
+    CHECK(!r.may_take(false, 10'000 + kRefusedNameFreeMs - 1));
+    CHECK(r.may_take(false, 10'000 + kRefusedNameFreeMs));
+    CHECK(!r.refused());
+    CHECK(r.may_take(false, 10'000 + kRefusedNameFreeMs + 1));
+
+    // The holder closes and opens again (a size change): the time starts over.
+    RefusedName gap;
+    CHECK(!gap.may_take(true, 0));
+    CHECK(!gap.may_take(false, 100));
+    CHECK(!gap.may_take(false, 200));
+    CHECK(!gap.may_take(true, 216));
+    CHECK(!gap.may_take(false, 1'200));
+    CHECK(!gap.may_take(false, 2'199));
+    CHECK(gap.may_take(false, 2'200));
+
+    // A new name or an Active toggle ends the refused state.
+    RefusedName toggled;
+    CHECK(!toggled.may_take(true, 0));
+    toggled.reset();
+    CHECK(toggled.may_take(false, 1));
+}
+
+#ifdef _WIN32
+void test_sender_names() {
+    g_ctx = "sender_names";
+    using cudalink::common::process_is_running;
+    using cudalink::common::SenderNameClaim;
+
+    CHECK(process_is_running(GetCurrentProcessId()));
+    CHECK(!process_is_running(0));
+    CHECK(!process_is_running(0xFFFFFFF0U)); // no process has this id
+    CHECK(process_is_running(4));            // System: exists, and may refuse the query
+
+    // A process that exited, while a handle keeps its id in use.
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    wchar_t cmd[] = L"cmd.exe /c exit 0";
+    const BOOL started =
+        CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CHECK(started);
+    if (started) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        CHECK(!process_is_running(pi.dwProcessId));
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    CHECK(!SenderNameClaim::is_held("a"));
+    {
+        SenderNameClaim one;
+        SenderNameClaim two;
+        CHECK(one.take("a"));
+        CHECK(SenderNameClaim::is_held("a"));
+        CHECK(!two.take("a")); // held by 'one'
+        two.release();         // an empty claim releases nothing
+        CHECK(SenderNameClaim::is_held("a"));
+        CHECK(two.take("b"));
+        CHECK(one.take("c")); // a new name gives up the old one
+        CHECK(!SenderNameClaim::is_held("a"));
+        CHECK(two.take("a"));
+        CHECK(!SenderNameClaim::is_held("b"));
+    }
+    CHECK(!SenderNameClaim::is_held("a"));
+    CHECK(!SenderNameClaim::is_held("c"));
+}
+#endif
+
 // --- Common page resolver (common_page.h) ------------------------------------------------
 // Expected sizes are the Phase 0 probe values TD itself returned (2026-11-18): the Out TOP's
 // suggested desc for a 1280x1280 input, and the In TOP's 127x127 placeholder base.
@@ -796,6 +915,11 @@ int main(int argc, char** argv) {
     test_frame_wait_slice();
     test_frame_wait_cadence();
     test_doorbell_event_name();
+    test_running_sender_pid();
+    test_refused_name();
+#ifdef _WIN32
+    test_sender_names();
+#endif
     test_common_resolve_size();
     test_half_float_bits();
     test_pixel_codec_roundtrip();

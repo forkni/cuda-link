@@ -41,6 +41,7 @@ constexpr uint32_t WRITE_IDX_SIZE = 4;
 constexpr uint32_t SENDER_PID_OFFSET = 20;
 constexpr uint32_t SENDER_PID_SIZE = 4;
 constexpr uint32_t SHM_HEADER_SIZE = 24; // magic + num_slots + version + write_idx + sender_pid
+constexpr uint32_t MAX_SLOTS = 10;       // ring size limit: num_slots outside 1..MAX_SLOTS is invalid
 
 constexpr uint32_t IPC_HANDLE_SIZE = 64;           // cudaIpc{Mem,Event}Handle_t are each 64 bytes
 constexpr uint32_t SLOT_META_OFFSET_IN_SLOT = 128; // after the two IPC handles
