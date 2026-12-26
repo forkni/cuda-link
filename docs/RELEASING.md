@@ -54,8 +54,9 @@ TouchDesigner asks to allow each new DLL once ("New Plugin Detected").
 
 ## 5. `master` and the tag
 
-- Bring `development` into `master` with a PR `release: cuda-link X.Y.Z`, or with the workflow in
-  [BRANCHING.md](BRANCHING.md#how-promotion-actually-runs). Wait for green CI on `master`.
+- Bring `development` into `master` with a PR `release: cuda-link X.Y.Z`, and wait for green CI on
+  `master`. Do not use the workflow of [BRANCHING.md](BRANCHING.md#how-promotion-actually-runs) for a
+  release: GitHub starts no CI for a push that a workflow makes with its own token.
 - Tag that commit: `git tag -a vX.Y.Z -m "Release vX.Y.Z"`, then `git push origin vX.Y.Z`. This runs
   `release.yml` again and creates the public GitHub Release.
 
