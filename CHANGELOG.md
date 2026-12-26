@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A second Sender that was refused on this name tried again on each cook and could take it, and the
   first one then stayed out. A refused `.tox` Sender or Out TOP now takes a name only after it was
   free for 1 second. A sender that was not refused starts at once, as before.
+- **An Out TOP with a latched fatal CUDA error tells its receivers that it stopped.** Before, it
+  published nothing more but its segment still named a live sender, so receivers waited for frames
+  that never came. It now sets the shutdown flag and gives its name back on the next cook, so a
+  new Out TOP can take the name while the broken one still exists.
 - **The Info CHOP channels `frames` and `write_idx` stay exact after 2^24 frames.** Both TOPs
   showed them as a plain float32 cast, which is exact only below 2^24. Above it the value
   changed only at each 2nd, 4th, 8th... frame, so a receiver that finds new frames by a change

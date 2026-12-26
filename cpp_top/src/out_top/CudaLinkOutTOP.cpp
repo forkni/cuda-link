@@ -64,6 +64,11 @@ int64_t steadyNowMs() {
         .count();
 }
 
+std::string inProcessConflict(const char* name) {
+    return std::string("SharedMemory '") + name +
+           "' already has a sender in this process; close it or use a different Ipcmemname";
+}
+
 // Why this TOP may not write to the mapped segment 'name': a live sender holds it. Empty when
 // the segment is free (its sender closed, crashed, or was not a v0.6 sender). The texts are
 // the ones of exporter.py's SenderConflictError. Only reads the segment. Call it only while
@@ -76,8 +81,7 @@ std::string segmentConflict(const char* name, const uint8_t* view) {
     }
     const uint32_t pid = cudalink::core::running_sender_pid(view, mbi.RegionSize);
     if (pid == GetCurrentProcessId()) {
-        return std::string("SharedMemory '") + name +
-               "' already has a sender in this process; close it or use a different Ipcmemname";
+        return inProcessConflict(name);
     }
     if (cudalink::common::process_is_running(pid)) {
         return std::string("SharedMemory '") + name + "' already has a running sender (process " +
@@ -89,8 +93,7 @@ std::string segmentConflict(const char* name, const uint8_t* view) {
 // segmentConflict() for a name whose segment is not open yet. Creates nothing.
 std::string nameConflict(const char* name) {
     if (cudalink::common::SenderNameClaim::is_held(name)) {
-        return std::string("SharedMemory '") + name +
-               "' already has a sender in this process; close it or use a different Ipcmemname";
+        return inProcessConflict(name);
     }
     HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, widen(name).c_str());
     if (!mapping) {
@@ -287,8 +290,9 @@ void CudaLinkOutTOP::checkParameterChanges(const TD::OP_Inputs* inputs) {
 // Teardown -- full stop (producer exit signal, then free everything)
 // ---------------------------------------------------------------------------
 
-void CudaLinkOutTOP::teardown() {
-    debugLog("teardown: begin (allocated=" + std::string(myAllocated ? "true" : "false") + ")");
+// Tells the receivers that this sender is gone, then gives the segment and the name back. No
+// CUDA calls, and the device buffers stay: the caller frees them after the grace period.
+void CudaLinkOutTOP::closeSegment() {
     if (myAllocated && myShmView) {
         // Signal producer exit before freeing anything it references: using an imported
         // IPC event after the exporter destroys the original is undefined behavior --
@@ -304,6 +308,28 @@ void CudaLinkOutTOP::teardown() {
         for (uint32_t slot = 0; slot < myLayout.num_slots(); ++slot) {
             std::memset(myShmView + myLayout.slot_offset(slot), 0, cudalink::core::SLOT_SIZE);
         }
+    }
+    // Unmapped before the name is free: the next sender of this process writes to the same
+    // segment, and a later teardown() of this TOP must not reach it.
+    if (myShmView) {
+        UnmapViewOfFile(myShmView);
+        myShmView = nullptr;
+    }
+    if (myShmHandle) {
+        CloseHandle(asHandle(myShmHandle));
+        myShmHandle = nullptr;
+    }
+    if (myDoorbellHandle) {
+        CloseHandle(asHandle(myDoorbellHandle));
+        myDoorbellHandle = nullptr;
+    }
+    myNameClaim.release();
+}
+
+void CudaLinkOutTOP::teardown() {
+    debugLog("teardown: begin (allocated=" + std::string(myAllocated ? "true" : "false") + ")");
+    closeSegment();
+    if (myAllocated) {
         // Grace period for the receiver to close its imported IPC handles before this
         // process frees the buffers/events they reference -- same 100ms safety margin
         // exporter.py::_do_cleanup uses for the identical UB class (CUDA IPC docs: using
@@ -336,20 +362,6 @@ void CudaLinkOutTOP::teardown() {
         }
     }
     mySlotDevPtrs.clear();
-
-    if (myShmView) {
-        UnmapViewOfFile(myShmView);
-        myShmView = nullptr;
-    }
-    if (myShmHandle) {
-        CloseHandle(asHandle(myShmHandle));
-        myShmHandle = nullptr;
-    }
-    if (myDoorbellHandle) {
-        CloseHandle(asHandle(myDoorbellHandle));
-        myDoorbellHandle = nullptr;
-    }
-    myNameClaim.release();
     myRefusedName.reset();
 
     myLayout = SHMLayout(0);
@@ -366,23 +378,27 @@ void CudaLinkOutTOP::teardown() {
 // format, or slot count.
 // ---------------------------------------------------------------------------
 
+void CudaLinkOutTOP::refuseName(const std::string& conflict) {
+    if (!myRefusedName.refused()) {
+        debugLog("refused: " + conflict);
+    }
+    myRefusedName.may_take(/*held=*/true, steadyNowMs());
+    myError = conflict;
+    myStatus = "Refused: name in use";
+}
+
 bool CudaLinkOutTOP::mayTakeName(const char* name) {
     const std::string conflict = nameConflict(name);
-    const bool wasRefused = myRefusedName.refused();
-    if (myRefusedName.may_take(!conflict.empty(), steadyNowMs())) {
+    if (!conflict.empty()) {
+        refuseName(conflict);
+        return false;
+    }
+    if (myRefusedName.may_take(/*held=*/false, steadyNowMs())) {
         return true;
     }
-    if (!conflict.empty()) {
-        if (!wasRefused) {
-            debugLog("refused: " + conflict);
-        }
-        myError = conflict;
-        myStatus = "Refused: name in use";
-    } else {
-        myWarning = std::string("'") + name + "' is free again; starting when it stays free for " +
-                    std::to_string(cudalink::core::kRefusedNameFreeMs) + " ms";
-        myStatus = "Waiting for the name";
-    }
+    myWarning = std::string("'") + name + "' is free again; starting when it stays free for " +
+                std::to_string(cudalink::core::kRefusedNameFreeMs) + " ms";
+    myStatus = "Waiting for the name";
     return false;
 }
 
@@ -506,11 +522,10 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
         // allocations above. Two that start in the same instant can still both pass.
         std::string conflict = preExisting ? segmentConflict(name, view) : std::string();
         if (conflict.empty() && !myNameClaim.take(name)) {
-            conflict = nameConflict(name);
+            conflict = inProcessConflict(name);
         }
         if (!conflict.empty()) {
-            myRefusedName.may_take(/*held=*/true, steadyNowMs());
-            myError = conflict;
+            refuseName(conflict);
             return false;
         }
     }
@@ -690,6 +705,9 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
             }
             myError = "fatal CUDA error latched: " + myFatalError +
                       " -- recreate this node or restart TouchDesigner to recover";
+            // This TOP publishes nothing more, so it must not keep the name from the node
+            // that replaces it. Does nothing after the first time.
+            closeSegment();
             return;
         }
         myError.clear();

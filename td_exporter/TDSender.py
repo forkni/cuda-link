@@ -743,6 +743,8 @@ class TDSenderEngine:
             self._refuse(str(e))
             return False
         except (OSError, RuntimeError, ValueError) as e:
+            self._conflict_logged = ""  # not refused now: the name was ours to take
+            self._name_free_since = None
             self._log(f"Initialization failed: {e}", force=True)
             self._show_error_status(f"Initialization failed: {e}")
             traceback.print_exc()
@@ -773,7 +775,12 @@ class TDSenderEngine:
         A sender that closes and opens again at a size change keeps its name this way. The
         error status stays until the Exporter opens.
         """
-        conflict = sender_conflict(self.shm_name)
+        try:
+            conflict = sender_conflict(self.shm_name)
+        except (OSError, ValueError) as e:
+            # The segment exists, but this process may not open it (its sender runs as
+            # administrator, for example). Not free, and it must not raise into the cook.
+            conflict = f"SharedMemory {self.shm_name!r} cannot be opened: {e}"
         if conflict is not None:
             self._refuse(conflict)
             return False

@@ -226,6 +226,10 @@ sender that closes and opens again at a size change, as the `.tox` Sender does. 
 not refused starts at once, also after a new `Ipcmemname` or an `Active` toggle. The `.tox`
 Sender has the same rule.
 
+A TOP with a latched fatal CUDA error publishes nothing until it is created again, so it gives its
+name back on the next cook. Its receivers see a sender that closed. A new Out TOP can take the name
+at once, while the broken TOP still exists.
+
 Not covered:
 
 - Two senders that start in the same instant can both take the name.
@@ -239,6 +243,8 @@ Not covered:
 
 The code is `core/sender_liveness.h` (the segment rule and the 1 second rule) and
 `common/sender_names.h` (the process check and the names that this DLL holds).
+`cpp_top/tests/out_top_tests.cpp` runs the Out TOP class with fakes of the TouchDesigner interfaces
+and with CUDA calls that fail on request. It runs in ctest when a GPU is present.
 
 ## In TOP parameters
 

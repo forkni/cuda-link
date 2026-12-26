@@ -65,6 +65,8 @@ class _Name:
 
         def _conflict(shm_name: str) -> str | None:
             self.asked.append(shm_name)
+            if isinstance(self.error, OSError):
+                raise self.error
             return str(self.error) if isinstance(self.error, SenderConflictError) else None
 
         monkeypatch.setattr(Exporter, "open", _open)
@@ -205,10 +207,52 @@ def test_cleanup_ends_the_refused_state(monkeypatch: pytest.MonkeyPatch) -> None
     engine.export_frame()  # the free time has started
 
     engine.cleanup()
-    engine.initialize(64, 64, 4, 64 * 64 * 16)
 
+    # Through export_frame(), which holds a refused Sender back: initialize() does not.
+    assert engine.export_frame() is False, "The cook that opens the Exporter publishes nothing."
     assert name.opens == 2
     assert engine.export_frame() is True
+
+
+def test_a_name_that_may_not_be_opened_is_not_free(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The next holder can be a process whose segment this one may not open."""
+    name = _Name(monkeypatch, SenderConflictError(_OTHER_PROCESS))
+    clock = _Clock()
+    log: list[str] = []
+    engine, host = _engine(log, clock)
+    engine.export_frame()
+
+    name.error = PermissionError("access denied")
+    for _ in range(3):
+        assert engine.export_frame() is False
+        clock.now += _REFUSED_NAME_FREE_S
+
+    assert name.opens == 1
+    message = f"Initialization failed: SharedMemory {engine.shm_name!r} cannot be opened: access denied"
+    assert _failure_lines(log)[1:] == [message]
+    assert host.status_calls[-1] == ("error", message)
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_another_failure_ends_the_refused_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The name was free, the open failed for a different reason: a later conflict is a new one."""
+    name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
+    clock = _Clock()
+    log: list[str] = []
+    engine, _host = _engine(log, clock)
+    engine.export_frame()
+
+    name.error = RuntimeError("segment too small")
+    engine.export_frame()
+    clock.now += _REFUSED_NAME_FREE_S
+    engine.export_frame()
+    name.error = SenderConflictError(_IN_PROCESS)
+    engine.export_frame()
+
+    conflict = f"Initialization failed: {_IN_PROCESS}"
+    assert _failure_lines(log) == [conflict, "Initialization failed: segment too small", conflict]
 
 
 def test_the_same_conflict_after_cleanup_is_logged_again(monkeypatch: pytest.MonkeyPatch) -> None:

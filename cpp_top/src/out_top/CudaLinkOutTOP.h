@@ -66,6 +66,11 @@ private:
     // session, and from the destructor.
     void teardown();
 
+    // The part of teardown() without CUDA calls: shutdown flag, doorbell, zeroed handles, then
+    // the mapping, the doorbell and the name are given back. Also for a TOP with a latched
+    // fatal error, which keeps its device buffers until the node is deleted.
+    void closeSegment();
+
     // (Re)allocates device buffers/events, exports their IPC handles, creates/re-creates
     // the named SHM mapping + doorbell, and writes the initial header + slot handles +
     // metadata. Called on first cook and whenever resolution/format/numslots changes.
@@ -79,6 +84,9 @@ private:
     // sender waits until it was free for kRefusedNameFreeMs). Opens the segment read-only
     // and writes nothing.
     bool mayTakeName(const char* name);
+
+    // A live sender holds the name: sets myError and the status, and logs it once.
+    void refuseName(const std::string& conflict);
 
     // Debug-gated diagnostics: neither the error/warning badges nor GPU% are enough to
     // diagnose a transient failure (see getErrorString/getWarningString for the sticky
