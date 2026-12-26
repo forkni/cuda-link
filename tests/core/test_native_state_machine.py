@@ -15,16 +15,19 @@ here and the fakes never touch real CUDA state. This is a lighter bar than
 real cudart), so this file can run on any Windows box with `pip install .`
 done, GPU or not.
 
-CAVEAT: CI (.github/workflows/ci.yml) installs a universal wheel built with
-BUILD_NATIVE_WAITER=OFF, so this file only actually exercises anything when
-run manually on a Windows box with the extension compiled -- the
-`requires_native` marker keeps it deselected there.
+In CI, native-build.yml, wheels.yml and release.yml run this file against the
+installed native wheel. They pass `-o pythonpath=tests`, because the `pythonpath` of
+pyproject.toml puts `src` first, which has no compiled extension there and hides the
+wheel. They also set CUDALINK_TESTS_REQUIRE_NATIVE=1, so that a missing extension
+fails these tests and does not skip them. ci.yml deselects `requires_native`.
 
 Run:
     pytest tests/core/test_native_state_machine.py -m requires_native -v
 """
 
 from __future__ import annotations
+
+import os
 
 import pytest
 
@@ -44,7 +47,7 @@ def _native_waiter_present() -> bool:
 
 
 _skip_no_native_waiter = pytest.mark.skipif(
-    not _native_waiter_present(),
+    os.environ.get("CUDALINK_TESTS_REQUIRE_NATIVE") != "1" and not _native_waiter_present(),
     reason="native _native_waiter not built -- see README.md",
 )
 

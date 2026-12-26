@@ -90,6 +90,8 @@ jobs:
 
       - name: Install wheel and run native state-machine tests
         shell: pwsh
+        env:
+          CUDALINK_TESTS_REQUIRE_NATIVE: "1"  # a missing extension fails the tests, no skip
         run: |
           $wheel = Get-ChildItem dist\cuda_link-*-cp311-cp311-win_amd64.whl | Select-Object -First 1
           if (-not $wheel) {
@@ -99,4 +101,5 @@ jobs:
           python -m pip install "$($wheel.FullName)"
           python -c "import cuda_link._native_waiter; print('native extension imported OK from wheel')"
           python -m pip install pytest pytest-randomly
-          pytest tests/core/test_native_state_machine.py -m requires_native -v
+          # pythonpath: pyproject.toml puts src first, and src has no compiled extension here.
+          pytest tests/core/test_native_state_machine.py -m requires_native -v -o pythonpath=tests
