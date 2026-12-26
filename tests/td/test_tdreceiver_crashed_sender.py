@@ -150,7 +150,7 @@ def test_the_watch_is_open_while_the_receiver_connects(rig: _Rig, processes: Fak
     assert processes.watched == [_FIRST]
 
 
-@pytest.mark.parametrize("step", ["ipc_open_mem_handle", "make_cuda_shape"])
+@pytest.mark.parametrize("step", ["ipc_open_mem_handle", "make_cuda_shape"], ids=["open-handle", "after-commit"])
 def test_a_failed_connect_leaves_no_watch_open(
     rig: _Rig, processes: FakeProcesses, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
