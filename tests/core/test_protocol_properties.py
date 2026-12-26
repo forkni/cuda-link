@@ -232,19 +232,16 @@ def test_gpuframe_rejects_every_out_of_range_slot_meta_value(
 @st.composite
 def _sender_segments(draw: st.DrawFn) -> tuple[bytearray, int, int, int]:
     """A segment image as a sender leaves it, cut to any length: (image, pid, shutdown flag, offset)."""
-    layout = SHMLayout(draw(st.integers(min_value=1, max_value=MAX_NUM_SLOTS), label="num_slots"))
-    pid = draw(u32, label="sender_pid")
+    layout = SHMLayout(draw(st.integers(min_value=1, max_value=MAX_NUM_SLOTS)))
+    pid = draw(u32)
     image = layout.build_buffer(sender_pid=pid)
     # 0 (open) and 1 (what set_shutdown writes) are the values a real sender leaves.
-    shutdown = draw(st.one_of(st.sampled_from([0, 1]), st.integers(min_value=0, max_value=255)), label="shutdown_flag")
+    shutdown = draw(st.one_of(st.sampled_from([0, 1]), st.integers(min_value=0, max_value=255)))
     image[layout.shutdown_offset] = shutdown
     # The cut points next to the header end and the shutdown flag are where an off-by-one lives;
     # a uniform draw over a few hundred bytes would rarely land on them.
     edges = [SHM_HEADER_SIZE - 1, SHM_HEADER_SIZE, layout.shutdown_offset, layout.shutdown_offset + 1]
-    size = draw(
-        st.one_of(st.sampled_from(edges), st.integers(min_value=0, max_value=len(image))),
-        label="size",
-    )
+    size = draw(st.one_of(st.sampled_from(edges), st.integers(min_value=0, max_value=len(image))))
     return image[:size], pid, shutdown, layout.shutdown_offset
 
 
