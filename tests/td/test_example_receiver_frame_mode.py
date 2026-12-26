@@ -71,6 +71,6 @@ def test_unusable_library_falls_back_and_says_so(
     assert ("to the CPU" in text) == (expected == "numpy")
 
 
-@pytest.mark.parametrize("requested", ["torch", "cupy", "numpy"])
+@pytest.mark.parametrize("requested", ["torch", "cupy", "numpy"], ids=str)
 def test_usable_library_is_kept_without_a_message(requested: str, tmp_path: Path) -> None:
     assert _choose(requested, _TORCH_CUDA, _CUPY_CUDA, tmp_path) == (requested, "")
