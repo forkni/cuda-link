@@ -10,12 +10,27 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "CudaLinkInTOP.h"
 #include "ring_writer.h"
 #include "td_fakes.h"
+
+#undef OpenProcess
+
+namespace {
+std::function<void()> g_before_open; // runs once, just before the next OpenProcess call
+} // namespace
+
+HANDLE win_hooks::open_process(DWORD access, BOOL inherit, DWORD pid) {
+    if (const auto act = std::exchange(g_before_open, nullptr)) {
+        act();
+    }
+    return OpenProcess(access, inherit, pid);
+}
 
 using cudalink::core::SHMLayout;
 using namespace td_fakes;
@@ -256,6 +271,64 @@ void test_a_restart_before_the_first_frame() {
     CHECK(contains(node.last_error(), kCrash));
 }
 
+void test_a_clean_close_while_the_node_connects() {
+    const std::string name = begin("close_at_open");
+    const Segment segment(name);
+    Sender sender;
+    segment.start(sender.pid());
+    Node node(name);
+    CHECK(node.cook().empty());
+
+    segment.announce_frame();
+    g_before_open = [&] {
+        cudalink::core::set_shutdown(segment.view, segment.layout);
+        sender.end();
+    };
+    CHECK(node.cook().empty());
+    CHECK(!g_before_open);
+    CHECK(node.status() == kExited);
+    CHECK(node.last_error().empty());
+}
+
+void test_a_restart_while_the_node_connects() {
+    const std::string name = begin("restart_at_open");
+    const Segment segment(name);
+    Sender first;
+    const Sender second;
+    segment.start(first.pid());
+    Node node(name);
+    CHECK(node.cook().empty());
+
+    segment.announce_frame();
+    g_before_open = [&] {
+        first.end();
+        segment.start(second.pid());
+    };
+    CHECK(node.cook().empty());
+    CHECK(!g_before_open);
+    CHECK(node.last_error().empty());
+    CHECK(contains(node.cook(), "cudaIpcOpen")); // the handles of the second sender
+}
+
+void test_a_sender_in_this_process_after_another_one() {
+    const std::string name = begin("same_process");
+    const Segment segment(name);
+    Sender first;
+    segment.start(first.pid());
+    Node node(name);
+    CHECK(node.cook().empty());
+
+    first.end();
+    segment.start(GetCurrentProcessId());
+    const char* const kSameProcess = "same process";
+    CHECK(contains(node.cook(), kSameProcess));
+    CHECK(node.cook().empty()); // no frame yet
+    CHECK(node.status() != kExited);
+    CHECK(!contains(node.last_error(), kCrash));
+    segment.announce_frame();
+    CHECK(contains(node.cook(), kSameProcess));
+}
+
 void test_a_header_without_a_version() {
     const std::string name = begin("no_version");
     const Segment segment(name);
@@ -357,6 +430,9 @@ int main(int argc, char** argv) {
     test_a_dead_sender_is_not_connected();
     test_a_restarted_sender_is_the_one_that_counts();
     test_a_restart_before_the_first_frame();
+    test_a_clean_close_while_the_node_connects();
+    test_a_restart_while_the_node_connects();
+    test_a_sender_in_this_process_after_another_one();
     test_a_header_without_a_version();
     test_a_frame_that_cannot_be_shown();
     test_a_sender_that_cannot_be_watched();

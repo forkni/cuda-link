@@ -519,11 +519,20 @@ bool CudaLinkInTOP::openSlotHandlesIfNeeded() {
     const uint32_t senderPid = read_sender_pid(myShmView);
     if (senderPid != 0 && senderPid == GetCurrentProcessId()) {
         myError = kSameProcessMessage; // the cudaIpcOpen* status 201 path below stays as a fallback
+        myProducerWatch = {};          // it can still watch the producer that was here before
         return false;
     }
     myProducerWatch = cudalink::common::ProcessWatch(senderPid);
     if (myProducerWatch.exited()) {
-        onProducerCrash();
+        // Since execute() read the segment, the producer may have closed cleanly, or a new one
+        // may have started. The next cook then connects to the new one.
+        const SlotState state = acquire_slot(myShmView, myLayout, myLastWriteIdx, myLastVersion).state;
+        if (state == SlotState::Shutdown) {
+            teardown();
+            myStatus = "Producer exited";
+        } else if (state != SlotState::VersionChanged) {
+            onProducerCrash();
+        }
         return false;
     }
 

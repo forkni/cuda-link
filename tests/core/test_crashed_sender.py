@@ -38,6 +38,7 @@ from cuda_link.shm_protocol import (
 _CRASH_LOG = "Producer process ended without a clean close"
 _FIRST = 4242
 _SECOND = 4343
+_THIRD = 4444
 _NO_SUCH_PID = 0x7FFF_FFF0
 
 
@@ -385,6 +386,38 @@ def test_a_frame_that_cannot_be_delivered_does_not_hide_the_crash(
         segment.publish(2)
         importer.request_immediate_reconnect()
         assert _outcome(importer) is ImportOutcome.NEW_FRAME
+
+
+def test_a_failed_restart_forgets_the_frame_that_failed(
+    segment: _Segment, processes: FakeProcesses, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frame 1 of the next sender is a new frame, also when it is the last one before a crash."""
+
+    def fail(*args: object) -> None:
+        raise RuntimeError("cannot read the frame")
+
+    segment.start(_FIRST)
+    with _importer(segment) as importer:
+        segment.publish(1)
+        with monkeypatch.context() as broken:
+            broken.setattr(_NumpyBackend, "materialize", fail)
+            with pytest.raises(RuntimeError, match="cannot read the frame"):
+                _outcome(importer)
+
+        # The second sender dies before the importer can open its handles.
+        segment.start(_SECOND)
+        processes.dead.update({_FIRST, _SECOND})
+        assert _outcome(importer) is ImportOutcome.RECONNECTING
+        assert processes.watched == []
+
+        segment.start(_THIRD)
+        importer.request_immediate_reconnect()
+        _outcome(importer)
+        assert processes.watched == [_THIRD]
+        segment.publish(1)
+        processes.dead.add(_THIRD)
+        assert _outcome(importer) is ImportOutcome.NEW_FRAME
+        assert _outcome(importer) is ImportOutcome.SHUTDOWN
 
 
 def test_open_refuses_a_segment_of_a_dead_sender(segment: _Segment, processes: FakeProcesses) -> None:

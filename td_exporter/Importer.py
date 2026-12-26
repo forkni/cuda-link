@@ -1789,9 +1789,6 @@ class Importer:
 
     def _end_session(self) -> ImportOutcome:
         """Release the connection of a sender that is gone. Wait for the next one, or close."""
-        # The next session counts write_idx from scratch.
-        self._timed_out_write_idx = None
-        self._failed_write_idx = None
         if self._policy.reconnect_enabled:
             self._partial_cleanup_for_reconnect()
         else:
@@ -2320,6 +2317,9 @@ class Importer:
         self._torch = None
         self._cupy = None
         self._format = None
+        # The next session counts write_idx from scratch.
+        self._timed_out_write_idx = None
+        self._failed_write_idx = None
         self._initialized = False
 
     def close(self) -> None:

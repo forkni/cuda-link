@@ -239,6 +239,7 @@ add_test(NAME out_top_tests COMMAND out_top_tests)
 set_tests_properties(out_top_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 # --- in_top_tests -- the In TOP class with the same fakes (77 = skipped) ---
+# win_hooks.h is forced in front of the sources, as cuda_hooks.h above.
 add_executable(in_top_tests
     tests/in_top_tests.cpp
     src/in_top/CudaLinkInTOP.cpp
@@ -247,6 +248,7 @@ add_executable(in_top_tests
 target_include_directories(in_top_tests PRIVATE ${TD_VENDOR_DIR} src/in_top src/common src/core tests)
 target_link_libraries(in_top_tests PRIVATE cudalink_topcore cudalink_topcommon cudalink_kernels CUDA::cudart)
 target_compile_definitions(in_top_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_options(in_top_tests PRIVATE "/FIwin_hooks.h")
 add_test(NAME in_top_tests COMMAND in_top_tests)
 set_tests_properties(in_top_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
