@@ -45,7 +45,7 @@ WHAT IT TEACHES
       if a frame slipped in between your poll and your wait.
     * Why a bounded timeout beats blocking forever: a dead producer signals
       nothing, ever.  2000 ms of silence returns False and gives the loop a
-      chance to notice SHUTDOWN/TIMEOUT instead of hanging.
+      chance to notice SHUTDOWN (closed or crashed) instead of hanging.
     * The payoff, measured: polls-per-frame here vs. what the 1 ms sleep-poll
       loop of examples 02-07 would have cost over the same wall-clock time.
     * The production low-overhead consumer: wait_for_doorbell() combined with
@@ -176,7 +176,7 @@ def main() -> int:
                 doorbell_wakes += 1  # rung (or frame already there) → re-poll now
             else:
                 # False covers BOTH "2 s of real silence" (producer slow/dead —
-                # the next polls will surface SHUTDOWN/TIMEOUT) and "doorbell
+                # the next poll reports SHUTDOWN if it is dead) and "doorbell
                 # unavailable" (producer without doorbell=True, or non-Windows).
                 # The tiny sleep keeps the unavailable case a civilised 1 ms
                 # poll loop instead of a hot spin.
@@ -187,7 +187,7 @@ def main() -> int:
             continue  # producer restarted; importer already reopened handles
 
         elif result.outcome is ImportOutcome.SHUTDOWN:
-            print("producer shut down cleanly — stopping.")
+            print("producer closed or crashed — stopping.")
             break
 
         elif result.outcome is ImportOutcome.TIMEOUT:

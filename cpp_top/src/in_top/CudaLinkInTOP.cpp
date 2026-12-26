@@ -275,6 +275,7 @@ void CudaLinkInTOP::teardown() {
         CloseHandle(asHandle(myDoorbellHandle));
         myDoorbellHandle = nullptr;
     }
+    myProducerWatch = {};
     myLastVersion = 0;
     myLastWriteIdx = 0;
     myPublishCadence = {};
@@ -282,6 +283,14 @@ void CudaLinkInTOP::teardown() {
     myShmMappedSize = 0;
     myStatus = "Waiting for producer";
     debugLog("teardown: complete");
+}
+
+void CudaLinkInTOP::onProducerCrash() {
+    teardown();
+    myStatus = "Producer exited";
+    myLastError = "the producer's process ended without a clean close (crash or forced end)";
+    myLastErrorFrame = myFrameCount;
+    debugLog("ERROR: " + myLastError);
 }
 
 // This function's CUDA calls (cudaIpcOpenMemHandle, cudaEventCreate, cudaIpcOpenEventHandle)
@@ -339,6 +348,15 @@ bool CudaLinkInTOP::openSHM(const char* name) {
         return false;
     }
 
+    // A crash leaves the segment without a shutdown flag while another process holds it, and
+    // its IPC handles lead nowhere. Same state as no segment.
+    cudalink::common::ProcessWatch watch(read_sender_pid(guard.view()));
+    if (watch.exited()) {
+        myStatus = "Waiting for producer";
+        return false;
+    }
+
+    myProducerWatch = std::move(watch);
     myShmHandle = guard.mapping();
     myShmView = guard.view();
     myShmMappedSize = mbi.RegionSize;
@@ -490,6 +508,11 @@ bool CudaLinkInTOP::openSlotHandlesIfNeeded() {
     const uint32_t senderPid = read_sender_pid(myShmView);
     if (senderPid != 0 && senderPid == GetCurrentProcessId()) {
         myError = kSameProcessMessage; // the cudaIpcOpen* status 201 path below stays as a fallback
+        return false;
+    }
+    myProducerWatch = cudalink::common::ProcessWatch(senderPid);
+    if (myProducerWatch.exited()) {
+        onProducerCrash();
         return false;
     }
 
@@ -657,6 +680,16 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
             }
         }
 
+        if (result.state == SlotState::NoFrame && myProducerWatch.exited()) {
+            // The producer may have written between the read above and its exit (a frame, the
+            // shutdown flag), or a new producer may have started. Read once more.
+            result = acquire_slot(myShmView, myLayout, myLastWriteIdx, myLastVersion);
+            if (result.state == SlotState::NoFrame) {
+                onProducerCrash();
+                return;
+            }
+        }
+
         switch (result.state) {
             case SlotState::NoFrame:
                 // Previous output persists (matches the SpectrumTOP.cpp / PyTorchTOP.cpp
@@ -705,7 +738,7 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
         // Step 3: open-once-per-version (covers both VERSION_CHANGED fall-through and
         // the true first-connect case uniformly).
         if (!openSlotHandlesIfNeeded()) {
-            return; // myError already set
+            return; // myError already set, or the producer crashed
         }
 
         if (result.state == SlotState::VersionChanged) {

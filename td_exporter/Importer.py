@@ -394,6 +394,8 @@ class IPCConnection:
     shutdown_offset: int
     # R2: Win32 doorbell handle (None with ImportPolicy(doorbell=False) or non-Windows)
     doorbell_handle: object = None
+    # Tells when the sender's process ended without a shutdown flag. None: not watched.
+    sender_watch: _doorbell.ProcessWatch | None = None
 
     def close_ipc_handles(self) -> None:
         """Close IPC mem handles and events. SharedMemory stays open."""
@@ -419,6 +421,10 @@ class IPCConnection:
         if self.doorbell_handle is not None:
             _doorbell.close(self.doorbell_handle)
             self.doorbell_handle = None
+
+        if self.sender_watch is not None:
+            self.sender_watch.close()
+            self.sender_watch = None
 
     def close(self) -> None:
         """Close IPC handles and SharedMemory. Idempotent."""
@@ -1542,7 +1548,10 @@ class Importer:
 
         Caller (``_connect`` / ``_reinitialize``) owns ``shm`` — on failure this
         method rolls back only the resources it opened itself (dev_ptrs, ipc_events,
-        doorbell), so a partial slot-open never leaks a GPU IPC mapping.
+        doorbell, sender watch), so a partial slot-open never leaks a GPU IPC mapping.
+
+        Raises ProtocolError when the sender's process has ended: a crash leaves the
+        segment without a shutdown flag, and its handles lead nowhere.
         """
         cuda = self._cuda
         ipc_handles: list = [None] * num_slots
@@ -1550,8 +1559,13 @@ class Importer:
         ipc_events: list = [None] * num_slots
         layout = SHMLayout(num_slots)
         db_handle = None
+        sender_pid = read_sender_pid(shm.buf)
+        sender_watch = _doorbell.ProcessWatch(sender_pid)
 
         try:
+            if sender_watch.exited():
+                raise ProtocolError(f"Producer process {sender_pid} has ended — SharedMemory is stale")
+
             for slot in range(num_slots):
                 raw = read_slot_handle_bytes(shm.buf, layout, slot)
                 logger.debug("Slot %d IPC read handle prefix: %s...", slot, raw.mem[:16].hex())
@@ -1614,6 +1628,7 @@ class Importer:
                 layout=layout,
                 shutdown_offset=layout.shutdown_offset,
                 doorbell_handle=db_handle,
+                sender_watch=sender_watch,
             ).close_ipc_handles()
             raise
 
@@ -1628,6 +1643,7 @@ class Importer:
             layout=layout,
             shutdown_offset=layout.shutdown_offset,
             doorbell_handle=db_handle,
+            sender_watch=sender_watch,
         )
 
     def _resolve_wait_backend(self) -> WaitBackend | None:
@@ -1743,6 +1759,34 @@ class Importer:
     # Slot acquisition
     # ------------------------------------------------------------------
 
+    def _acquire_slot(self) -> AcquireResult:
+        """Read the state of the segment for this connection."""
+        return acquire_slot(
+            self._conn.shm_handle.buf,
+            self._conn.layout,
+            self._last_write_idx,
+            self._conn.ipc_version,
+        )
+
+    def _sender_exited(self) -> bool:
+        """True when the watched process of the sender has ended."""
+        watch = self._conn.sender_watch
+        return watch is not None and watch.exited()
+
+    def _on_sender_crash(self) -> ImportOutcome:
+        """End the session of a sender whose process ended without a shutdown flag."""
+        logger.warning("Producer process ended without a clean close (crash or forced end)")
+        return self._end_session()
+
+    def _end_session(self) -> ImportOutcome:
+        """Release the connection of a sender that is gone. Wait for the next one, or close."""
+        self._timed_out_write_idx = None  # the next session counts write_idx from scratch
+        if self._policy.reconnect_enabled:
+            self._partial_cleanup_for_reconnect()
+        else:
+            self.close()
+        return ImportOutcome.SHUTDOWN
+
     def _try_acquire(self) -> tuple[AcquireResult | None, ImportOutcome]:
         """Try to acquire the next updated ring slot.
 
@@ -1751,23 +1795,22 @@ class Importer:
             (None, outcome)            for all other states.
         """
         try:
-            result = acquire_slot(
-                self._conn.shm_handle.buf,
-                self._conn.layout,
-                self._last_write_idx,
-                self._conn.ipc_version,
-            )
+            result = self._acquire_slot()
+            sender_exited = result.state is SlotState.NO_FRAME and self._sender_exited()
+            if sender_exited:
+                # The sender may have written between the read above and its exit (a frame,
+                # the shutdown flag), or a new sender may have started. Read once more.
+                result = self._acquire_slot()
         except (OSError, BufferError) as e:
             logger.debug("SHM buffer inaccessible: %s", e)
             return None, ImportOutcome.NO_FRAME
 
+        if sender_exited and result.state is SlotState.NO_FRAME:
+            return None, self._on_sender_crash()
+
         if result.state is SlotState.SHUTDOWN:
             logger.info("Producer shutdown detected")
-            if self._policy.reconnect_enabled:
-                self._partial_cleanup_for_reconnect()
-            else:
-                self.close()
-            return None, ImportOutcome.SHUTDOWN
+            return None, self._end_session()
 
         if result.state is SlotState.VERSION_CHANGED:
             logger.debug(
@@ -1989,11 +2032,21 @@ class Importer:
         The first timeout for a given write_idx reports TIMEOUT (and logs). While that
         same frame stays pending, ``_wait_for_slot`` only re-checks the event, so a
         repeat reports NO_FRAME without blocking or logging again.
+
+        A sender that died after it announced the frame never signals its event, and the
+        pending frame keeps ``_try_acquire`` from asking for the process. So ask here.
         """
         timed_out_idx = self._last_write_idx
         # Restore the pre-acquire cursor: next call re-evaluates write_idx (newest
         # frame, or this slot again).
         self._last_write_idx = self._prev_write_idx
+        if self._sender_exited():
+            current = self._acquire_slot()
+            if current.state is SlotState.NEW_FRAME and current.write_idx == timed_out_idx:
+                return ImportResult(outcome=self._on_sender_crash())
+            # During the wait the sender closed or wrote a newer frame, or a new sender
+            # started. The next call reads that from the segment.
+            return ImportResult(outcome=ImportOutcome.NO_FRAME)
         if self._timed_out_write_idx == timed_out_idx:
             return ImportResult(outcome=ImportOutcome.NO_FRAME)
         logger.error("Producer timeout — slot %d", read_slot)

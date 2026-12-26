@@ -53,7 +53,7 @@ jobs:
 
       # Only headers + cudart.lib/nvcc are needed to compile/link CudaLinkInTOP.dll,
       # CudaLinkOutTOP.dll and the Common page kernel (cpp_top/src/common/resize_convert.cu)
-      # -- no GPU/driver required (resize_convert_tests and out_top_tests skip with
+      # -- no GPU/driver required (resize_convert_tests, out_top_tests and in_top_tests skip with
       # code 77 without a GPU).
       # 12.8.0 is the local dev toolkit (see cpp_top/CMakeLists.txt) and the first one with
       # sm_120, so the DLLs get native code for Blackwell. Keep release.yml on the same version.

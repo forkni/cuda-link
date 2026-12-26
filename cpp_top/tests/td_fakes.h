@@ -1,0 +1,209 @@
+// td_fakes.h -- fakes of the TouchDesigner interfaces, and CHECK, for the node tests.
+//
+// They give a TOP its parameters and its input texture. Every call that the TOPs do not make
+// returns nothing.
+
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+#include "CPlusPlus_Common.h"
+#include "TOP_CPlusPlusBase.h"
+
+namespace td_fakes {
+
+constexpr uint32_t kWidth = 64;
+constexpr uint32_t kHeight = 32;
+
+// --- Fakes of the TouchDesigner interfaces -----------------------------------------------
+class FakeString : public TD::OP_String {
+public:
+    ~FakeString() override = default;
+    void setString(const char* val) override { text = val; }
+    std::string text;
+};
+
+class FakeContext : public TD::TOP_Context {
+public:
+    PyObject* createArgumentsTuple(int, void*) override { return nullptr; }
+    PyObject* callPythonCallback(const char*, PyObject*, PyObject*, void*) override { return nullptr; }
+    bool beginCUDAOperations(void*) override { return true; }
+    void endCUDAOperations(void*) override {}
+    TD::OP_SmartRef<TD::TOP_Buffer> createOutputBuffer(uint64_t, TD::TOP_BufferFlags, void*) override {
+        return {};
+    }
+    void returnBuffer(TD::OP_SmartRef<TD::TOP_Buffer>*) override {}
+    int getCUDADeviceIndex(void*) override { return 0; }
+
+protected:
+    void* reservedFunc0() override { return nullptr; }
+    void* reservedFunc1() override { return nullptr; }
+    void* reservedFunc2() override { return nullptr; }
+    void* reservedFunc3() override { return nullptr; }
+    void* reservedFunc4() override { return nullptr; }
+    void* reservedFunc5() override { return nullptr; }
+    void* reservedFunc6() override { return nullptr; }
+    void* reservedFunc7() override { return nullptr; }
+    void* reservedFunc8() override { return nullptr; }
+    void* reservedFunc9() override { return nullptr; }
+    void* reservedFunc10() override { return nullptr; }
+    void* reservedFunc11() override { return nullptr; }
+    void* reservedFunc12() override { return nullptr; }
+    void* reservedFunc13() override { return nullptr; }
+    void* reservedFunc14() override { return nullptr; }
+    void reserved1() override {}
+    void reserved2() override {}
+    void reserved3() override {}
+    void reserved4() override {}
+    void reserved5() override {}
+    void reserved6() override {}
+    void reserved7() override {}
+    void reserved8() override {}
+    void reserved9() override {}
+};
+
+class FakeInput : public TD::OP_TOPInput {
+public:
+    FakeInput() {
+        opPath = "/input";
+        opId = 1;
+        totalCooks = 0;
+        customOP = nullptr;
+        const cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar4>();
+        cudaMallocArray(&myInfo.cudaArray, &desc, kWidth, kHeight);
+        textureDesc.width = kWidth;
+        textureDesc.height = kHeight;
+        textureDesc.pixelFormat = TD::OP_PixelFormat::BGRA8Fixed;
+        myInfo.textureDesc = textureDesc;
+    }
+    ~FakeInput() override { cudaFreeArray(myInfo.cudaArray); }
+    FakeInput(const FakeInput&) = delete;
+    FakeInput& operator=(const FakeInput&) = delete;
+
+    TD::OP_SmartRef<TD::OP_TOPDownloadResult> downloadTexture(const TD::OP_TOPInputDownloadOptions&,
+                                                              void*) const override {
+        return {};
+    }
+    const TD::OP_CUDAArrayInfo* getCUDAArray(const TD::OP_CUDAAcquireInfo&, void*) const override {
+        return &myInfo;
+    }
+
+protected:
+    void* reserved0() override { return nullptr; }
+    void* reserved1() override { return nullptr; }
+    void* reserved2() override { return nullptr; }
+    void* reserved3() override { return nullptr; }
+    void* reserved4() override { return nullptr; }
+
+private:
+    TD::OP_CUDAArrayInfo myInfo;
+};
+
+class FakeOutput : public TD::TOP_Output {
+public:
+    ~FakeOutput() override = default;
+    void uploadBuffer(TD::OP_SmartRef<TD::TOP_Buffer>*, const TD::TOP_UploadInfo&, void*) override {}
+    // No array: the display copy is optional for the TOP.
+    const TD::OP_CUDAArrayInfo* createCUDAArray(const TD::TOP_CUDAOutputInfo&, void*) override {
+        return nullptr;
+    }
+    // Width 0: the TOP then uses the size of its input.
+    void getSuggestedOutputDesc(TD::OP_TextureDesc* desc, void*) override { *desc = TD::OP_TextureDesc(); }
+
+private:
+    void reserved1() override {}
+    void reserved2() override {}
+    void reserved3() override {}
+    void reserved4() override {}
+    void reserved5() override {}
+    void reserved6() override {}
+    void reserved7() override {}
+    void reserved8() override {}
+    void reserved9() override {}
+};
+
+class FakeInputs : public TD::OP_Inputs {
+public:
+    explicit FakeInputs(const TD::OP_TOPInput* input) : myInput(input) {}
+
+    std::string name;
+    bool active = true;
+    bool connected = true;
+
+    int32_t getNumInputs() const override { return 1; }
+    int32_t getParInt(const char* par, int32_t) const override {
+        const std::string p = par;
+        return p == "Active" ? (active ? 1 : 0) : (p == "Numslots" ? 1 : 0); // menu index 1: 3 slots
+    }
+    const char* getParString(const char* par) const override {
+        return std::string(par) == "Ipcmemname" ? name.c_str() : "";
+    }
+    const TD::OP_TOPInput* getInputTOP(int32_t) const override { return connected ? myInput : nullptr; }
+    const TD::OP_TimeInfo* getTimeInfo() const override { return nullptr; }
+    void enablePar(const char*, bool) const override {}
+
+    const TD::OP_CHOPInput* getInputCHOP(int32_t) const override { return nullptr; }
+    const TD::OP_DATInput* getParDAT(const char*) const override { return nullptr; }
+    const TD::OP_CHOPInput* getParCHOP(const char*) const override { return nullptr; }
+    const TD::OP_ObjectInput* getParObject(const char*) const override { return nullptr; }
+    double getParDouble(const char*, int32_t) const override { return 0.0; }
+    bool getParDouble2(const char*, double&, double&) const override { return false; }
+    bool getParDouble3(const char*, double&, double&, double&) const override { return false; }
+    bool getParDouble4(const char*, double&, double&, double&, double&) const override { return false; }
+    bool getParInt2(const char*, int32_t&, int32_t&) const override { return false; }
+    bool getParInt3(const char*, int32_t&, int32_t&, int32_t&) const override { return false; }
+    bool getParInt4(const char*, int32_t&, int32_t&, int32_t&, int32_t&) const override { return false; }
+    const char* getParFilePath(const char*) const override { return ""; }
+    bool getRelativeTransform(const char*, const char*, double[4][4]) const override { return false; }
+    const TD::OP_DATInput* getDAT(const char*) const override { return nullptr; }
+    const TD::OP_CHOPInput* getCHOP(const char*) const override { return nullptr; }
+    const TD::OP_ObjectInput* getObject(const char*) const override { return nullptr; }
+    const TD::OP_SOPInput* getParSOP(const char*) const override { return nullptr; }
+    const TD::OP_SOPInput* getInputSOP(int32_t) const override { return nullptr; }
+    const TD::OP_SOPInput* getSOP(const char*) const override { return nullptr; }
+    const TD::OP_DATInput* getInputDAT(int32_t) const override { return nullptr; }
+    PyObject* getParPython(const char*) const override { return nullptr; }
+    const TD::OP_TOPInput* getTOP(const char*) const override { return nullptr; }
+    const TD::OP_TOPInput* getParTOP(const char*) const override { return nullptr; }
+    const TD::OP_POPInput* getInputPOP(int32_t) const override { return nullptr; }
+    const TD::OP_POPInput* getParPOP(const char*) const override { return nullptr; }
+    bool getParRGB(const char*, double&, double&, double&) const override { return false; }
+    bool getParRGBA(const char*, double&, double&, double&, double&) const override { return false; }
+    const TD::OP_POPInput* getPOP(const char*) const override { return nullptr; }
+
+private:
+    const TD::OP_TOPInputOpenGL* getInputTOPOpenGL(int32_t) const override { return nullptr; }
+    const TD::OP_TOPInputOpenGL* getParTOPOpenGL(const char*) const override { return nullptr; }
+    const TD::OP_TOPInputOpenGL* getTOPOpenGL(const char*) const override { return nullptr; }
+    void* getTOPDataInCPUMemory(const TD::OP_TOPInputOpenGL*,
+                                const TD::OP_TOPInputDownloadOptionsOpenGL*) const override {
+        return nullptr;
+    }
+
+    const TD::OP_TOPInput* myInput;
+};
+
+// --- Checks -------------------------------------------------------------------------------
+inline int g_checks = 0;
+inline int g_failures = 0;
+inline std::string g_ctx;
+
+#define CHECK(expr)                                                                                          \
+    do {                                                                                                     \
+        ++g_checks;                                                                                          \
+        if (!(expr)) {                                                                                       \
+            ++g_failures;                                                                                    \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s [%s]\n", __FILE__, __LINE__, #expr,                \
+                         g_ctx.c_str());                                                                     \
+        }                                                                                                    \
+    } while (0)
+
+inline bool contains(const std::string& text, const char* part) {
+    return text.find(part) != std::string::npos;
+}
+
+} // namespace td_fakes

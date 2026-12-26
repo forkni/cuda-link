@@ -238,6 +238,18 @@ target_compile_options(out_top_tests PRIVATE "/FIcuda_hooks.h")
 add_test(NAME out_top_tests COMMAND out_top_tests)
 set_tests_properties(out_top_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+# --- in_top_tests -- the In TOP class with the same fakes (77 = skipped) ---
+add_executable(in_top_tests
+    tests/in_top_tests.cpp
+    src/in_top/CudaLinkInTOP.cpp
+    src/in_top/Parameters.cpp
+)
+target_include_directories(in_top_tests PRIVATE ${TD_VENDOR_DIR} src/in_top src/common src/core tests)
+target_link_libraries(in_top_tests PRIVATE cudalink_topcore cudalink_topcommon cudalink_kernels CUDA::cudart)
+target_compile_definitions(in_top_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+add_test(NAME in_top_tests COMMAND in_top_tests)
+set_tests_properties(in_top_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
 # --- BUILD_INFO.txt -- the build sidecar next to the DLLs ---
 # The root CMakeLists.txt ships it in the wheel next to the DLLs. The installers
 # (cuda_link.td_plugin, for install_cpp_top.py and install_td_library.py) read it from the

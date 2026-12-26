@@ -18,6 +18,7 @@
 #include "../common/common_page_td.h"
 #include "../common/debug_log.h"
 #include "../common/gpu_timer.h"
+#include "../common/process_watch.h"
 #include "../common/raii_handles.h"
 #include "../core/frame_wait.h"
 #include "../core/ring_reader.h"
@@ -63,12 +64,17 @@ private:
     // SHUTDOWN.
     void teardown();
 
+    // teardown() for a producer whose process ended without a shutdown flag. The reason goes
+    // to the last_error row of the Info DAT: the status text lasts only one cook.
+    void onProducerCrash();
+
     // Closes only the currently-open IPC mem/event handles (not the SHM mapping itself).
     // Called on VERSION_CHANGED before re-deriving the layout and reopening.
     void closeHandles();
 
     // Opens the SHM mapping named by 'name'. Returns false (status set to "Waiting for
-    // producer") if the mapping doesn't exist yet -- normal, retried every cook.
+    // producer") if the mapping doesn't exist yet, or if its producer crashed and another
+    // process still holds it -- normal, retried every cook.
     bool openSHM(const char* name);
 
     // C4 stutter fix (Framewaitms > 0, default 3): bounded wait on the producer's publish
@@ -143,6 +149,9 @@ private:
     // VERSION_CHANGED (closeHandles()) -- a restarted producer re-creates/reuses the same
     // named object. HANDLE as void*, same convention as myShmHandle.
     void* myDoorbellHandle = nullptr;
+    // The producer's process: tells a crash, which leaves no shutdown flag. Opened with the
+    // mapping, and again with the slot handles, because a restarted producer is another process.
+    cudalink::common::ProcessWatch myProducerWatch;
     uint8_t* myShmView = nullptr;
     size_t myShmMappedSize = 0; // actual mapped region size (VirtualQuery), for bounds checks
     cudalink::core::SHMLayout myLayout{0};

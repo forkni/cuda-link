@@ -126,9 +126,8 @@ settle for 0.3 s before opening — copy that ordering. If you attached with
 
 ### `TIMEOUT` outcome mid-run
 
-The producer died or hung without closing cleanly (a clean close yields
-`SHUTDOWN` instead). Recovery is the same reconnect loop either way — see
-example 06.
+The producer still runs, but the GPU work of its frame does not finish. A producer that closed
+or crashed gives `SHUTDOWN`. Recovery is the same reconnect loop either way — see example 06.
 
 ### Doorbell never fires (example 08 reports 0 wakes)
 
