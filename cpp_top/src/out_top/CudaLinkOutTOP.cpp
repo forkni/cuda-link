@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 
 #include "Parameters.h"
 #include "../common/cuda_check.h"
@@ -18,6 +19,7 @@
 #include "../common/cuda_device_session.h"
 #include "../common/cuda_op_scope.h"
 #include "../common/raii_handles.h"
+#include "../common/sender_admission_win.h"
 #include "../common/clock.h"
 #include "../common/win_util.h"
 #include "../core/frame_step.h"
@@ -25,9 +27,11 @@
 using cudalink::common::asHandle;
 using cudalink::common::now_seconds;
 using cudalink::common::widen;
+using cudalink::core::Admission;
 using cudalink::core::Metadata;
 using cudalink::core::SHMLayout;
 using cudalink::core::SlotMeta;
+using cudalink::core::UnfinishedStart;
 using cudalink::core::clear_shutdown;
 using cudalink::core::commit_version;
 using cudalink::core::info_chop_counter;
@@ -58,104 +62,22 @@ int64_t steadyNowMs() {
         .count();
 }
 
-std::string inProcessConflict(const char* name) {
-    return std::string("SharedMemory '") + name +
-           "' already has a sender in this process; close it or use a different Ipcmemname";
-}
-
-// 'pid' runs the sender that holds the name. The texts are the ones of exporter.py's
-// SenderConflictError.
-std::string senderConflict(const char* name, uint32_t pid) {
-    if (pid == GetCurrentProcessId()) {
-        return inProcessConflict(name);
-    }
-    return std::string("SharedMemory '") + name + "' already has a running sender (process " +
-           std::to_string(pid) + "); close that sender or use a different Ipcmemname";
-}
-
-// Why this TOP may not write to the mapped segment 'name': a live sender holds it. Empty when
-// the segment is free (its sender closed, crashed, or was not a v0.6 sender). Only reads the
-// segment. Call it only while this TOP holds no segment: then our own pid in the header means
-// another sender of this process (a .tox Sender; another Out TOP is also in SenderNameClaim's
-// record).
-std::string segmentConflict(const char* name, const uint8_t* view) {
+// The mapped segment at 'view'. Any process can make one that is smaller than it says.
+std::span<const uint8_t> accessibleBytes(const uint8_t* view) {
     MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(view, &mbi, sizeof(mbi)) == 0) {
-        return {};
-    }
-    const uint32_t pid = cudalink::core::running_sender_pid(view, mbi.RegionSize);
-    return cudalink::common::process_is_running(pid) ? senderConflict(name, pid) : std::string();
+    return {view, VirtualQuery(view, &mbi, sizeof(mbi)) != 0 ? mbi.RegionSize : 0};
 }
-
-// The segment exists, but this process may not open it: its sender runs as administrator, for
-// example. This TOP could not create it either, so it must not allocate for it on each cook.
-std::string cannotOpen(const char* name, DWORD error) {
-    return std::string("SharedMemory '") + name + "' cannot be opened (Windows error " +
-           std::to_string(error) + (error == ERROR_ACCESS_DENIED ? ", access denied" : "") +
-           "); close its sender or use a different Ipcmemname";
-}
-
-// segmentConflict() for a name whose segment is not open yet. Creates nothing.
-std::string closedSegmentConflict(const char* name) {
-    HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, widen(name).c_str());
-    if (!mapping) {
-        const DWORD error = GetLastError();
-        return error == ERROR_FILE_NOT_FOUND ? std::string() : cannotOpen(name, error);
-    }
-    void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-    const DWORD error = view ? ERROR_SUCCESS : GetLastError();
-    const cudalink::common::ShmViewGuard guard(mapping, static_cast<uint8_t*>(view));
-    return view ? segmentConflict(name, guard.view()) : cannotOpen(name, error);
-}
-
-// Why this TOP, which has no segment, may not take 'name'; empty when it may. The segment does
-// not exist while its sender allocates: the sender directory names that one (ADR-0019).
-std::string nameConflict(const char* name) {
-    if (cudalink::common::SenderNameClaim::is_held(name)) {
-        return inProcessConflict(name);
-    }
-    std::string conflict = closedSegmentConflict(name);
-    if (conflict.empty()) {
-        if (const uint32_t holder = cudalink::common::directory_name_holder(name)) {
-            conflict = senderConflict(name, holder);
-        }
-    }
-    return conflict;
-}
-
-// Gives the claim of mayTakeName() back when a first connect fails. Declared before
-// UnfinishedSession, so that it runs after the shutdown flag is set. Null does nothing.
-class UnfinishedClaim {
-public:
-    explicit UnfinishedClaim(cudalink::common::DirectoryClaim* claim) : myClaim(claim) {}
-    ~UnfinishedClaim() {
-        if (myClaim) {
-            myClaim->release();
-        }
-    }
-    UnfinishedClaim(const UnfinishedClaim&) = delete;
-    UnfinishedClaim& operator=(const UnfinishedClaim&) = delete;
-    UnfinishedClaim(UnfinishedClaim&&) = delete;
-    UnfinishedClaim& operator=(UnfinishedClaim&&) = delete;
-
-    void commit() noexcept { myClaim = nullptr; }
-
-private:
-    cudalink::common::DirectoryClaim* myClaim;
-};
 
 // A first connect that fails after write_init_header() leaves this live process in the header
 // with the shutdown flag clear, when a receiver keeps the segment alive. The next cook would
-// then refuse its own segment. So until commit(), the destructor sets the flag and gives the
-// name back. A null view (a resize on the open mapping) makes it do nothing.
+// then refuse its own segment. So until commit(), the destructor sets the flag. A null view (a
+// resize on the open mapping) makes it do nothing.
 class UnfinishedSession {
 public:
-    UnfinishedSession(uint8_t* view, const SHMLayout& layout, cudalink::common::SenderNameClaim& claim)
-        : myView(view), myLayout(layout), myClaim(claim) {}
+    UnfinishedSession(uint8_t* view, const SHMLayout& layout) : myView(view), myLayout(layout) {}
     ~UnfinishedSession() {
         if (myView) {
             set_shutdown(myView, myLayout);
-            myClaim.release();
         }
     }
     UnfinishedSession(const UnfinishedSession&) = delete;
@@ -168,8 +90,60 @@ public:
 private:
     uint8_t* myView;
     SHMLayout myLayout;
-    cudalink::common::SenderNameClaim& myClaim;
 };
+
+// The device resources of a session that is not published yet. They free themselves.
+struct NewRing {
+    std::vector<cudalink::common::CudaDeviceBuffer> devPtrs;
+    std::vector<cudalink::common::CudaEventGuard> events;
+};
+
+// Fills 'ring' with one buffer and one event per slot. Returns the error; empty when it worked.
+std::string allocateRing(NewRing& ring, int numSlots, size_t allocSize) {
+    ring.devPtrs.resize(numSlots);
+    ring.events.resize(numSlots);
+    for (int slot = 0; slot < numSlots; ++slot) {
+        void* rawDevPtr = nullptr;
+        cudaError_t st = cudaMalloc(&rawDevPtr, allocSize);
+        if (st != cudaSuccess) {
+            return std::string("cudaMalloc failed: ") + cudaGetErrorString(st);
+        }
+        ring.devPtrs[slot].reset(rawDevPtr);
+
+        cudaEvent_t rawEvent = nullptr;
+        st = cudaEventCreateWithFlags(&rawEvent, cudaEventDisableTiming | cudaEventInterprocess);
+        if (st != cudaSuccess) {
+            return std::string("cudaEventCreateWithFlags failed: ") + cudaGetErrorString(st);
+        }
+        ring.events[slot].reset(rawEvent);
+    }
+    return {};
+}
+
+// Writes the IPC handles of 'ring' into the slots. Returns the error; empty when it worked.
+std::string exportRing(const NewRing& ring, uint8_t* view, const SHMLayout& layout) {
+    for (uint32_t slot = 0; slot < layout.num_slots(); ++slot) {
+        cudaIpcMemHandle_t memHandle;
+        cudaError_t st = cudaIpcGetMemHandle(&memHandle, ring.devPtrs[slot].get());
+        if (st != cudaSuccess) {
+            return std::string("cudaIpcGetMemHandle failed: ") + cudaGetErrorString(st);
+        }
+        cudaIpcEventHandle_t eventHandle;
+        st = cudaIpcGetEventHandle(&eventHandle, ring.events[slot].get());
+        if (st != cudaSuccess) {
+            return std::string("cudaIpcGetEventHandle failed: ") + cudaGetErrorString(st);
+        }
+        // Wire-protocol serialization: both handle structs are trivially-copyable, fixed-size
+        // CUDA IPC types (opaque byte blobs by design) written verbatim into the SHM byte
+        // buffer -- same category as ring_reader.cpp/ring_writer.cpp's atomic_ref casts.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        const auto* memHandleBytes = reinterpret_cast<const uint8_t*>(&memHandle);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        const auto* eventHandleBytes = reinterpret_cast<const uint8_t*>(&eventHandle);
+        write_slot_handle(view, layout, slot, memHandleBytes, eventHandleBytes);
+    }
+    return {};
+}
 
 } // namespace
 
@@ -224,7 +198,8 @@ void DestroyTOPInstance(TD::TOP_CPlusPlusBase* instance, TD::TOP_Context* contex
 
 } // extern "C"
 
-CudaLinkOutTOP::CudaLinkOutTOP(const TD::OP_NodeInfo*, TD::TOP_Context* context) : myContext(context) {
+CudaLinkOutTOP::CudaLinkOutTOP(const TD::OP_NodeInfo*, TD::TOP_Context* context)
+    : myContext(context), myAdmission(cudalink::common::admission_os(steadyNowMs)) {
     // Device alignment + IPC-capability probe + stream creation is shared with CudaLinkInTOP
     // (see cuda_device_session.h) -- only the stream-creation policy differs between the two,
     // which CudaDeviceSession's 'highPriorityStream' parameter captures. High-priority parity
@@ -347,7 +322,7 @@ void CudaLinkOutTOP::closeSegment() {
             SetEvent(asHandle(myDoorbellHandle));
         }
         // Zero the IPC handle bytes so a receiver that reconnects to a stale mapping
-        // (see the CreateFileMappingW name-reuse note in reallocate()) can't attempt to
+        // (see the CreateFileMappingW name-reuse note in openSegment()) can't attempt to
         // open handles this process is about to invalidate. Mirrors
         // exporter.py::_do_cleanup step 1.
         for (uint32_t slot = 0; slot < myLayout.num_slots(); ++slot) {
@@ -368,8 +343,7 @@ void CudaLinkOutTOP::closeSegment() {
         CloseHandle(asHandle(myDoorbellHandle));
         myDoorbellHandle = nullptr;
     }
-    myNameClaim.release();
-    myDirectoryClaim.release();
+    myAdmission.release();
 }
 
 void CudaLinkOutTOP::teardown() {
@@ -379,7 +353,7 @@ void CudaLinkOutTOP::teardown() {
 
     myConvertScratch.release();
     myConverted = false;
-    myRefusedName.reset();
+    myAdmission.reset();
 
     myLayout = SHMLayout(0);
     myAllocated = false;
@@ -437,33 +411,61 @@ void CudaLinkOutTOP::freeRetiredRings() {
 // format, or slot count.
 // ---------------------------------------------------------------------------
 
-void CudaLinkOutTOP::refuseName(const std::string& conflict) {
-    if (!myRefusedName.refused()) {
-        debugLog("refused: " + conflict);
+bool CudaLinkOutTOP::admitted(const Admission& answer) {
+    switch (answer.state) {
+        case Admission::State::Granted:
+            return true;
+        case Admission::State::Refused:
+            if (answer.first_refusal) {
+                debugLog("refused: " + answer.text);
+            }
+            myError = answer.text;
+            myStatus = "Refused: name in use";
+            return false;
+        case Admission::State::Waiting:
+            myWarning = answer.text;
+            myStatus = "Waiting for the name";
+            return false;
     }
-    myRefusedName.may_take(/*held=*/true, steadyNowMs());
-    myError = conflict;
-    myStatus = "Refused: name in use";
+    return false;
 }
 
-bool CudaLinkOutTOP::mayTakeName(const char* name) {
-    const std::string conflict = nameConflict(name);
-    if (!conflict.empty()) {
-        refuseName(conflict);
+bool CudaLinkOutTOP::openSegment(const char* name, const SHMLayout& layout,
+                                 cudalink::common::ShmViewGuard& segment) {
+    const std::wstring wname = widen(name);
+    LARGE_INTEGER sz;
+    sz.QuadPart = static_cast<LONGLONG>(layout.total_size());
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, sz.HighPart, sz.LowPart,
+                                  wname.c_str());
+    if (!m) {
+        myError = "CreateFileMappingW failed";
         return false;
     }
-    if (myRefusedName.may_take(/*held=*/false, steadyNowMs())) {
-        // Another sender can have claimed the name since the check above.
-        const uint32_t holder = myDirectoryClaim.take(name);
-        if (holder != 0) {
-            refuseName(senderConflict(name, holder));
-        }
-        return holder == 0;
+    // CreateFileMappingW returns a handle to an *existing* section (rather than failing) when a
+    // previous/crashed session left one under this name.
+    const bool preExisting = (GetLastError() == ERROR_ALREADY_EXISTS);
+
+    void* v = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (!v) {
+        CloseHandle(m);
+        myError = "MapViewOfFile failed";
+        return false;
     }
-    myWarning = std::string("'") + name + "' is free again; starting when it stays free for " +
-                std::to_string(cudalink::core::kRefusedNameFreeMs) + " ms";
-    myStatus = "Waiting for the name";
-    return false;
+    segment = cudalink::common::ShmViewGuard(m, static_cast<uint8_t*>(v));
+
+    if (!admitted(myAdmission.confirm(preExisting ? accessibleBytes(segment.view())
+                                                  : std::span<const uint8_t>()))) {
+        return false;
+    }
+    // Adopt the version of the earlier session, so our upcoming commit is still guaranteed to look
+    // different to any receiver that had seen that stale session.
+    if (preExisting) {
+        const uint64_t priorVersion = read_version(segment.view());
+        if (priorVersion > myVersion) {
+            myVersion = priorVersion;
+        }
+    }
+    return true;
 }
 
 // None of this function's CUDA calls (cudaMalloc, cudaIpcGetMemHandle, cudaEventCreate,
@@ -481,18 +483,24 @@ bool CudaLinkOutTOP::mayTakeName(const char* name) {
 // the bracket.
 bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireFormat& fmt, int numSlots,
                                 const char* name) {
-    // Before any GPU allocation: a refused TOP comes back here on every cook.
-    if (!myShmView && !mayTakeName(name)) {
+    // Reuse the existing SHM mapping when one is already open -- total_size() depends
+    // only on num_slots, and Numslots is disabled while Active
+    // (setNumslotsEnabled(!active) in checkParameterChanges), so a live reallocate never
+    // actually needs a different-sized mapping; only a true first connect needs to create one.
+    const bool firstConnect = (myShmView == nullptr);
+
+    // 1. Admit, before any GPU allocation: a refused TOP comes back here on every cook.
+    if (firstConnect && !admitted(myAdmission.ask(name))) {
         return false;
     }
-    UnfinishedClaim unfinishedClaim(myShmView ? nullptr : &myDirectoryClaim);
+    UnfinishedStart unfinishedStart(firstConnect ? &myAdmission : nullptr);
 
     const auto reallocStart = std::chrono::steady_clock::now();
     debugLog("reallocate: begin " + std::to_string(width) + "x" + std::to_string(height) +
              " numSlots=" + std::to_string(numSlots) + " formatKind=" + std::to_string(fmt.format_kind) +
              " bits=" + std::to_string(fmt.bits_per_comp) + " flags=" + std::to_string(fmt.flags));
 
-    // Build the entire NEW session into LOCAL storage first -- the live mySlotDevPtrs/
+    // 2. Allocate. Build the entire NEW session into LOCAL storage first -- the live mySlotDevPtrs/
     // mySlotEvents/myShmView/myShmHandle members are left completely untouched until the
     // new session is fully written and committed below. This fixes a real, live-observed
     // race: the previous implementation freed the OLD device resources and bumped
@@ -501,11 +509,6 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
     // to memory that was stale or already freed (transient red error badge that
     // self-healed one poll later). On any failure below, only these locals are cleaned
     // up and the TOP keeps running its previous (still-valid, untouched) session.
-    // Guard vectors free themselves automatically on any early return below -- no
-    // hand-duplicated cleanup lambda needed (see src/common/raii_handles.h).
-    std::vector<cudalink::common::CudaDeviceBuffer> newDevPtrs(numSlots);
-    std::vector<cudalink::common::CudaEventGuard> newEvents(numSlots);
-
     const SHMLayout layout(static_cast<uint32_t>(numSlots));
     const size_t itemsize = fmt.bits_per_comp / cudalink::core::BITS_PER_BYTE;
     const size_t bufferSize = static_cast<size_t>(width) * height * fmt.num_comps * itemsize;
@@ -523,118 +526,31 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
         ((bufferSize + kIpcAllocAlignment - 1) / kIpcAllocAlignment) * kIpcAllocAlignment;
     debugLog("reallocate: sizing data=" + std::to_string(bufferSize) + " alloc=" + std::to_string(allocSize));
 
-    for (int slot = 0; slot < numSlots; ++slot) {
-        void* rawDevPtr = nullptr;
-        cudaError_t st = cudaMalloc(&rawDevPtr, allocSize);
-        if (st != cudaSuccess) {
-            myError = std::string("cudaMalloc failed: ") + cudaGetErrorString(st);
-            return false;
-        }
-        newDevPtrs[slot].reset(rawDevPtr);
-
-        cudaEvent_t rawEvent = nullptr;
-        st = cudaEventCreateWithFlags(&rawEvent, cudaEventDisableTiming | cudaEventInterprocess);
-        if (st != cudaSuccess) {
-            myError = std::string("cudaEventCreateWithFlags failed: ") + cudaGetErrorString(st);
-            return false;
-        }
-        newEvents[slot].reset(rawEvent);
+    NewRing ring;
+    myError = allocateRing(ring, numSlots, allocSize);
+    if (!myError.empty()) {
+        return false;
     }
 
-    // Reuse the existing SHM mapping when one is already open -- total_size() depends
-    // only on num_slots, and Numslots is disabled while Active
-    // (setNumslotsEnabled(!active) in checkParameterChanges), so a live reallocate (this
-    // path) never actually needs a different-sized mapping; only a true first connect
-    // needs to create one.
-    const bool needNewMapping = (myShmView == nullptr);
-    // Only populated inside the needNewMapping branch below -- when reusing the existing
-    // mapping, this guard stays empty and its destructor is a no-op, so the live
-    // myShmHandle/myShmView members are never at risk of being torn down by it.
+    // 3. Open the segment, on a first connect only: else the guards stay empty, so the live
+    // myShmHandle/myShmView are never at risk of being torn down by them. The second guard is
+    // declared last, so it runs before the first one unmaps the view.
     cudalink::common::ShmViewGuard newMapping;
-    HANDLE mapping = needNewMapping ? nullptr : asHandle(myShmHandle);
-    uint8_t* view = needNewMapping ? nullptr : myShmView;
-    bool preExisting = false;
-
-    if (needNewMapping) {
-        const std::wstring wname = widen(name);
-        LARGE_INTEGER sz;
-        sz.QuadPart = static_cast<LONGLONG>(layout.total_size());
-        HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, sz.HighPart, sz.LowPart,
-                                      wname.c_str());
-        if (!m) {
-            myError = "CreateFileMappingW failed";
-            return false;
-        }
-        // CreateFileMappingW returns a handle to an *existing* section (rather than
-        // failing) when a previous/crashed session left one under this name. If so,
-        // adopt its version so our upcoming commit is still guaranteed to look different
-        // to any receiver that had seen that stale session.
-        preExisting = (GetLastError() == ERROR_ALREADY_EXISTS);
-
-        void* v = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-        if (!v) {
-            CloseHandle(m);
-            myError = "MapViewOfFile failed";
-            return false;
-        }
-        newMapping = cudalink::common::ShmViewGuard(m, static_cast<uint8_t*>(v));
-        mapping = newMapping.mapping();
-        view = newMapping.view();
+    if (firstConnect && !openSegment(name, layout, newMapping)) {
+        return false;
     }
+    uint8_t* view = firstConnect ? newMapping.view() : myShmView;
+    UnfinishedSession unfinished(firstConnect ? view : nullptr, layout);
 
-    if (needNewMapping) {
-        // Again, now that the segment is open: a sender can have started during the
-        // allocations above. One that is in the sender directory cannot; an older sender can.
-        std::string conflict = preExisting ? segmentConflict(name, view) : std::string();
-        if (conflict.empty() && !myNameClaim.take(name)) {
-            conflict = inProcessConflict(name);
-        }
-        if (!conflict.empty()) {
-            refuseName(conflict);
-            return false;
-        }
-    }
-    if (preExisting) {
-        const uint64_t priorVersion = read_version(view);
-        if (priorVersion > myVersion) {
-            myVersion = priorVersion;
-        }
-    }
-
-    // Armed for a new mapping only. Declared after newMapping, so it runs before that guard
-    // unmaps the view.
-    UnfinishedSession unfinished(needNewMapping ? view : nullptr, layout, myNameClaim);
-
-    // Write everything the new session needs BEFORE bumping version below. While this
+    // 4. Publish. Write everything the new session needs BEFORE bumping version below. While this
     // executes, 'version' on the wire (when reusing the mapping) still names the OLD
     // session, so a concurrently-polling receiver correctly reports no change yet --
     // ring_writer::commit_version's release store is the only thing that makes this
     // visible.
     write_init_header(view, layout, static_cast<uint32_t>(numSlots), GetCurrentProcessId());
-    for (int slot = 0; slot < numSlots; ++slot) {
-        cudaIpcMemHandle_t memHandle;
-        // No manual "if (needNewMapping) { UnmapViewOfFile/CloseHandle }" here -- newMapping
-        // (and newDevPtrs/newEvents) clean themselves up when this function returns,
-        // whether or not a new mapping was created this call.
-        cudaError_t st = cudaIpcGetMemHandle(&memHandle, newDevPtrs[slot].get());
-        if (st != cudaSuccess) {
-            myError = std::string("cudaIpcGetMemHandle failed: ") + cudaGetErrorString(st);
-            return false;
-        }
-        cudaIpcEventHandle_t eventHandle;
-        st = cudaIpcGetEventHandle(&eventHandle, newEvents[slot].get());
-        if (st != cudaSuccess) {
-            myError = std::string("cudaIpcGetEventHandle failed: ") + cudaGetErrorString(st);
-            return false;
-        }
-        // Wire-protocol serialization: both handle structs are trivially-copyable, fixed-size
-        // CUDA IPC types (opaque byte blobs by design) written verbatim into the SHM byte
-        // buffer -- same category as ring_reader.cpp/ring_writer.cpp's atomic_ref casts.
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        const auto* memHandleBytes = reinterpret_cast<const uint8_t*>(&memHandle);
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        const auto* eventHandleBytes = reinterpret_cast<const uint8_t*>(&eventHandle);
-        write_slot_handle(view, layout, static_cast<uint32_t>(slot), memHandleBytes, eventHandleBytes);
+    myError = exportRing(ring, view, layout);
+    if (!myError.empty()) {
+        return false;
     }
 
     Metadata newMetadata{width,
@@ -672,20 +588,22 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
     retireRing();
     // release() hands each guard's resource over to the raw-pointer members without
     // freeing it -- from here on the member vectors own them, same as before.
-    mySlotDevPtrs.reserve(newDevPtrs.size());
-    for (auto& guard : newDevPtrs) {
+    mySlotDevPtrs.reserve(ring.devPtrs.size());
+    for (auto& guard : ring.devPtrs) {
         mySlotDevPtrs.push_back(guard.release());
     }
-    mySlotEvents.reserve(newEvents.size());
-    for (auto& guard : newEvents) {
+    mySlotEvents.reserve(ring.events.size());
+    for (auto& guard : ring.events) {
         mySlotEvents.push_back(guard.release());
     }
 
-    myShmView = view;
-    myShmHandle = mapping;
-    newMapping.release(); // ownership transferred to myShmHandle/myShmView above
+    if (firstConnect) {
+        myShmView = view;
+        myShmHandle = newMapping.mapping();
+        newMapping.release(); // ownership transferred to myShmHandle/myShmView above
+    }
     unfinished.commit();
-    unfinishedClaim.commit();
+    unfinishedStart.commit();
     myLayout = layout;
     myMetadata = newMetadata;
     myWidth = width;

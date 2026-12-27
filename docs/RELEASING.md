@@ -11,7 +11,8 @@ it. For the branch rules, see [BRANCHING.md](BRANCHING.md).
 - In `CHANGELOG.md`, rename `[Unreleased]` to `[X.Y.Z] - <date>` and add a new empty
   `[Unreleased]`. This section becomes the release notes, word for word.
 - Add the glue of the **previous** release from its tag as
-  `tests/td/fixtures/glue_v<previous>/`: the six files that the folders beside it have.
+  `tests/td/fixtures/glue_v<previous>/`: the six files that the folders beside it have
+  (`glue_v2.5.0` also has two callback DATs, which `tests/td/test_frame_cycle.py` runs).
 
 ## 2. The `.tox` and the example project
 

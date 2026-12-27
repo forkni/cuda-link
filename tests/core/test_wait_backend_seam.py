@@ -62,8 +62,8 @@ class _LocalFakeWaitBackend:
 def _engage_native_seam(imp, backend, *, doorbell_handle: int = 0xDEAD_BEEF, event_value: int = 0x1234_5678):
     """Wire an Importer built via make_connected_importer() to take the native branch.
 
-    make_connected_importer() uses Importer.from_connection(), which never calls
-    _open_ipc_slots — so _wait_backend/doorbell_handle must be set directly here,
+    make_connected_importer() uses Importer.from_connection(), which makes no
+    connect — so _wait_backend/doorbell_handle must be set directly here,
     mirroring how existing tests inject imp._conn.ipc_events[0] = mock_event.
     """
     imp._wait_backend = backend
@@ -105,7 +105,7 @@ def test_ready_spin_updates_spin_counters_and_returns_waited_us(managed_importer
     call = backend.calls[0]
     assert call["event_ptr"] == 0x1234_5678
     assert call["doorbell_handle"] == 0xDEAD_BEEF
-    # _try_acquire() bumps self._last_write_idx to the just-acquired slot's
+    # The session sets last_write_idx to the just-acquired slot's
     # write_idx BEFORE _wait_for_slot runs, so the native call sees write_idx=1
     # (this frame's value), not the pre-acquire 0 — correct: the lost-wakeup
     # pre-check needs "value we've now seen" to detect a newer frame mid-wait.

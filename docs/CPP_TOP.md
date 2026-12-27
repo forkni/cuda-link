@@ -150,6 +150,12 @@ in `cpp_top/tests/fixtures/`. `scripts/gen_golden_shm.py` writes those images th
 `src/cuda_link/shm_protocol.py`, which is the source of truth for the wire layout. The test
 runs the same writes through `ring_writer` and compares the bytes. Then it runs
 `acquire_slot` on the Python images (NoFrame, NewFrame, Shutdown, VersionChanged).
+It also tests `SenderConnection` (`core/sender_connection.h`), which decides at each cook of the
+In TOP if there is a slot to show: a restart, a crash, a clean close, the frame wait. These tests
+need no GPU, so CI runs them.
+
+`in_top_tests` and `out_top_tests` run the TOP classes with fakes of the TouchDesigner
+interfaces. They need a GPU. CI has none and skips them.
 
 ```bat
 ctest --preset ninja-tooling
@@ -251,9 +257,11 @@ not run (TouchDesigner 2025.33550, 2026-12-26). So the status in the Info DAT st
 last cook, and a TOP that has started keeps its segment and its name. The code for a missing input
 ("no input connected") runs only in `out_top_tests`, whose fakes cook the TOP in that state too.
 
-The code is `core/sender_liveness.h` (the segment rule and the 1 second rule) and
-`common/sender_names.h` (the process check and the names that this DLL holds), with the sender
-directory of the next section.
+The code is `core/sender_admission.h`: the order of the checks, the claim of the name and the texts of
+the errors. It has no Windows call, so `topcore_tests` checks the order without a GPU.
+`common/sender_admission_win.h` gives it the answers of Windows. The parts are `core/sender_liveness.h`
+(the segment rule and the 1 second rule), `common/sender_names.h` (the process check and the names that
+this DLL holds) and the sender directory of the next section.
 `cpp_top/tests/out_top_tests.cpp` runs the Out TOP class with fakes of the TouchDesigner interfaces
 and with CUDA calls that fail on request. It runs in ctest when a GPU is present.
 
@@ -292,7 +300,8 @@ While another receiver holds the segment of the dead sender, the In TOP does not
 sender that runs as administrator cannot be watched from a TouchDesigner that does not. The In TOP
 then keeps the connection, as it did before 2.4.0.
 
-The code is `common/process_watch.h`. `cpp_top/tests/in_top_tests.cpp` runs the In TOP class with a
+The rule is in `core/sender_connection.cpp`, and the handle to the process in
+`common/process_watch.h`. `cpp_top/tests/in_top_tests.cpp` runs the In TOP class with a
 child process that the test ends. It runs in ctest when a GPU is present.
 
 ## In TOP parameters
@@ -901,7 +910,7 @@ These steps still block TD's main thread:
   refuse a name to a sender, or offer a name in a menu. The readers check each field.
 - cuda-link does not authenticate the sender. Use it on a machine whose processes you trust.
 - The In TOP reads the segment as untrusted input. It refuses a wrong magic, a `num_slots` of
-  0 or more than 64, a layout larger than the mapped size, and metadata with a zero size or a
+  0 or more than 10, a layout larger than the mapped size, and metadata with a zero size or a
   `data_size` that does not agree with the width, height and format. It shows the reason in
   `last_error`.
 

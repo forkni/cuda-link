@@ -38,6 +38,7 @@ class _Sender:
         self.shm = SharedMemory(name=name, create=True, size=self.layout.total_size)
         buf = self.layout.build_buffer(version=self.version, write_idx=self.write_idx)
         self.shm.buf[: len(buf)] = buf
+        self.shm.buf[self.layout.mem_handle_offset(0)] = 0x01  # a written memory handle
         if shape is not None:
             self.write_metadata(shape, dtype)
 

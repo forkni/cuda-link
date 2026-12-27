@@ -514,68 +514,6 @@ def test_receiver_import_frame_lazy_retry_without_shm() -> None:
     assert result is False, "import_frame() must return False when uninitialized and SHM absent"
 
 
-def test_receiver_import_frame_shutdown_byte_calls_cleanup() -> None:
-    """import_frame() must call cleanup() when the SHM shutdown byte is set.
-
-    Drives the shutdown-detection branch (TDReceiver:191-194). Pre-fix this path
-    called self.cleanup_receiver() which no longer exists on TDReceiverEngine after
-    the engine-split refactor, producing an AttributeError every time the sender
-    disconnected or restarted.
-    """
-    from multiprocessing import shared_memory
-
-    from CUDAIPCExtension import CUDAIPCExtension
-
-    host = _make_receiver_host("dummy_shm_xyz", num_slots=3)
-    ext = CUDAIPCExtension(None, host=host)
-    engine = ext._engine
-
-    shm = shared_memory.SharedMemory(name="test_rx_shutdown_regression_xyz", create=True, size=1024)
-    try:
-        engine.shm_handle = shm  # uses shm_handle property → _connection.shm_handle
-        layout = SHMLayout(0)
-        engine._connection.num_slots = 0
-        engine._connection.layout = layout
-        engine._connection.shutdown_offset = layout.shutdown_offset
-        engine._connection.ipc_version = 1
-        engine._connection.dev_ptrs = []
-        engine._connection.ipc_events = []
-        engine._connection.stream = None
-        engine.cuda = None
-        engine._initialized = True
-
-        shm.buf[layout.shutdown_offset] = 1  # mark shutdown byte
-
-        result = engine.import_frame(None)  # type: ignore[arg-type]
-        assert result is False
-        assert engine._initialized is False, "cleanup() must reset _initialized"
-    finally:
-        shm.close()
-        shm.unlink()
-
-
-def test_receiver_cleanup_resets_retry_backoff() -> None:
-    """cleanup() must drop the backoff left by the previous connect loop.
-
-    Otherwise the first reconnect attempt after a sender drop waits up to the last
-    backoff interval (120 frames) instead of retrying on the next frame.
-    """
-    from CUDAIPCExtension import CUDAIPCExtension
-
-    host = _make_receiver_host("nonexistent_shm_retry_reset_xyz", num_slots=3)
-    engine = CUDAIPCExtension(None, host=host)._engine
-    engine._retry.connect_attempts = 9
-    engine._retry.retry_interval_frames = 120
-    engine._initialized = True
-
-    engine.cleanup()
-
-    assert engine._retry.retry_interval_frames == 1
-    assert engine._retry.connect_attempts == 0
-    assert engine.import_frame(None) is False  # type: ignore[arg-type]
-    assert engine._retry.connect_attempts == 1, "first frame after cleanup must attempt a reconnect"
-
-
 # ---------------------------------------------------------------------------
 # Public API shape — no CUDA required
 # ---------------------------------------------------------------------------

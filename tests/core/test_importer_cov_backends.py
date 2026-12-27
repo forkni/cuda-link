@@ -209,19 +209,17 @@ def test_numpy_backend_prepare_builds_when_numpy_is_none() -> None:
 
 
 def test_numpy_backend_prepare_closes_and_rebuilds_on_format_change() -> None:
-    from cuda_link.importer import Format
-
-    imp = make_connected_importer(shape=(4, 4, 4), with_numpy=False)
-    imp._conn.cuda = FakeCUDAAdapter()
-    backend = _NumpyBackend(imp)
-    backend.prepare(imp)
-    old_numpy = imp._numpy
+    first = make_connected_importer(shape=(4, 4, 4), with_numpy=False)
+    first._conn.cuda = FakeCUDAAdapter()
+    _NumpyBackend(first).prepare(first)
+    old_numpy = first._numpy
     close_spy = MagicMock(wraps=old_numpy.close)
     old_numpy.close = close_spy
 
-    # Change format to force needs_rebuild() -> True.
-    imp._format = Format.from_overrides((8, 8, 4), "uint8")
-    backend.prepare(imp)
+    # An importer of another format, with the buffer of the first one: needs_rebuild() -> True.
+    imp = make_connected_importer(shape=(8, 8, 4), numpy=old_numpy)
+    imp._conn.cuda = FakeCUDAAdapter()
+    _NumpyBackend(imp).prepare(imp)
 
     close_spy.assert_called_once_with()
     assert imp._numpy is not old_numpy

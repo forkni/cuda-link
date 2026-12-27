@@ -43,6 +43,9 @@ public:
         if (myMapping) {
             view = static_cast<uint8_t*>(MapViewOfFile(myMapping, access, 0, 0, size));
         }
+        if (!view) {
+            error = GetLastError();
+        }
     }
     ~MappedView() {
         if (view) UnmapViewOfFile(view);
@@ -60,6 +63,7 @@ public:
     }
 
     uint8_t* view = nullptr;
+    DWORD error = ERROR_SUCCESS; // why there is no view
 
 private:
     HANDLE myMapping;

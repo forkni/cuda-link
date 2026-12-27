@@ -1,11 +1,11 @@
 """
 Characterization tests for callbacks_template.py (Execute DAT: onFrameStart / onFrameEnd
-/ onExit) -- previously had zero coverage of any kind.
+/ onExit): each callback looks up the extension and forwards the event to it.
 
 Like script_top_callbacks.py and parexecute_callbacks.py, this module references the
-TD-injected globals `parent()` and `op()`, which don't exist when imported standalone;
-tests monkeypatch the module's `parent`/`op` names (raising=False, since they aren't
-normal module attributes pre-patch).
+TD-injected global `parent()`, which doesn't exist when imported standalone; tests
+monkeypatch the module's `parent` name (raising=False, since it isn't a normal module
+attribute pre-patch).
 
 Two failure modes are exercised for every callback, matching the reported bug:
   - `parent().ext.CUDAIPCExtension` evaluates to None (extension absent) -- the case the
@@ -62,138 +62,65 @@ _MISSING_EXTENSION_PATCHES = [
 
 
 class _StubExt:
-    def __init__(self, mode: str = "Sender", has_new_frame: bool = True) -> None:
-        self.mode = mode
-        self._has_new_frame = has_new_frame
-        self.deferred_cleanup_calls = 0
-        self.export_frame_calls = 0
-        self.cleanup_calls = 0
-        self.update_receiver_format_calls: list[object] = []
+    def __init__(self) -> None:
+        self.calls: list[str] = []
 
-    def _check_deferred_cleanup(self) -> None:
-        self.deferred_cleanup_calls += 1
+    def on_frame_start(self) -> None:
+        self.calls.append("on_frame_start")
 
-    def has_new_frame(self) -> bool:
-        return self._has_new_frame
-
-    def update_receiver_format(self, import_buffer: object) -> None:
-        self.update_receiver_format_calls.append(import_buffer)
-
-    def export_frame(self) -> None:
-        self.export_frame_calls += 1
+    def on_frame_end(self) -> None:
+        self.calls.append("on_frame_end")
 
     def cleanup(self) -> None:
-        self.cleanup_calls += 1
-
-
-class _StubImportBuffer:
-    def __init__(self) -> None:
-        self.cook_calls: list[bool] = []
-
-    def cook(self, force: bool = False) -> None:
-        self.cook_calls.append(force)
+        self.calls.append("cleanup")
 
 
 # ---------------------------------------------------------------------------
-# onFrameStart
+# onFrameStart, onFrameEnd: the DAT decides nothing. What a frame does is in
+# tests/td/test_frame_cycle.py.
 # ---------------------------------------------------------------------------
 
-
-@pytest.mark.parametrize("patch_parent", _MISSING_EXTENSION_PATCHES)
-def test_onframestart_without_extension_returns_normally(
-    monkeypatch: pytest.MonkeyPatch, patch_parent: Callable[[pytest.MonkeyPatch], None]
-) -> None:
-    """ext-raises reproduces the reported bug: it fired every frame in production. `op` is
-    left undefined, so a callback that went on to look up ImportBuffer raises NameError."""
-    patch_parent(monkeypatch)
-    assert callbacks_template.onFrameStart(1) is None
-
-
-def test_onframestart_sender_runs_deferred_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(mode="Sender")
-    _patch_parent(monkeypatch, ext)
-    callbacks_template.onFrameStart(1)
-    assert ext.deferred_cleanup_calls == 1
-
-
-def test_onframestart_receiver_no_import_buffer_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(mode="Receiver")
-    _patch_parent(monkeypatch, ext)
-    monkeypatch.setattr(callbacks_template, "op", lambda name: None, raising=False)
-    callbacks_template.onFrameStart(1)
-    assert ext.update_receiver_format_calls == []
-    assert ext.deferred_cleanup_calls == 1  # a Mode change can leave a ring of the Sender
-
-
-def test_onframestart_receiver_skips_cook_without_new_frame(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(mode="Receiver", has_new_frame=False)
-    _patch_parent(monkeypatch, ext)
-    import_buffer = _StubImportBuffer()
-    monkeypatch.setattr(callbacks_template, "op", lambda name: import_buffer, raising=False)
-
-    callbacks_template.onFrameStart(1)
-
-    assert import_buffer.cook_calls == []
-    assert ext.update_receiver_format_calls == []
-
-
-@pytest.mark.parametrize(
-    ("rescued", "expected_cooks"), [(True, [True]), (False, [])], ids=["wait_got_frame", "wait_timed_out"]
+_FRAME_EVENTS = pytest.mark.parametrize(
+    ("callback", "event"), [("onFrameStart", "on_frame_start"), ("onFrameEnd", "on_frame_end")]
 )
-def test_onframestart_receiver_frame_wait_decides_the_cook(
-    monkeypatch: pytest.MonkeyPatch, rescued: bool, expected_cooks: list[bool]
-) -> None:
-    """No new frame at the poll: ImportBuffer cooks only when the Framewaitms wait got one."""
-    ext = _StubExt(mode="Receiver", has_new_frame=False)
-    ext.wait_for_new_frame = lambda: rescued
+
+
+@_FRAME_EVENTS
+def test_a_frame_callback_forwards_to_the_extension(monkeypatch: pytest.MonkeyPatch, callback: str, event: str) -> None:
+    ext = _StubExt()
     _patch_parent(monkeypatch, ext)
-    import_buffer = _StubImportBuffer()
-    monkeypatch.setattr(callbacks_template, "op", lambda name: import_buffer, raising=False)
-
-    callbacks_template.onFrameStart(1)
-
-    assert import_buffer.cook_calls == expected_cooks
+    getattr(callbacks_template, callback)(1)
+    assert ext.calls == [event]
 
 
-def test_onframestart_receiver_force_cooks_import_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(mode="Receiver", has_new_frame=True)
-    _patch_parent(monkeypatch, ext)
-    import_buffer = _StubImportBuffer()
-    monkeypatch.setattr(callbacks_template, "op", lambda name: import_buffer, raising=False)
-
-    callbacks_template.onFrameStart(1)
-
-    assert import_buffer.cook_calls == [True]
-    assert ext.update_receiver_format_calls == [import_buffer]
-
-
-# ---------------------------------------------------------------------------
-# onFrameEnd
-# ---------------------------------------------------------------------------
-
-
+@_FRAME_EVENTS
 @pytest.mark.parametrize("patch_parent", _MISSING_EXTENSION_PATCHES)
-def test_onframeend_without_extension_returns_normally(
-    monkeypatch: pytest.MonkeyPatch, patch_parent: Callable[[pytest.MonkeyPatch], None]
+def test_a_frame_callback_without_extension_returns_normally(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_parent: Callable[[pytest.MonkeyPatch], None],
+    callback: str,
+    event: str,  # noqa: ARG001
 ) -> None:
-    """ext-raises reproduces the reported bug for the Frame End toggle. Without the
-    `ext is None` guard, `ext.mode` raises AttributeError here."""
+    """ext-raises reproduces the reported bug: it fired every frame in production."""
     patch_parent(monkeypatch)
-    assert callbacks_template.onFrameEnd(1) is None
+    assert getattr(callbacks_template, callback)(1) is None
 
 
-def test_onframeend_sender_exports_frame(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(mode="Sender")
-    _patch_parent(monkeypatch, ext)
-    callbacks_template.onFrameEnd(1)
-    assert ext.export_frame_calls == 1
+@_FRAME_EVENTS
+def test_a_frame_callback_with_an_older_extension_prints_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], callback: str, event: str
+) -> None:
+    """The DAT was pasted into a component whose extension does not have the frame events."""
+    monkeypatch.setattr(callbacks_template, "_old_extension_reported", False)
+    _patch_parent(monkeypatch, types.SimpleNamespace(ownerComp="/project1/CUDAIPCLink"))
 
+    for _ in range(3):
+        getattr(callbacks_template, callback)(1)
 
-def test_onframeend_receiver_does_not_export(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(mode="Receiver")
-    _patch_parent(monkeypatch, ext)
-    callbacks_template.onFrameEnd(1)
-    assert ext.export_frame_calls == 0
+    assert capsys.readouterr().out == (
+        "[CUDA-Link] /project1/CUDAIPCLink: this callbacks DAT needs a newer CUDAIPCExtension "
+        f"(it has no {event}). No frame is sent or received. Update the component.\n"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +142,7 @@ def test_onexit_calls_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     ext = _StubExt()
     _patch_parent(monkeypatch, ext)
     callbacks_template.onExit()
-    assert ext.cleanup_calls == 1
+    assert ext.calls == ["cleanup"]
 
 
 # ---------------------------------------------------------------------------
@@ -229,86 +156,3 @@ def test_required_td_callback_stub_exists_and_returns_none(name: str) -> None:
     callback = getattr(callbacks_template, name)
     assert callable(callback)
     assert callback() is None
-
-
-# ---------------------------------------------------------------------------
-# One-time parameter resync: the Execute DAT only starts it. What it does is the
-# extension's (CUDAIPCExtension.resync_pars, tests/td/test_extension_par_changes.py).
-# ---------------------------------------------------------------------------
-
-
-class _ResyncExt(_StubExt):
-    def __init__(self, mode: str = "Sender", resync_to_mode: str | None = None) -> None:
-        super().__init__(mode=mode)
-        self.resyncs = 0
-        self._resync_to_mode = resync_to_mode
-
-    def resync_pars(self) -> None:
-        self.resyncs += 1
-        if self._resync_to_mode is not None:
-            self.mode = self._resync_to_mode
-
-
-def test_resync_runs_once_per_extension() -> None:
-    ext = _ResyncExt()
-    callbacks_template._resync_params_once(ext)
-    callbacks_template._resync_params_once(ext)
-    assert ext.resyncs == 1
-
-
-def test_resync_repeats_while_the_extension_asks_for_it() -> None:
-    """TD runs Frame Start inside loadTox(): the extension asks for calls until the next frame."""
-
-    class _Again(_StubExt):
-        answers = [True, True, False]
-        resyncs = 0
-
-        def resync_pars(self) -> bool:
-            self.resyncs += 1
-            return self.answers[self.resyncs - 1]
-
-    ext = _Again()
-    for _ in range(5):
-        callbacks_template._resync_params_once(ext)
-    assert ext.resyncs == 3
-
-
-def test_resync_new_extension_instance_checks_again() -> None:
-    """An extension re-init (a new instance) gets its own check."""
-    first, second = _ResyncExt(), _ResyncExt()
-    callbacks_template._resync_params_once(first)
-    callbacks_template._resync_params_once(second)
-    assert (first.resyncs, second.resyncs) == (1, 1)
-
-
-def test_resync_error_does_not_raise() -> None:
-    class _Boom(_StubExt):
-        def resync_pars(self) -> None:
-            raise RuntimeError("resync failed")
-
-    assert callbacks_template._resync_params_once(_Boom()) is None
-
-
-def test_resync_extension_without_resync_pars_does_not_raise() -> None:
-    """A 2.0.0 extension under a newer Execute DAT has no resync_pars()."""
-    assert callbacks_template._resync_params_once(_StubExt()) is None
-
-
-def test_onframestart_resyncs_before_mode_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The resync runs first, so a Mode change takes effect on that same frame."""
-    ext = _ResyncExt(mode="Sender", resync_to_mode="Receiver")
-    _patch_parent(monkeypatch, ext)
-    import_buffer = _StubImportBuffer()
-    monkeypatch.setattr(callbacks_template, "op", lambda name: import_buffer, raising=False)
-    callbacks_template.onFrameStart(1)
-    assert ext.resyncs == 1
-    assert import_buffer.cook_calls == [True]  # the Receiver path ran
-
-
-def test_onframeend_resyncs_before_export(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A loadTox() in mid-frame reaches Frame End first: a Receiver must not export."""
-    ext = _ResyncExt(mode="Sender", resync_to_mode="Receiver")
-    _patch_parent(monkeypatch, ext)
-    callbacks_template.onFrameEnd(1)
-    assert ext.resyncs == 1
-    assert ext.export_frame_calls == 0
