@@ -11,7 +11,9 @@ carrying `.status.name` / `.waited_us` satisfies what `_wait_for_slot` needs.
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import struct
+import sys
 from dataclasses import dataclass
 from enum import Enum, auto
 
@@ -275,6 +277,58 @@ def test_wait_backend_defaults_to_none_and_python_path_is_unaffected(managed_imp
     imp._conn.ipc_events[0] = None  # no-event path
     result = imp.get_frame_numpy()
     assert result.outcome is ImportOutcome.NEW_FRAME
+
+
+def _importer_properties_read(fn) -> list[str]:
+    """The names of the Importer properties that fn() reads, one entry for each read."""
+    getters = {
+        value.fget.__code__: name for name, value in vars(importer_mod.Importer).items() if isinstance(value, property)
+    }
+    read: list[str] = []
+
+    def hook(frame, event, arg) -> None:  # noqa: ARG001
+        if event == "call" and frame.f_code in getters:
+            read.append(getters[frame.f_code])
+
+    before = sys.getprofile()
+    sys.setprofile(hook)
+    try:
+        fn()
+    finally:
+        sys.setprofile(before)
+    return read
+
+
+def test_a_new_frame_reads_no_importer_property(managed_importer) -> None:
+    """A property read is a Python call, and this path runs for each frame.
+
+    2.6.0 read ``_conn`` and ``_last_write_idx`` twice each for a frame: about 0.7 us more in
+    a 22 us get_frame() at 60 fps, where each call starts on a thread that just woke up.
+    """
+    imp = managed_importer(write_idx=1)
+    _engage_native_seam(imp, _LocalFakeWaitBackend())
+    outcomes: list[ImportOutcome] = []
+
+    read = _importer_properties_read(lambda: outcomes.append(imp.get_frame_numpy().outcome))
+
+    assert outcomes == [ImportOutcome.NEW_FRAME]
+    assert read == []
+
+
+def test_the_wait_for_the_next_frame_reads_no_importer_property(
+    managed_importer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other half of a receiver's loop: the call that finds no frame, then the doorbell wait."""
+    imp = managed_importer(write_idx=1, last_write_idx=1)
+    _engage_native_seam(imp, _LocalFakeWaitBackend())
+    imp._policy = dataclasses.replace(imp._policy, doorbell=True)
+    monkeypatch.setattr(importer_mod._doorbell, "wait", lambda handle, ms: False)  # noqa: ARG005
+    results: list[object] = []
+
+    read = _importer_properties_read(lambda: results.extend((imp.get_frame_numpy().outcome, imp.wait_for_doorbell(0))))
+
+    assert results == [ImportOutcome.NO_FRAME, False]
+    assert read == []
 
 
 def test_for_testing_policy_forces_python_wait_backend() -> None:

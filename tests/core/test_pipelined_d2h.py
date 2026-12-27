@@ -83,7 +83,7 @@ def _make_conn_and_backend(nb: NumpyBuffers, shape=(4, 4, 4), dtype=np.uint8):
     fmt = _make_fmt(shape, dtype)
     mock_imp = MagicMock()
     mock_imp._numpy = nb
-    mock_imp._format = fmt
+    mock_imp._session.fmt = fmt  # the backend reads the session, not the Importer's properties
     mock_imp._policy = MagicMock()
 
     backend = _NumpyBackend(mock_imp)

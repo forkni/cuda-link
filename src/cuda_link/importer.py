@@ -1507,12 +1507,13 @@ class _NumpyBackend:
         self._imp = importer
 
     def prepare(self, importer: Importer) -> None:
-        fmt = importer._format
+        session = importer._session
+        fmt = session.fmt
         if importer._numpy is None or importer._numpy.needs_rebuild(fmt):
             if importer._numpy is not None:
                 importer._numpy.close()
             importer._numpy = NumpyBuffers.build(
-                importer._conn,
+                session.conn,
                 fmt,
                 num_streams=importer._policy.d2h_num_streams,
                 high_priority=importer._policy.d2h_stream_high_priority,
@@ -1525,8 +1526,7 @@ class _NumpyBackend:
 
     def materialize(self, conn: IPCConnection, read_slot: int) -> Any:
         nb = self._imp._numpy
-        fmt = self._imp._format
-        nbytes = fmt.frame_nbytes
+        nbytes = self._imp._session.fmt.frame_nbytes
         with _nvtx.verbose_range("cudalink.importer.d2h_copy", self.nvtx_color):
             if nb.pipelined:
                 if nb.priming:
@@ -1808,6 +1808,9 @@ class Importer:
 
     # ------------------------------------------------------------------
     # Connection state, owned by the session
+    #
+    # These properties are for the code that runs at a connect, a restart or a status read.
+    # The code that runs for each frame reads self._session: a property read is a Python call.
     # ------------------------------------------------------------------
 
     @property
@@ -2057,14 +2060,16 @@ class Importer:
 
         Returns wait time in microseconds. Raises TimeoutError on timeout.
         """
-        conn = self._conn
+        session = self._session
+        conn = session.conn
+        last_write_idx = session.last_write_idx
         policy = self._policy
         wait_start = time.perf_counter()
         deadline = wait_start + self._spec.timeout_ms / 1000
 
         # This frame already burned a full timeout_ms: look at the event once instead of
         # blocking again, so polling a stuck producer stays cheap.
-        if self._timed_out_write_idx == self._last_write_idx and conn.ipc_events[slot]:
+        if self._timed_out_write_idx == last_write_idx and conn.ipc_events[slot]:
             if conn.cuda.query_event(conn.ipc_events[slot]):
                 return (time.perf_counter() - wait_start) * 1_000_000
             raise ProducerTimeoutError(f"IPC event still not signaled (slot={slot})")
@@ -2085,7 +2090,7 @@ class Importer:
                 int(evt.value),
                 int(conn.doorbell_handle),
                 0,
-                self._last_write_idx,
+                last_write_idx,
                 policy.wait_spin_us,
                 int(self._spec.timeout_ms),
             )
@@ -2137,7 +2142,8 @@ class Importer:
               or when the producer made no event (1.x, doorbell off) — the caller
               falls back to its poll-sleep path without any guards.
         """
-        conn = self._conn
+        session = self._session
+        conn = session.conn
         h = conn.doorbell_handle if conn is not None else None
         if h is None or not self._policy.doorbell:
             # Disabled / not opened / non-Windows → caller polls.  The handle is
@@ -2146,8 +2152,9 @@ class Importer:
             return False
 
         # Early return: frame already arrived since last get_frame() call.
+        last_write_idx = session.last_write_idx  # only get_frame*() moves it, not this wait
         cur = read_write_idx(conn.shm_handle.buf)
-        if cur != 0 and cur != self._last_write_idx:
+        if cur != 0 and cur != last_write_idx:
             return True
 
         if timeout_ms <= 0:
@@ -2163,7 +2170,7 @@ class Importer:
             if _doorbell.wait(h, max(1, min(_DOORBELL_SLICE_MS, int(remaining_ms + 0.999)))):
                 return True
             cur = read_write_idx(conn.shm_handle.buf)
-            if cur != 0 and cur != self._last_write_idx:
+            if cur != 0 and cur != last_write_idx:
                 return True
         return False
 
@@ -2183,7 +2190,7 @@ class Importer:
         if early is not None:
             return early
         self.last_latency = latency_ms
-        conn = self._conn
+        conn = self._session.conn
 
         pushed = False
         try:
