@@ -1,6 +1,6 @@
 """Coverage tests for IPCConnection.close_ipc_handles() / close() error branches.
 
-Builds bare IPCConnection instances directly (bypassing _open_ipc_slots entirely)
+Builds bare IPCConnection instances directly (without a connect)
 so each error path can be triggered in isolation via a MagicMock cuda/shm_handle —
 no real SHM or CUDA required.
 """

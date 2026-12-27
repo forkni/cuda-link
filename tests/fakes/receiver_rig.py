@@ -203,16 +203,22 @@ class ToxRig:
         self.host = FakeTDHost(params={"Active": True})
         self.top = FakeTOPHandle()
         self.logs: list[str] = []
+        self.forced_logs: list[str] = []  # those that show with Debug off
         self.engine = TDReceiverEngine(
             host=self.host,
             config=TDReceiverConfig(),
             cuda=self.cuda,
-            log_fn=lambda msg, force=False: self.logs.append(msg),  # noqa: ARG005
+            log_fn=self._log,
             num_slots=1,
             device=0,
             shm_name=self.sender.name,
             verbose=False,
         )
+
+    def _log(self, msg: str, force: bool = False) -> None:
+        self.logs.append(msg)
+        if force:
+            self.forced_logs.append(msg)
 
     def cook(self) -> bool:
         """One frame of the receiver. True when it put a new sender frame on the TOP."""

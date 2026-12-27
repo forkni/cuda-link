@@ -788,10 +788,11 @@ class TDReceiverEngine:
         old_fmt, self._format = self._format, fmt
         self._last_fmt_status = ""
         self._shown_write_idx = 0
+        # Informational: self.num_slots stays the value of the Sender mode.
+        if old_conn is None or conn.num_slots != old_conn.num_slots:
+            self._host.set_param_value("Numslots", conn.num_slots)
         if old_conn is None:
             self._log_new_ring(conn)
-            # Informational: self.num_slots stays the value of the Sender mode.
-            self._host.set_param_value("Numslots", conn.num_slots)
             self._diag_frames_since_reinit = 0
 
         # Always both on a connect. The Script TOP and the MonoAlphaFix Reorder TOP keep the format

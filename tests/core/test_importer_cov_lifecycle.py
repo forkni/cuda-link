@@ -17,7 +17,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from fakes import make_connected_importer, make_fake_ipc_connection
+from fakes import FakeProcesses, make_connected_importer, make_fake_ipc_connection
+from fakes.receiver_rig import FIRST_PID, SECOND_PID, FakeSender, RecordingCuda
 
 import cuda_link.importer as _imp_mod
 from cuda_link._cuda_adapters import FakeCUDAAdapter
@@ -49,6 +50,14 @@ def _make_importer_with_policy(*, reconnect_enabled: bool, **conn_kwargs) -> Imp
     return Importer.from_connection(spec, policy, conn, fmt, cuda=FakeCUDAAdapter())
 
 
+@pytest.fixture
+def processes(monkeypatch: pytest.MonkeyPatch) -> FakeProcesses:
+    """The processes of the senders. Without it, FIRST_PID is a process that has ended."""
+    processes = FakeProcesses()
+    monkeypatch.setattr(_imp_mod._doorbell, "ProcessWatch", processes.watch)
+    return processes
+
+
 # ---------------------------------------------------------------------------
 # Reconnect helpers
 # ---------------------------------------------------------------------------
@@ -64,6 +73,35 @@ def test_a_restart_that_fails_turns_the_reconnect_on() -> None:
 
     assert imp._retry is not None
     assert imp._initialized is False
+
+
+@pytest.mark.usefixtures("processes")
+def test_an_interrupted_restart_can_connect_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An exception that is not a failed connect goes to the caller, and the next call connects."""
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    sender = FakeSender()
+    sender.start()
+    cuda = RecordingCuda()
+    policy = ImportPolicy(reconnect_enabled=False, wait_backend="python", doorbell=False)
+    imp = Importer.open(ImportSpec(shm_name=sender.name), policy=policy, cuda=cuda)
+    try:
+        sender.publish(1)
+        assert imp.get_frame_numpy().outcome is ImportOutcome.NEW_FRAME
+        sender.start(SECOND_PID, tag=2)
+        with monkeypatch.context() as patch_open:
+            patch_open.setattr(cuda, "ipc_open_mem_handle", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                imp.get_frame_numpy()
+        assert cuda.open_slots == 0
+
+        sender.publish(1)
+        assert imp.get_frame_numpy().outcome is ImportOutcome.NEW_FRAME
+    finally:
+        imp.close()
+        sender.close()
 
 
 def test_request_immediate_reconnect_is_noop_when_retry_is_none() -> None:
@@ -341,6 +379,52 @@ def _make_unconnected_importer(shm_name: str) -> Importer:
         wait_backend="python",
     )
     return Importer(spec, policy, FakeCUDAAdapter())
+
+
+@pytest.mark.parametrize("end", ["close", "shutdown", "crash", "restart"])
+def test_a_copy_in_flight_ends_before_the_handles_close(
+    monkeypatch: pytest.MonkeyPatch, processes: FakeProcesses, end: str
+) -> None:
+    """Ctrl+C can come after the D2H copy was queued and before the wait for it (CUDA error 719)."""
+    sender = FakeSender()
+    sender.start()
+    cuda = RecordingCuda()
+    policy = ImportPolicy(wait_backend="python", doorbell=False)
+    imp = Importer.open(ImportSpec(shm_name=sender.name), policy=policy, cuda=cuda)
+    try:
+        sender.publish(1)
+        assert imp.get_frame_numpy().outcome is ImportOutcome.NEW_FRAME
+        order: list[str] = []
+        close_mem_handle = cuda.ipc_close_mem_handle
+
+        def interrupt(stream: object) -> None:  # noqa: ARG001
+            raise KeyboardInterrupt
+
+        sender.publish(2)
+        with monkeypatch.context() as patch_sync:
+            patch_sync.setattr(cuda, "stream_synchronize", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                imp.get_frame_numpy()
+        monkeypatch.setattr(cuda, "stream_synchronize", lambda stream: order.append("wait"))  # noqa: ARG005
+        monkeypatch.setattr(
+            cuda, "ipc_close_mem_handle", lambda ptr: (order.append("close handle"), close_mem_handle(ptr))
+        )
+
+        if end == "close":
+            imp.close()
+        elif end == "shutdown":
+            sender.shut_down()
+        elif end == "crash":
+            processes.dead.add(FIRST_PID)
+        else:
+            sender.start(SECOND_PID, tag=2)
+        if end != "close":
+            imp.get_frame_numpy()
+
+        assert order[:3] == ["wait", "close handle", "close handle"]
+    finally:
+        imp.close()
+        sender.close()
 
 
 def test_retry_driver_logs_missing_shm_below_error(caplog: pytest.LogCaptureFixture) -> None:

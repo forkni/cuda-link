@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An `Importer` finds the next sender sooner.** It kept its count of failed connect attempts after it
   connected. After a long first wait for a sender, it then looked for the next one only at each 120th
   call. Now the count starts again after each connection, as in the `.tox` Receiver.
+- **A `.tox` Receiver follows a restarted sender that has another slot count.** Before, it kept the old
+  count and read the frame size from the wrong place, so it connected again from the start.
 - **A `.tox` Receiver no longer keeps GPU handles open after some failed connects.** When the open of a
   later slot failed with an `OSError`, the slots before it stayed open.
 

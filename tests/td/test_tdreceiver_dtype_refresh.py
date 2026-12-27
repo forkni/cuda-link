@@ -15,7 +15,7 @@ import pytest
 from fakes.receiver_rig import SECOND_PID, ToxRig, tox_rig
 
 from cuda_link.importer import Format
-from cuda_link.shm_protocol import FLAGS_MONO_ALPHA, Metadata
+from cuda_link.shm_protocol import FLAGS_MONO_ALPHA, Metadata, SHMLayout
 
 np = pytest.importorskip("numpy")
 
@@ -94,6 +94,19 @@ def test_a_restart_keeps_the_stream_and_the_segment(rig: ToxRig) -> None:
 
     assert rig.engine.shm_handle is segment
     assert (rig.cuda.streams_created, len(rig.cuda.streams)) == (1, 1)
+
+
+def test_a_restart_with_another_slot_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    for rig in tox_rig(monkeypatch, num_slots=3):
+        rig.connect()
+        rig.sender.num_slots, rig.sender.layout = 2, SHMLayout(2)
+
+        rig.restart(pid=SECOND_PID, tag=2)
+        rig.sender.publish(1)
+
+        assert rig.cook() is True
+        assert (len(rig.engine.dev_ptrs), rig.cuda.open_slots) == (2, 2)
+        assert rig.host.param_value("Numslots") == 2
 
 
 def test_the_first_frame_after_a_restart_uses_the_new_ring(rig: ToxRig) -> None:

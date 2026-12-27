@@ -1252,6 +1252,7 @@ class ReceiverSession:
                     ConnectFault.SENDER_ENDED,
                     pid=sender_pid,
                 )
+            self._check_shutdown_flag(shm.buf, layout)
             fmt = read_format(shm.buf, num_slots)
             self._consumer.accept(fmt)
             self._open_slots(conn)
@@ -1267,7 +1268,7 @@ class ReceiverSession:
 
     @staticmethod
     def _read_header(buf: Any) -> tuple[int, int]:
-        """Validate the header and the shutdown flag. Returns (ipc_version, num_slots)."""
+        """Validate the header. Returns (ipc_version, num_slots)."""
         header = check_header(buf, _current_pid())
         if header.fault is HeaderFault.UNREADABLE:
             # ProtocolError is a ValueError, so poll() takes it as one more failed attempt.
@@ -1285,9 +1286,19 @@ class ReceiverSession:
                 ConnectFault.BAD_NUM_SLOTS,
                 num_slots=header.num_slots,
             )
+        # The version is the last write of a sender's start: at 0 the rest is not complete.
+        if header.ipc_version == 0:
+            raise _with_fault(
+                ProtocolError("Producer has not published yet — SharedMemory is not ready"), ConnectFault.NOT_PUBLISHED
+            )
+        logger.info("Ring buffer with %d slots (v%d)", header.num_slots, header.ipc_version)
+        return header.ipc_version, header.num_slots
 
+    @staticmethod
+    def _check_shutdown_flag(buf: Any, layout: SHMLayout) -> None:
+        """Refuse a sender that closed. Its process can still run, and open the segment again."""
         try:
-            shutdown_flag = buf[SHMLayout(header.num_slots).shutdown_offset]
+            shutdown_flag = buf[layout.shutdown_offset]
         except (OSError, BufferError, IndexError) as e:
             raise _with_fault(
                 CudaIpcError(f"Could not read shutdown flag: {e}"), ConnectFault.UNREADABLE_SHUTDOWN_FLAG
@@ -1296,13 +1307,6 @@ class ReceiverSession:
             raise _with_fault(
                 ProtocolError("Producer shutdown flag set — SharedMemory is stale"), ConnectFault.SHUT_DOWN
             )
-        # The version is the last write of a sender's start: at 0 the rest is not complete.
-        if header.ipc_version == 0:
-            raise _with_fault(
-                ProtocolError("Producer has not published yet — SharedMemory is not ready"), ConnectFault.NOT_PUBLISHED
-            )
-        logger.info("Ring buffer with %d slots (v%d)", header.num_slots, header.ipc_version)
-        return header.ipc_version, header.num_slots
 
     @staticmethod
     def _open_slots(conn: IPCConnection) -> None:
@@ -1356,12 +1360,11 @@ class ReceiverSession:
         self._close_ring(conn)
         try:
             self._open_ring(conn.shm_handle, self._get_cuda())
-        except _CONNECT_ERRORS as e:
+        except BaseException as e:
             self.close()
             self.reconnects = True  # the segment is live, so its sender can still finish the start
-            return SessionStep(SessionState.RESTARTED, error=e)
-        except BaseException:
-            self.close()
+            if isinstance(e, _CONNECT_ERRORS):
+                return SessionStep(SessionState.RESTARTED, error=e)
             raise
         return _RESTARTED
 
@@ -1877,13 +1880,14 @@ class Importer:
         """Let go of the views, and of a D2H copy in flight, before the handles close."""
         self._torch = None
         self._cupy = None
-        if self._numpy is not None and self._numpy.pipelined:
-            # The previous get_frame_numpy() left an async D2H copy in flight whose
-            # source is an IPC mapping that closes now — drain before releasing it.
+        if self._numpy is not None:
+            # An async D2H copy can be in flight, whose source is an IPC mapping that closes
+            # now — drain before releasing it. Pipelined mode always leaves one. The other mode
+            # leaves one when an exception (Ctrl+C) came between the copy and the wait for it.
             self._numpy.drain()
-            # Re-prime so the first call of the new session returns NO_FRAME instead
+            # Re-prime so the first pipelined call of the new session returns NO_FRAME instead
             # of surfacing the dead session's last frame as NEW_FRAME.
-            self._numpy.priming = True
+            self._numpy.priming = self._numpy.pipelined
 
     def _open_waits(self, conn: IPCConnection) -> None:
         """Open the doorbell of the sender and resolve the native wait backend, as the policy asks."""
@@ -2396,7 +2400,8 @@ class Importer:
         logger.info("Importer closed")
 
     def __del__(self) -> None:
-        if getattr(self, "_initialized", False):
+        # The numpy buffer can outlive the connection: after an exception that ended poll().
+        if getattr(self, "_initialized", False) or getattr(self, "_numpy", None) is not None:
             self.close()
 
     def __enter__(self) -> Importer:

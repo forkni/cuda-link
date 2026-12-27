@@ -68,6 +68,21 @@ def test_a_clean_close_just_before_the_exit_is_not_a_crash(rig: ToxRig) -> None:
     assert rig.engine.is_ready() is False
 
 
+def test_the_segment_of_a_sender_that_closed_and_ended_is_quiet(rig: ToxRig) -> None:
+    """Another process can hold that segment for hours, and the Receiver looks at it again and again."""
+    rig.connect()
+    rig.sender.shut_down()
+    rig.processes.dead.add(FIRST_PID)
+    rig.cook()
+    rig.forced_logs.clear()
+
+    for _ in range(20):
+        assert rig.cook() is False
+
+    assert rig.logged(f"Sender process {FIRST_PID} has ended")
+    assert rig.forced_logs == []
+
+
 def test_a_frame_written_just_before_the_exit_is_shown(rig: ToxRig) -> None:
     rig.connect()
     rig.processes.dead.add(FIRST_PID)
