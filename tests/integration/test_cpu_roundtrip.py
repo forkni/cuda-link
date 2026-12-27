@@ -92,7 +92,7 @@ def _open_exporter(
     return exp, fake
 
 
-def _restart_producer(shm_name: str) -> tuple[Exporter, FakeCUDAAdapter]:
+def _restart_producer(shm_name: str, **frame: object) -> tuple[Exporter, FakeCUDAAdapter]:
     """Open a new Exporter on a segment whose first producer never closed it.
 
     Stands for a producer that died without close() and was started again: the segment is
@@ -101,7 +101,7 @@ def _restart_producer(shm_name: str) -> tuple[Exporter, FakeCUDAAdapter]:
     with it there, the second open is a SenderConflictError (tests/core/test_second_sender.py).
     """
     _OPEN_EXPORTERS.pop(shm_name, None)
-    return _open_exporter(shm_name)
+    return _open_exporter(shm_name, **frame)
 
 
 def _open_importer(
@@ -123,6 +123,15 @@ def _open_importer(
     spec = ImportSpec(shm_name=shm_name)
     imp = Importer.open(spec, policy=policy, cuda=fake)
     return imp, fake
+
+
+def _restart_with_another_shape(shm_name: str, imp: Importer) -> Exporter:
+    """The producer starts again with (4, 4, 4) frames, and the Importer follows it."""
+    exp, _ = _restart_producer(shm_name, h=4, w=4)
+    assert imp.get_frame_numpy().outcome is ImportOutcome.RECONNECTING
+    assert imp.is_ready()
+    assert imp._format.shape == (4, 4, 4)
+    return exp
 
 
 def _export_frame(exp: Exporter) -> None:
@@ -363,10 +372,9 @@ def test_cpu_only_torch_does_not_block_connect(
                 imp.get_frame()
             assert imp._torch_backend is None
 
-            new_fmt = dataclasses.replace(imp._format, shape=(4, 4, 4))
-            imp._apply_format_change(new_fmt)
+            exp_b = _restart_with_another_shape(temp_shm_name, imp)
             assert imp._torch is None
-            assert imp._format.shape == (4, 4, 4)
+            exp_b.close()
         finally:
             imp.close()
     finally:
@@ -424,9 +432,9 @@ def test_cupy_without_device_does_not_block_connect(
                 imp.get_frame_cupy()
             assert imp._cupy_backend is None
 
-            new_fmt = dataclasses.replace(imp._format, shape=(4, 4, 4))
-            imp._apply_format_change(new_fmt)
+            exp_b = _restart_with_another_shape(temp_shm_name, imp)
             assert imp._cupy is None
+            exp_b.close()
         finally:
             imp.close()
     finally:
@@ -436,7 +444,7 @@ def test_cupy_without_device_does_not_block_connect(
 def test_torch_views_are_built_on_the_spec_device(
     temp_shm_name: str, shared_memory_cleanup: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """_connect() and a format change must build the torch views on ImportSpec.device,
+    """A connect and a format change must build the torch views on ImportSpec.device,
     not on torch's current device (a hidden per-frame copy on a multi-GPU host)."""
     devices: list[int] = []
 
@@ -460,8 +468,9 @@ def test_torch_views_are_built_on_the_spec_device(
         imp = Importer.open(spec, policy=ImportPolicy.for_testing(), cuda=FakeCUDAAdapter(device=1))
         try:
             assert devices == [1]
-            imp._apply_format_change(dataclasses.replace(imp._format, shape=(4, 4, 4)))
+            exp_b = _restart_with_another_shape(temp_shm_name, imp)
             assert devices == [1, 1]
+            exp_b.close()
         finally:
             imp.close()
     finally:
