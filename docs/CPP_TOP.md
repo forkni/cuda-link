@@ -448,10 +448,12 @@ The two mappings agree except in these two points, and both are intended:
 | Topic | C++ Out TOP | `.tox` Sender |
 |---|---|---|
 | `FLAGS_BGRA` | Set when the input format is `BGRA8Fixed`. An `RGBA8Fixed` input goes out without the flag. | Set for each 4-channel 8-bit frame, because `cudaMemory()` gives 8-bit RGBA textures in B, G, R, A order. |
-| 16-bit float | Sent as float16. | Sent as float32: `cudaMemory()` cannot share float16, so TouchDesigner converts on the GPU first. The frame has 2x the bytes. |
+| 16-bit float | Sent as float16. | Sent as float32: `cudaMemory()` cannot share float16, so TouchDesigner converts on the GPU first. The frame has 2x the bytes and `FLAGS_FLOAT16_SOURCE`. |
 
 A receiver gets the correct picture in both cases, because it reads the flag and the format
-from the stream.
+from the stream. With Pixel Format at Use Input, the In TOP gives a 16-bit float texture in both
+cases. For a stream from the `.tox` Sender it converts the frame, so `converted` is 1 in its Info
+CHOP ([ADR-0020](adr/0020-float16-source-flag.md)).
 
 ### Pixel Format default (migration note)
 

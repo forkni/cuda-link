@@ -81,6 +81,7 @@ _SHARED_CONSTANT_NAMES: tuple[str, ...] = (
     "FLAGS_BFLOAT16",
     "FLAGS_MONO_ALPHA",
     "FLAGS_BGRA",
+    "FLAGS_FLOAT16_SOURCE",
 )
 
 

@@ -7,6 +7,8 @@ One place for what the .tox knows about TD pixel formats:
   - Sender direction: a TOP's pixelFormatName → (dtype, channels, flags) on the wire.
   - Receiver direction: a wire Format → the Script TOP par.format name.
   - Float16: cudaMemory() cannot share it, so each float16 name has a float32 share target.
+    The Sender marks such a stream with FLAGS_FLOAT16_SOURCE, and to_name() gives the
+    receiver the 16-bit name back (ADR-0020).
 
 The two directions are not a full round trip, and that is intended:
   - 1-channel names ("mono...", "a...") come back as "r..." on the receiver.
@@ -22,7 +24,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from SHMProtocol import FLAGS_BGRA, FLAGS_MONO_ALPHA, FORMAT_KIND_FLOAT  # noqa: E402
+from SHMProtocol import FLAGS_BGRA, FLAGS_FLOAT16_SOURCE, FLAGS_MONO_ALPHA, FORMAT_KIND_FLOAT  # noqa: E402
 
 if TYPE_CHECKING:
     from Importer import Format
@@ -124,6 +126,7 @@ def to_name(fmt: Format) -> str:
       (UNSIGNED, 8, 1, flags=0)             → "r8fixed"
       (FLOAT, 32, 2, flags=FLAGS_MONO_ALPHA) → "monoalpha32float"
       (FLOAT, 32, 2, flags=0)               → "rg32float"
+      (FLOAT, 32, 4, flags=FLAGS_FLOAT16_SOURCE) → "rgba16float"
 
     TD uses these to allocate the Script TOP's output texture. Setting
     par.format before copyCUDAMemory ensures the texture is the right size
@@ -139,4 +142,6 @@ def to_name(fmt: Format) -> str:
     else:
         ch = {1: "r", 2: "rg", 3: "rgb", 4: "rgba"}.get(num_comps, "rgba")
     suffix = "float" if format_kind == FORMAT_KIND_FLOAT else "fixed"
+    if flags & FLAGS_FLOAT16_SOURCE and format_kind == FORMAT_KIND_FLOAT and bits_per_comp == 32:
+        bits_per_comp = 16  # the source's depth; the frame data stays float32
     return f"{ch}{bits_per_comp}{suffix}"

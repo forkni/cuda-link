@@ -16,6 +16,7 @@ import pytest
 from cuda_link.shm_protocol import (
     FLAGS_BFLOAT16,
     FLAGS_BGRA,
+    FLAGS_FLOAT16_SOURCE,
     FLAGS_MONO_ALPHA,
     FORMAT_KIND_FLOAT,
     FORMAT_KIND_SIGNED,
@@ -641,6 +642,9 @@ def test_set_version_fixes_version_collision() -> None:
         # FLAGS_BGRA is channel-semantic (order), not dtype-relevant — must NOT change
         # the dtype or itemsize (fix for the R/B channel-swap bug)
         (FORMAT_KIND_UNSIGNED, 8, FLAGS_BGRA, "uint8"),
+        # FLAGS_FLOAT16_SOURCE says what the source was; the data stays float32
+        (FORMAT_KIND_FLOAT, 32, FLAGS_FLOAT16_SOURCE, "float32"),
+        (FORMAT_KIND_FLOAT, 32, FLAGS_FLOAT16_SOURCE | FLAGS_MONO_ALPHA, "float32"),
     ],
     ids=[
         "float32",
@@ -656,11 +660,13 @@ def test_set_version_fixes_version_collision() -> None:
         "uint16-mono-alpha",
         "bfloat16-mono-alpha",
         "uint8-bgra",
+        "float32-float16-source",
+        "float32-float16-source-mono-alpha",
     ],
 )
 def test_dtype_codec_decode_mono_alpha_masked(kind: int, bits: int, flags: int, expected_dtype: str) -> None:
-    """FLAGS_MONO_ALPHA (bit1) and FLAGS_BGRA (bit2) are channel-semantic; decode
-    returns the correct dtype regardless of whether either bit is set.
+    """FLAGS_MONO_ALPHA, FLAGS_BGRA and FLAGS_FLOAT16_SOURCE describe the source; decode
+    returns the correct dtype whichever of them is set.
 
     Before the fix, (UNSIGNED, 8, FLAGS_MONO_ALPHA) fell back to "float32"
     producing a 4× oversized itemsize for monoalpha8fixed frames.

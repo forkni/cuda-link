@@ -89,4 +89,12 @@ inline TD::OP_PixelFormat mapToPixelFormat(const cudalink::core::Metadata& meta)
     return TD::OP_PixelFormat::Invalid;
 }
 
+// The format of the sender's source texture, which "Use Input" gives the output. It differs from
+// mapToPixelFormat() (the frame data) only for a stream with FLAGS_FLOAT16_SOURCE.
+inline TD::OP_PixelFormat mapToSourceFormat(const cudalink::core::Metadata& meta) {
+    cudalink::core::Metadata source = meta;
+    source.bits_per_comp = meta.source_bits();
+    return mapToPixelFormat(source);
+}
+
 } // namespace cudalink::in_top

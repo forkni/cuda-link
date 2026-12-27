@@ -190,8 +190,9 @@ shows the zero-copy rule in a real loop.
 **What a TD source arrives as.** 8-bit RGBA TOPs arrive in **B, G, R, A** channel order
 (that is how TD's `cudaMemory()` returns them; the Sender sets `FLAGS_BGRA` in the SHM
 header). 16-bit and 32-bit RGBA arrive as R, G, B, A. **Float16 TOPs arrive as `float32`**:
-TD converts them on the GPU, losslessly. 10-bit and 11-bit packed formats can't be shared,
-and the COMP tints yellow until you change the source TOP's pixel format. Full matrix:
+TD converts them on the GPU, losslessly, and a TouchDesigner receiver makes them 16-bit again.
+10-bit and 11-bit packed formats can't be shared, and the COMP tints yellow until you change the
+source TOP's pixel format. Full matrix:
 [ARCHITECTURE.md → pixel format compatibility](docs/ARCHITECTURE.md).
 
 ### 3. Python → TouchDesigner (AI Output)
