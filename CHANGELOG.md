@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-26
+
 ### Changed
 
 - **A 16-bit float TOP arrives as 16-bit float.** TouchDesigner does not share a 16-bit float texture
