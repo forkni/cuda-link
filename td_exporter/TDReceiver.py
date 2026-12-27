@@ -769,7 +769,7 @@ class TDReceiverEngine:
         if fmt.dtype_str == "float16":
             # There is no CPU path to fall back to: without these the connect fails, and a later one
             # tries again.
-            self.cuda.load_float16_kernel()
+            self.cuda.load_float16_kernel(self._stream)
             self._float32_buffer = self.cuda.malloc(fmt.frame_nbytes * 2)
         # copyCUDAMemory() takes no float16: the engine converts it to float32 before the copy.
         # float32 also stands in for a dtype that numpy does not have (bfloat16).

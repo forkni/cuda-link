@@ -445,8 +445,8 @@ class CudaPort(Protocol):
 
     # --- float16 conversion (.tox Receiver) --------------------------------
 
-    def load_float16_kernel(self) -> None:
-        """Prepare float16_to_float32(), so that a failure shows before the first frame."""
+    def load_float16_kernel(self, stream: CUDAStream_t) -> object:
+        """Prepare float16_to_float32() on stream, so that a failure shows before the first frame."""
         ...
 
     def float16_to_float32(self, dst: c_void_p, src: c_void_p, count: int, stream: CUDAStream_t) -> None:

@@ -227,8 +227,8 @@ class FakeCUDAAdapter:
 
     # --- float16 conversion --------------------------------------------------
 
-    def load_float16_kernel(self) -> None:
-        pass  # no-op in tests
+    def load_float16_kernel(self, stream: Any) -> object:
+        return None  # no-op in tests
 
     def float16_to_float32(self, dst: c_void_p, src: c_void_p, count: int, stream: Any) -> None:
         self.float16_conversions.append((dst.value, src.value, count, getattr(stream, "value", stream)))

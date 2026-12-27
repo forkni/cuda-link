@@ -302,7 +302,7 @@ def test_load_driver_api_cuinit_nonzero_returns_none() -> None:
 
 def test_load_driver_api_success_returns_drv() -> None:
     """When nvcuda.dll loads and cuInit() succeeds, the driver handle is returned
-    with all 10 driver symbols bound to the argtypes/restype _load_driver_api sets."""
+    with all 11 driver symbols bound to the argtypes/restype _load_driver_api sets."""
     api = make_bare_runtime_api()
 
     fake_drv = MagicMock()
@@ -313,7 +313,7 @@ def test_load_driver_api_success_returns_drv() -> None:
 
     assert result is fake_drv
 
-    # All 10 driver symbols _load_driver_api binds, keyed by name, with their exact
+    # All 11 driver symbols _load_driver_api binds, keyed by name, with their exact
     # (argtypes, restype) pair per the production bindings.
     expected_signatures: dict[str, tuple[list, type]] = {
         "cuInit": ([ctypes.c_uint], ctypes.c_int),
@@ -328,6 +328,7 @@ def test_load_driver_api_success_returns_drv() -> None:
             [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p],
             ctypes.c_int,
         ),
+        "cuStreamGetCtx": ([CUDAStream_t, ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
         "cuLaunchKernel": (
             [
                 ctypes.c_void_p,

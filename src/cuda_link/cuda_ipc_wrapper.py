@@ -310,7 +310,7 @@ class CUDARuntimeAPI(CUDAGraphsMixin):
         # Load the driver API (nvcuda.dll) for primary-context save/restore in set_device().
         # Must follow _setup_function_signatures() so cudart argtypes are already wired.
         self._drv: ctypes.CDLL | None = self._load_driver_api()
-        self._float16_kernel: c_void_p | None = None  # load_float16_kernel()
+        self._float16_kernels: dict[int | None, c_void_p] = {}  # by CUDA context: load_float16_kernel()
         # Establish CUDA primary context on the requested device.
         # Must run AFTER _setup_function_signatures() (argtypes needed) but as the
         # very next statement — ensures context exists before any IPC handle operation.
@@ -514,6 +514,8 @@ class CUDARuntimeAPI(CUDAGraphsMixin):
         drv.cuModuleLoadData.restype = c_int
         drv.cuModuleGetFunction.argtypes = [POINTER(c_void_p), c_void_p, c_char_p]
         drv.cuModuleGetFunction.restype = c_int
+        drv.cuStreamGetCtx.argtypes = [CUDAStream_t, POINTER(c_void_p)]
+        drv.cuStreamGetCtx.restype = c_int
         # function, grid x/y/z, block x/y/z, shared memory bytes, stream, parameters, extra
         drv.cuLaunchKernel.argtypes = [c_void_p, *[c_uint] * 7, CUDAStream_t, POINTER(c_void_p), POINTER(c_void_p)]
         drv.cuLaunchKernel.restype = c_int
@@ -732,25 +734,36 @@ class CUDARuntimeAPI(CUDAGraphsMixin):
                 device = self._retained_ctx_stack.pop()
                 self._check_drv(self._drv.cuDevicePrimaryCtxRelease(c_int(device)), "cuDevicePrimaryCtxRelease")
 
-    def load_float16_kernel(self) -> None:
-        """Compile the kernel of float16_to_float32() for this GPU, once per process.
+    def load_float16_kernel(self, stream: CUDAStream_t) -> c_void_p:
+        """Return the kernel of float16_to_float32() for the CUDA context of ``stream``.
 
-        Takes some ms, so a receiver calls it at the connect and not at the first frame. The kernel
-        belongs to the CUDA context that is current now.
+        A kernel works only with streams of the context that it was loaded in, and other code in the
+        process (TouchDesigner, a plugin) can make another context current between two connects. So
+        there is one kernel per context. The first load in a context compiles it, which takes some ms:
+        a receiver calls this at the connect and not at the first frame.
 
         Raises:
             CudaIpcError: without the driver API (nvcuda.dll), or if the driver cannot compile it.
         """
-        if self._float16_kernel is not None:
-            return
         if self._drv is None:
             raise CudaIpcError("The float16 conversion needs the CUDA driver API (nvcuda.dll)")
-        module, kernel = c_void_p(), c_void_p()
-        self._check_drv(self._drv.cuModuleLoadData(byref(module), _FLOAT16_KERNEL_PTX), "cuModuleLoadData")
-        self._check_drv(
-            self._drv.cuModuleGetFunction(byref(kernel), module, b"float16_to_float32"), "cuModuleGetFunction"
-        )
-        self._float16_kernel = kernel
+        context = c_void_p()
+        self._check_drv(self._drv.cuStreamGetCtx(stream, byref(context)), "cuStreamGetCtx")
+        kernel = self._float16_kernels.get(context.value)
+        if kernel is not None:
+            return kernel
+        module, kernel, before = c_void_p(), c_void_p(), c_void_p()
+        self._check_drv(self._drv.cuCtxGetCurrent(byref(before)), "cuCtxGetCurrent")
+        self._check_drv(self._drv.cuCtxSetCurrent(context), "cuCtxSetCurrent")
+        try:
+            self._check_drv(self._drv.cuModuleLoadData(byref(module), _FLOAT16_KERNEL_PTX), "cuModuleLoadData")
+            self._check_drv(
+                self._drv.cuModuleGetFunction(byref(kernel), module, b"float16_to_float32"), "cuModuleGetFunction"
+            )
+        finally:
+            self._drv.cuCtxSetCurrent(before)
+        self._float16_kernels[context.value] = kernel
+        return kernel
 
     def float16_to_float32(self, dst: c_void_p, src: c_void_p, count: int, stream: CUDAStream_t) -> None:
         """Enqueue the conversion of ``count`` float16 values at src to float32 at dst, on the GPU.
@@ -764,13 +777,13 @@ class CUDARuntimeAPI(CUDAGraphsMixin):
         Raises:
             CudaIpcError: if the kernel cannot load or start
         """
-        self.load_float16_kernel()
+        kernel = self.load_float16_kernel(stream)
         assert self._drv is not None  # noqa: S101  # load_float16_kernel() raised otherwise
         values = (c_uint64(dst.value or 0), c_uint64(src.value or 0), c_uint64(count))
         params = (c_void_p * len(values))(*(ctypes.addressof(value) for value in values))
         blocks = (count + _KERNEL_BLOCK - 1) // _KERNEL_BLOCK
         self._check_drv(
-            self._drv.cuLaunchKernel(self._float16_kernel, blocks, 1, 1, _KERNEL_BLOCK, 1, 1, 0, stream, params, None),
+            self._drv.cuLaunchKernel(kernel, blocks, 1, 1, _KERNEL_BLOCK, 1, 1, 0, stream, params, None),
             "cuLaunchKernel",
         )
 

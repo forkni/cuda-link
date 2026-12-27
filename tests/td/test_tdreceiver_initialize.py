@@ -116,7 +116,7 @@ def test_a_float16_sender_without_gpu_memory_to_convert(rig: ToxRig) -> None:
 def test_a_float16_sender_without_the_kernel(rig: ToxRig, monkeypatch: pytest.MonkeyPatch) -> None:
     """The connect finds it, not each frame."""
 
-    def fail() -> None:
+    def fail(stream: object) -> None:  # noqa: ARG001
         raise RuntimeError("no kernel")
 
     monkeypatch.setattr(rig.cuda, "load_float16_kernel", fail)

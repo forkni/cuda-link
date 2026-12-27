@@ -330,7 +330,7 @@ def make_bare_runtime_api(*, install_errcheck: bool = False, cudart: object | No
     api = CUDARuntimeAPI.__new__(CUDARuntimeAPI)
     api.cudart = cudart if cudart is not None else MagicMock()
     api._sticky_check_enabled = False
-    api._float16_kernel = None
+    api._float16_kernels = {}
     if install_errcheck:
         api._setup_function_signatures()
         api._install_errcheck()

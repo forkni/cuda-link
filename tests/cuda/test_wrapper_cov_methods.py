@@ -218,35 +218,69 @@ def test_free_forwards_pointer() -> None:
 # ---------------------------------------------------------------------------
 
 
+class _KernelDriver(MagicMock):
+    """The driver calls of load_float16_kernel(). ``current`` is the current context."""
+
+    current = 1
+
+    def cuStreamGetCtx(self, stream: int, context: object) -> int:
+        context._obj.value = stream  # the stream of a context has its number here
+        return 0
+
+    def cuCtxGetCurrent(self, context: object) -> int:
+        context._obj.value = self.current
+        return 0
+
+    def cuCtxSetCurrent(self, context: c_void_p) -> int:
+        self.current = context.value
+        return 0
+
+
+def _api_with_kernel_driver(load_result: int = 0) -> tuple[object, list[int]]:
+    """The API, and the list of the contexts that a kernel was loaded in."""
+    api = make_bare_runtime_api()
+    api._drv = _KernelDriver()
+    loads: list[int] = []
+
+    def load(module: object, ptx: bytes) -> int:  # noqa: ARG001
+        loads.append(api._drv.current)
+        return load_result
+
+    api._drv.cuModuleLoadData = load
+    api._drv.cuModuleGetFunction.return_value = 0
+    api._drv.cuGetErrorString.return_value = 1
+    return api, loads
+
+
 def test_the_float16_kernel_needs_the_driver_api() -> None:
     api = make_bare_runtime_api()
     api._drv = None
 
     with pytest.raises(CudaIpcError, match="nvcuda.dll"):
-        api.load_float16_kernel()
+        api.load_float16_kernel(1)
 
 
-def test_the_float16_kernel_loads_once() -> None:
-    api = make_bare_runtime_api()
-    api._drv = MagicMock()
-    api._drv.cuModuleLoadData.return_value = 0
-    api._drv.cuModuleGetFunction.return_value = 0
+def test_the_float16_kernel_loads_once_in_the_context_of_each_stream() -> None:
+    api, loads = _api_with_kernel_driver()
 
-    api.load_float16_kernel()
-    api.load_float16_kernel()
+    kernels = [api.load_float16_kernel(stream) for stream in (1, 2, 1, 2)]
 
-    api._drv.cuModuleLoadData.assert_called_once()
+    assert loads == [1, 2]
+    assert kernels[0] is kernels[2]
+    assert kernels[1] is kernels[3]
+    assert kernels[0] is not kernels[1]
+    assert api._drv.current == 1  # as before the calls
 
 
 def test_a_float16_kernel_that_does_not_compile_is_an_error_each_time() -> None:
-    api = make_bare_runtime_api()
-    api._drv = MagicMock()
-    api._drv.cuModuleLoadData.return_value = 218
-    api._drv.cuGetErrorString.return_value = 1
+    api, loads = _api_with_kernel_driver(load_result=218)
 
     for _ in range(2):
         with pytest.raises(CudaIpcError, match="cuModuleLoadData"):
-            api.load_float16_kernel()
+            api.load_float16_kernel(2)
+
+    assert loads == [2, 2]
+    assert api._drv.current == 1
 
 
 # ---------------------------------------------------------------------------

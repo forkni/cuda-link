@@ -50,9 +50,7 @@ def test_malloc_zero_size(cuda_runtime: object) -> None:
     assert cuda_runtime.peek_last_error() == 0
 
 
-@pytest.mark.requires_cuda
-@pytest.mark.parametrize("count", [1, 257, 65536, 65536 + 13], ids=["one", "two_blocks", "each_value", "odd"])
-def test_float16_to_float32(cuda_runtime: object, count: int) -> None:
+def _assert_float16_converts(cuda_runtime: object, count: int) -> None:
     """Equal to numpy for each float16 bit pattern, and nothing is written past the end."""
     np = pytest.importorskip("numpy")
     source = np.arange(count, dtype=np.uint32).astype(np.uint16).view(np.float16)
@@ -73,6 +71,30 @@ def test_float16_to_float32(cuda_runtime: object, count: int) -> None:
         cuda_runtime.free(dst)
     assert np.array_equal(result[:count], source.astype(np.float32), equal_nan=True)
     assert (result[count:] == 7).all()
+
+
+@pytest.mark.requires_cuda
+@pytest.mark.parametrize("count", [1, 257, 65536, 65536 + 13], ids=["one", "two_blocks", "each_value", "odd"])
+def test_float16_to_float32(cuda_runtime: object, count: int) -> None:
+    _assert_float16_converts(cuda_runtime, count)
+
+
+@pytest.mark.requires_cuda
+def test_float16_to_float32_in_a_second_context(cuda_runtime: object) -> None:
+    """A kernel works only with streams of its own context, and a later connect can be in another one."""
+    drv = cuda_runtime._drv
+    first, second = ctypes.c_void_p(), ctypes.c_void_p()
+    _assert_float16_converts(cuda_runtime, 100)
+    assert drv.cuCtxGetCurrent(ctypes.byref(first)) == 0
+    assert drv.cuCtxCreate_v2(ctypes.byref(second), ctypes.c_uint(0), ctypes.c_int(0)) == 0
+    try:
+        _assert_float16_converts(cuda_runtime, 100)
+
+        assert drv.cuCtxSetCurrent(first) == 0
+        _assert_float16_converts(cuda_runtime, 100)
+    finally:
+        drv.cuCtxDestroy_v2(second)
+        drv.cuCtxSetCurrent(first)
 
 
 @pytest.mark.requires_cuda
