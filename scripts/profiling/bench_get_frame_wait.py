@@ -11,6 +11,10 @@ the ~0.5 ms timer nap on many frames (get_frame p50 0.75 ms at 1280x1280 rgba8, 
 at rgba32float with 25-40 % of frames napping). With the 500 us default no frame naps
 (p95 0.27-0.33 ms). A .tox Sender syncs before publish and reads 0.05 ms either way.
 
+The get_frame time that it reports includes the event query that this script adds before each
+wait, so it is not the time of get_frame() alone. To compare two versions of cuda-link, time
+get_frame() with no code added inside the call, against one sender that both versions share.
+
 The check is RED (exit code 1) when get_frame p50 is above --limit-ms (default 0.3) or when
 more than --max-nap-pct percent of the frames fell out of the spin phase (default 2).
 
@@ -62,8 +66,9 @@ def main() -> int:
     orig_wait = imp._wait_for_slot
 
     def timed_wait(slot: int) -> float:
-        evt = imp._conn.ipc_events[slot]
-        cur["done"] = bool(imp._conn.cuda.query_event(evt)) if evt else None
+        conn = imp._session.conn  # not imp._conn: that property is a Python call inside the timed call
+        evt = conn.ipc_events[slot]
+        cur["done"] = bool(conn.cuda.query_event(evt)) if evt else None
         t0 = time.perf_counter()
         result = orig_wait(slot)
         cur["wait"] = (time.perf_counter() - t0) * 1e3
