@@ -311,7 +311,7 @@ def test_other_systems_have_no_list_and_no_refusal() -> None:
 
     assert list_senders() == []
     assert sd.name_holder(name) is None
-    claim = sd.claim(name)
+    claim = sd.take_name(name)
     assert claim.listed is False
     claim.release()
 
@@ -467,7 +467,7 @@ def test_the_claim_of_another_process_is_refused_with_its_process_id(monkeypatch
 @windows_only
 @pytest.mark.parametrize("name", ["n" * 127, "ü" * 63], ids=["ascii", "two-byte"])
 def test_the_longest_name_is_listed(name: str) -> None:
-    claim = sd.claim(name)
+    claim = sd.take_name(name)
     try:
         assert claim.listed
         assert sd.name_holder(name, SenderKind.CPP) == os.getpid()
@@ -478,7 +478,7 @@ def test_the_longest_name_is_listed(name: str) -> None:
 @windows_only
 @pytest.mark.parametrize("name", ["n" * 128, "ü" * 64, "bad\ud800"], ids=["ascii", "two-byte", "not-utf8"])
 def test_a_name_with_no_place_in_the_record_is_not_listed(name: str) -> None:
-    claim = sd.claim(name)
+    claim = sd.take_name(name)
 
     assert claim.listed is False
     claim.release()
@@ -529,7 +529,7 @@ def test_the_list_can_be_read_while_the_directory_is_busy() -> None:
 def test_a_refused_sender_does_not_wait_for_a_busy_directory(monkeypatch: pytest.MonkeyPatch) -> None:
     """It asks on each cook, so each ms of waiting is lost from the frame."""
     name = _name()
-    claim = sd.claim(name)
+    claim = sd.take_name(name)
     waits: list[int] = []
     locked = sd._Directory.locked
 
@@ -550,7 +550,7 @@ def test_a_refused_sender_does_not_wait_for_a_busy_directory(monkeypatch: pytest
 @windows_only
 def test_a_claim_that_could_not_be_removed_ends_by_its_age(monkeypatch: pytest.MonkeyPatch) -> None:
     name = _name()
-    claim = sd.claim(name)
+    claim = sd.take_name(name)
     with _writer():  # another sender keeps the mapping alive
         with _busy_mutex():
             claim.release()
@@ -564,17 +564,20 @@ def test_a_claim_that_could_not_be_removed_ends_by_its_age(monkeypatch: pytest.M
 def test_an_old_claim_does_not_remove_the_one_that_replaced_it() -> None:
     """An Exporter that was dropped is closed by the garbage collector, after its successor opened."""
     name = _name()
-    old, new = sd.claim(name), sd.claim(name)
+    old = sd.take_name(name)
+    _OPEN_EXPORTERS.pop(name)  # the record of this process is weak: it is gone with the Exporter
+    new = sd.take_name(name)
     try:
         old.release()
         assert sd.name_holder(name, SenderKind.CPP) == os.getpid()
+        assert _OPEN_EXPORTERS.get(name) is new
     finally:
         new.release()
 
 
 @windows_only
 def test_release_can_be_called_again() -> None:
-    claim = sd.claim(_name())
+    claim = sd.take_name(_name())
     claim.release()
     claim.release()
 
@@ -586,7 +589,7 @@ def test_a_mapping_of_another_program_is_left_alone() -> None:
     with _writer() as buf:
         buf[0:4] = b"ABCD"
         before = bytes(buf)
-        claim = sd.claim(_name())
+        claim = sd.take_name(_name())
 
         assert claim.listed is False
         assert sd.name_holder("x") is None
@@ -598,7 +601,7 @@ def test_a_mapping_of_another_program_is_left_alone() -> None:
 def test_a_mapping_that_is_too_small_is_not_used() -> None:
     small = sd._k32.CreateFileMappingW(sd._INVALID_HANDLE_VALUE, None, sd._PAGE_READWRITE, 0, 4096, sd.MAP_NAME)
     try:
-        assert sd.claim(_name()).listed is False
+        assert sd.take_name(_name()).listed is False
         assert list_senders() == []
     finally:
         sd._k32.CloseHandle(small)
@@ -780,6 +783,6 @@ def test_a_process_killed_with_the_mutex_does_not_block_the_directory() -> None:
         os.kill(pid, signal.SIGTERM)
         child.communicate(timeout=60)
 
-        claim = sd.claim(_name())
+        claim = sd.take_name(_name())
         assert claim.listed
         claim.release()

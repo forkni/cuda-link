@@ -29,6 +29,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count and read the frame size from the wrong place, so it connected again from the start.
 - **A `.tox` Receiver no longer keeps GPU handles open after some failed connects.** When the open of a
   later slot failed with an `OSError`, the slots before it stayed open.
+- **A Python or `.tox` Sender uses one check for "does the other sender still run".** The check of the
+  segment and the check of the list of running senders asked Windows in two ways, and the answers could
+  differ. Now a killed sender keeps its name until Windows has fully ended its process, a sender keeps
+  its name when Windows cannot say if it runs, and a sender that exited with code 259 no longer blocks
+  its name.
+- **`Exporter.open()` raises `SenderConflictError` for a name that it may not open.** The sender on that
+  name can run as administrator, for example. Before, it raised a bare `PermissionError`, and only the
+  `.tox` Sender knew that this means a held name. A program that catches `PermissionError` or `OSError`
+  for this case must now catch `SenderConflictError` (a `RuntimeError`). `sender_conflict()` returns the
+  same text and no longer raises for such a name.
 
 ## [2.6.0] - 2026-12-26
 
