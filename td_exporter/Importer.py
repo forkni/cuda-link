@@ -1783,7 +1783,9 @@ class Importer:
                 max_connect_attempts=self._policy.reconnect_max_attempts,
                 backoff_intervals=self._policy.reconnect_backoff_frames,
             )
-        self._retry.request_immediate_reconnect()
+        # The attempts before this session say nothing about the next sender: start again
+        # with an attempt at the next call and short waits after it.
+        self._retry.reset()
         logger.info("Partial cleanup done — waiting for producer restart")
 
     def request_immediate_reconnect(self) -> None:

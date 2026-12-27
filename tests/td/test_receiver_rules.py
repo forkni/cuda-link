@@ -572,7 +572,7 @@ def test_the_wait_after_failed_connects_grows(rig: _Rig) -> None:
     assert waits == {IMPORTER: [1, 2, 4, 8, 16, 32], TOX: [1, 4, 8, 16, 32, 64]}[rig.kind]
 
 
-def test_the_wait_after_the_end_of_a_session(rig: _Rig) -> None:
+def test_the_end_of_a_connection_forgets_the_attempts_before_it(rig: _Rig) -> None:
     """After many failed attempts, one sender, and its shutdown."""
     rig.open()
     for _ in range(9):
@@ -585,9 +585,7 @@ def test_the_wait_after_the_end_of_a_session(rig: _Rig) -> None:
     rig.sender.shut_down()
     rig.receiver.poll()
 
-    waits = [rig.polls_until_connect_attempt() for _ in range(3)]
-
-    assert waits == {IMPORTER: [1, 120, 120], TOX: [1, 2, 4]}[rig.kind]
+    assert [rig.polls_until_connect_attempt() for _ in range(3)] == [1, 2, 4]
 
 
 # ---------------------------------------------------------------------------
