@@ -251,9 +251,11 @@ not run (TouchDesigner 2025.33550, 2026-12-26). So the status in the Info DAT st
 last cook, and a TOP that has started keeps its segment and its name. The code for a missing input
 ("no input connected") runs only in `out_top_tests`, whose fakes cook the TOP in that state too.
 
-The code is `core/sender_liveness.h` (the segment rule and the 1 second rule) and
-`common/sender_names.h` (the process check and the names that this DLL holds), with the sender
-directory of the next section.
+The code is `core/sender_admission.h`: the order of the checks, the claim of the name and the texts of
+the errors. It has no Windows call, so `topcore_tests` checks the order without a GPU.
+`common/sender_admission_win.h` gives it the answers of Windows. The parts are `core/sender_liveness.h`
+(the segment rule and the 1 second rule), `common/sender_names.h` (the process check and the names that
+this DLL holds) and the sender directory of the next section.
 `cpp_top/tests/out_top_tests.cpp` runs the Out TOP class with fakes of the TouchDesigner interfaces
 and with CUDA calls that fail on request. It runs in ctest when a GPU is present.
 

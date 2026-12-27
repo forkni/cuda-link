@@ -31,11 +31,13 @@
 #include "retire_queue.h"
 #include "ring_reader.h"
 #include "ring_writer.h"
+#include "sender_admission.h"
 #include "sender_directory.h"
 #include "sender_liveness.h"
 #include "shm_layout.h"
 
 #ifdef _WIN32
+#include "../src/common/sender_admission_win.h"
 #include "../src/common/sender_directory_win.h"
 #include "../src/common/sender_names.h"
 #undef near // a windows.h macro; test_pixel_codec_roundtrip has a local of this name
@@ -721,6 +723,187 @@ void test_refused_name() {
     CHECK(toggled.may_take(false, 1));
 }
 
+// --- Admission (sender_admission.h) ------------------------------------------------------
+constexpr uint32_t kOwnPid = 100;
+constexpr uint32_t kOtherPid = 200;
+constexpr uint32_t kDeadPid = 300;
+const char* const kHereText =
+    "SharedMemory 'n' already has a sender in this process; close it or use a different Ipcmemname";
+const char* const kOtherText = "SharedMemory 'n' already has a running sender (process 200); close that "
+                               "sender or use a different Ipcmemname";
+
+// The OS of one sender that asks for the name "n". 'calls' has each question and each action.
+struct FakeAdmissionOs {
+    std::string calls;
+    int64_t now = 0;
+    bool held_here = false;
+    SegmentAnswer segment;
+    uint32_t listed = 0;     // the holder that the sender directory names
+    uint32_t claimed_by = 0; // the holder that claim() finds
+    bool hold_here = true;
+
+    AdmissionOs functions() {
+        return {
+            .own_pid = kOwnPid,
+            .now_ms = [this] { return now; },
+            .is_running = [](uint32_t pid) { return pid != kDeadPid; },
+            .held_here = [this](const std::string& name) { return said("held_here ", name, held_here); },
+            .segment = [this](const std::string& name) { return said("segment ", name, segment); },
+            .listed_holder = [this](const std::string& name) { return said("listed ", name, listed); },
+            .claim = [this](const std::string& name) { return said("claim ", name, claimed_by); },
+            .hold_here = [this](const std::string& name) { return said("hold_here ", name, hold_here); },
+            .release = [this] { calls += "release "; },
+        };
+    }
+
+    // The calls since the last time.
+    std::string take_calls() { return std::exchange(calls, {}); }
+
+private:
+    template <typename T> T said(const char* call, const std::string& name, const T& answer) {
+        CHECK(name == "n");
+        calls += call;
+        return answer;
+    }
+};
+
+bool granted(const Admission& answer) {
+    return answer.state == Admission::State::Granted && answer.text.empty() && !answer.first_refusal;
+}
+
+bool refused(const Admission& answer, const std::string& text, bool first) {
+    return answer.state == Admission::State::Refused && answer.text == text && answer.first_refusal == first;
+}
+
+void test_admission_order() {
+    g_ctx = "admission_order";
+    FakeAdmissionOs os;
+    SenderAdmission admission(os.functions());
+    CHECK(granted(admission.ask("n")));
+    // The claim is the last step, after each check, and before the caller allocates (ADR-0019).
+    CHECK(os.take_calls() == "held_here segment listed claim ");
+    CHECK(granted(admission.confirm({})));
+    CHECK(os.take_calls() == "hold_here ");
+    admission.release();
+    CHECK(os.take_calls() == "release ");
+
+    // A conflict ends the check: no later question, and no claim.
+    os.listed = kOtherPid;
+    CHECK(refused(admission.ask("n"), kOtherText, true));
+    CHECK(os.take_calls() == "held_here segment listed ");
+    os.segment.pid = kOwnPid;
+    CHECK(refused(admission.ask("n"), kHereText, false));
+    CHECK(os.take_calls() == "held_here segment ");
+    os.held_here = true;
+    os.segment.pid = kOtherPid;
+    CHECK(refused(admission.ask("n"), kHereText, false));
+    CHECK(os.take_calls() == "held_here ");
+}
+
+void test_admission_segment() {
+    g_ctx = "admission_segment";
+    FakeAdmissionOs os;
+    SenderAdmission admission(os.functions());
+    os.segment.pid = kDeadPid; // its sender crashed: the name is free
+    CHECK(granted(admission.ask("n")));
+    os.listed = kOwnPid; // a .tox Sender of this process that allocates
+    CHECK(refused(admission.ask("n"), kHereText, true));
+    os.segment.pid = kOtherPid;
+    CHECK(refused(admission.ask("n"), kOtherText, false));
+
+    // A segment that may not be opened is not free.
+    os.segment = {0, kAccessDeniedError};
+    os.listed = 0;
+    os.take_calls();
+    CHECK(refused(admission.ask("n"),
+                  "SharedMemory 'n' cannot be opened (Windows error 5, access denied); close its sender or "
+                  "use a different Ipcmemname",
+                  false));
+    CHECK(os.take_calls() == "held_here segment ");
+    os.segment.open_error = 8;
+    CHECK(refused(admission.ask("n"),
+                  "SharedMemory 'n' cannot be opened (Windows error 8); close its sender or use a different "
+                  "Ipcmemname",
+                  false));
+}
+
+void test_admission_wait() {
+    g_ctx = "admission_wait";
+    FakeAdmissionOs os;
+    SenderAdmission admission(os.functions());
+    os.segment.pid = kOtherPid;
+    CHECK(refused(admission.ask("n"), kOtherText, true));
+    CHECK(refused(admission.ask("n"), kOtherText, false));
+
+    os.segment.pid = 0;
+    os.take_calls();
+    int waits = 0;
+    Admission answer = admission.ask("n");
+    while (answer.state == Admission::State::Waiting && waits < 100) {
+        CHECK(answer.text == "'n' is free again; starting when it stays free for 1000 ms");
+        CHECK(os.take_calls() == "held_here segment listed "); // a sender that waits claims nothing
+        ++waits;
+        os.now += 100;
+        answer = admission.ask("n");
+    }
+    CHECK(waits == kRefusedNameFreeMs / 100);
+    CHECK(granted(answer));
+    admission.release();
+
+    // The checks find the name free, but another sender claims it in that instant.
+    os.claimed_by = kOtherPid;
+    CHECK(refused(admission.ask("n"), kOtherText, true));
+    os.claimed_by = 0;
+    CHECK(admission.ask("n").state == Admission::State::Waiting); // it waits again
+
+    admission.reset(); // a new name, or an Active toggle
+    CHECK(granted(admission.ask("n")));
+}
+
+void test_admission_confirm() {
+    g_ctx = "admission_confirm";
+    const SHMLayout layout(2);
+    Bytes found(layout.total_size());
+    write_init_header(found.data(), layout, 2, kOtherPid);
+    FakeAdmissionOs os;
+    SenderAdmission admission(os.functions());
+    CHECK(granted(admission.ask("n")));
+    os.take_calls();
+    // A sender that is in no list started during the allocations.
+    CHECK(refused(admission.confirm(found), kOtherText, true));
+    CHECK(os.take_calls().empty()); // the name in this process is not taken
+    // The refusal outlives the release: the sender waits before it takes the name.
+    admission.release();
+    CHECK(admission.ask("n").state == Admission::State::Waiting);
+
+    admission.reset();
+    CHECK(granted(admission.ask("n")));
+    set_shutdown(found.data(), layout); // it closed
+    CHECK(granted(admission.confirm(found)));
+
+    // Another Out TOP of this process was faster.
+    CHECK(granted(admission.ask("n")));
+    os.hold_here = false;
+    CHECK(refused(admission.confirm({}), kHereText, true));
+}
+
+void test_admission_unfinished_start() {
+    g_ctx = "admission_unfinished_start";
+    FakeAdmissionOs os;
+    SenderAdmission admission(os.functions());
+    {
+        const UnfinishedStart failed(&admission);
+        CHECK(os.calls.empty());
+    }
+    CHECK(os.take_calls() == "release ");
+    {
+        UnfinishedStart done(&admission);
+        done.commit();
+        const UnfinishedStart resize(nullptr);
+    }
+    CHECK(os.calls.empty());
+}
+
 // --- Retired rings (retire_queue.h) ------------------------------------------------------
 
 void test_retire_queue() {
@@ -1114,6 +1297,46 @@ void test_directory_unusable() {
     CloseHandle(small);
 }
 
+// The Windows half of the admission: two senders of this process and one name.
+void test_admission_on_windows() {
+    private_directory("admission");
+    const uint32_t own = GetCurrentProcessId();
+    const std::string name = "cudalink_topcore_admission_" + std::to_string(own);
+    const auto clock = [] { return int64_t{0}; };
+    using cudalink::common::SenderNameClaim;
+    const auto listed = [] {
+        const SenderDirectory directory(SenderDirectory::Access::Write);
+        return read_sender_record(directory.buf(), 0).has_value();
+    };
+    SenderAdmission first(cudalink::common::admission_os(clock));
+    CHECK(granted(first.ask(name)));
+    CHECK(listed());
+    CHECK(granted(first.confirm({})));
+    CHECK(SenderNameClaim::is_held(name));
+
+    SenderAdmission second(cudalink::common::admission_os(clock));
+    CHECK(second.ask(name).state == Admission::State::Refused);
+    second.release(); // it has nothing to give back
+    CHECK(listed());
+    CHECK(SenderNameClaim::is_held(name));
+    first.release();
+    CHECK(!listed());
+    CHECK(!SenderNameClaim::is_held(name));
+    CHECK(second.ask(name).state == Admission::State::Waiting);
+
+    // The segment: none, one of a sender of this process, one of a sender that crashed.
+    CHECK(cudalink::common::look_at_segment(name).pid == 0);
+    CHECK(!cudalink::common::look_at_segment(name).open_error);
+    {
+        const TestSegment segment(name, own);
+        CHECK(cudalink::common::look_at_segment(name).pid == own);
+        CHECK(first.ask(name).state == Admission::State::Refused);
+        first.reset();
+    }
+    const TestSegment crashed(name, 0xFFFFFFF0U);
+    CHECK(granted(first.ask(name)));
+}
+
 void test_directory_mutex() {
     private_directory("mutex");
     const std::string name = "cudalink_topcore_seg_m_" + std::to_string(GetCurrentProcessId());
@@ -1370,6 +1593,11 @@ int main(int argc, char** argv) {
     test_doorbell_event_name();
     test_running_sender_pid();
     test_refused_name();
+    test_admission_order();
+    test_admission_segment();
+    test_admission_wait();
+    test_admission_confirm();
+    test_admission_unfinished_start();
     test_retire_queue();
     test_directory_fixture();
     test_directory_bad_records();
@@ -1381,6 +1609,7 @@ int main(int argc, char** argv) {
     test_directory_claim_and_list();
     test_directory_same_process();
     test_directory_unusable();
+    test_admission_on_windows();
     test_directory_mutex();
 #endif
     test_common_resolve_size();
