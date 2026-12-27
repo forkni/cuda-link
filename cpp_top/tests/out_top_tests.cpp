@@ -22,6 +22,7 @@
 
 #include "CudaLinkOutTOP.h"
 #include "retire_queue.h"
+#include "sender_directory_win.h"
 #include "sender_liveness.h"
 #include "td_fakes.h"
 
