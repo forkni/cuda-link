@@ -23,7 +23,6 @@ import cuda_link.importer as _imp_mod
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link._importer_port import ImportOutcome, ImportPolicy, ImportSpec
 from cuda_link.importer import CupyBuffers, Format, Importer, TorchBuffers
-from cuda_link.shm_protocol import DtypeCodec, Metadata
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -113,43 +112,6 @@ def test_try_acquire_closes_importer_on_shutdown_when_reconnect_disabled() -> No
     assert outcome is ImportOutcome.SHUTDOWN
     assert imp._conn is None  # close() -> _release_connection_state() cleared it
     assert imp._initialized is False
-
-
-def test_try_acquire_keeps_provisional_flag_when_metadata_still_absent() -> None:
-    """SHM metadata block stays all-zero -- Format.from_shm() returns None, so the
-    provisional flag must be left set for a retry on the next NEW_FRAME."""
-    imp = make_connected_importer(write_idx=1, last_write_idx=0)
-    imp._format_provisional = True
-
-    result, outcome = imp._try_acquire()
-
-    assert outcome is ImportOutcome.NEW_FRAME
-    assert result is not None
-    assert imp._format_provisional is True
-
-
-def test_try_acquire_resolves_provisional_format_once_metadata_appears() -> None:
-    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8", write_idx=1, last_write_idx=0)
-    imp._format_provisional = True
-    conn = imp._conn
-    kind, bits, flags = DtypeCodec.encode("uint8")
-    md = Metadata(
-        width=4,
-        height=4,
-        num_comps=4,
-        format_kind=kind,
-        bits_per_comp=bits,
-        flags=flags,
-        data_size=4 * 4 * 4 * DtypeCodec.itemsize("uint8"),
-    )
-    md.pack_into(conn.shm_handle.buf, conn.layout)
-
-    result, outcome = imp._try_acquire()
-
-    assert outcome is ImportOutcome.NEW_FRAME
-    assert result is not None
-    assert imp._format_provisional is False
-    assert imp._format.shape == (4, 4, 4)
 
 
 # ---------------------------------------------------------------------------
@@ -386,26 +348,6 @@ def test_reinitialize_falls_back_to_partial_cleanup_on_failure(monkeypatch: pyte
     imp._reinitialize()  # must not raise
 
     spy.assert_called_once_with()
-
-
-def test_reinitialize_rearms_provisional_flag_when_metadata_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A restarted producer that has not written metadata yet resolves provisionally:
-    the old format is kept, and _try_acquire() must re-resolve on the next NEW_FRAME."""
-    import dataclasses
-
-    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8")
-    imp._spec = dataclasses.replace(imp._spec, shape=None, dtype=None)  # auto-detect
-    imp._format_provisional = False
-    old_fmt = imp._format
-    conn = imp._conn
-    monkeypatch.setattr(imp, "_open_ipc_slots", lambda *_a: conn)
-    monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", False)
-
-    imp._reinitialize()
-
-    assert imp._conn is conn
-    assert imp._format is old_fmt
-    assert imp._format_provisional is True
 
 
 # ---------------------------------------------------------------------------

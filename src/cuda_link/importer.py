@@ -1233,13 +1233,6 @@ class Importer:
         self._numpy: NumpyBuffers | None = None
         self._initialized = False
 
-        # A1 fix (metadata-race): True when self._format came from _resolve_format()'s
-        # hard-coded (512, 512, 4)/float32 fallback because SHM metadata wasn't written
-        # yet at connect time. The first NEW_FRAME after connect guarantees real
-        # metadata is present (see _try_acquire), so that's when we re-resolve and
-        # clear this flag -- never per-frame once resolved.
-        self._format_provisional = False
-
         # Cached backend instances — each holds only a back-ref to this Importer
         # plus (for torch/cupy) the per-call stream, refreshed in-place rather than
         # constructing a new object each frame.  Avoids one allocation per get_frame* call.
@@ -1405,7 +1398,6 @@ class Importer:
         cupy: Any | None = None,
         numpy: Any | None = None,
         last_write_idx: int = 0,
-        format_provisional: bool = False,
     ) -> None:
         """Wire an already-open IPCConnection into this Importer's connected state.
 
@@ -1420,10 +1412,6 @@ class Importer:
                             "no frames consumed yet"). The production path always uses 0;
                             ``from_connection`` forwards this to support tests that need
                             an importer that has already consumed some frames.
-            format_provisional: Forwarded from ``_resolve_format()`` (A1 fix) — True
-                            when ``fmt`` is the hard-coded fallback, not SHM-derived.
-                            ``from_connection`` (test path) never sets this — a
-                            test-supplied fmt is always treated as resolved.
         """
         self._conn = conn
         self._format = fmt
@@ -1431,7 +1419,6 @@ class Importer:
         self._cupy = cupy
         self._numpy = numpy
         self._last_write_idx = last_write_idx
-        self._format_provisional = format_provisional
         self._initialized = True
 
     def _connect(self, *, quiet: bool = False) -> None:
@@ -1443,7 +1430,7 @@ class Importer:
         shm, num_slots, ipc_version = self._open_and_validate_shm(quiet=quiet)
         conn = None
         try:
-            fmt, provisional = self._resolve_format(shm, num_slots)
+            fmt = self._resolve_format(shm, num_slots)
             conn = self._open_ipc_slots(shm, num_slots, ipc_version, fmt)
             # CPU-only torch: skip the views; get_frame() raises, numpy/CuPy still work.
             torch_bufs = TorchBuffers.build(conn, fmt, self._spec.device) if _torch_cuda_usable() else None
@@ -1462,7 +1449,6 @@ class Importer:
             fmt,
             torch=torch_bufs,
             cupy=cupy_bufs,
-            format_provisional=provisional,
         )
         self._event_open_warned = False
         logger.info("Importer ready — device %d, shm=%r", self._spec.device, self._spec.shm_name)
@@ -1534,25 +1520,19 @@ class Importer:
         finally:
             watch.close()
 
-    def _resolve_format(self, shm: SharedMemory, num_slots: int) -> tuple[Format, bool]:
+    def _resolve_format(self, shm: SharedMemory, num_slots: int) -> Format:
         """Determine frame geometry from the SHM metadata, checked against the spec.
 
-        Returns:
-            (format, provisional). provisional=True means the sender hadn't written
-            real metadata yet (SHM metadata block was all-zero) at connect time, so
-            the spec, with (512, 512, 4)/float32 for what it leaves out, was used
-            unchecked. _try_acquire()'s first NEW_FRAME then resolves again.
-
         Raises:
+            ProtocolError: the segment has no metadata. A sender writes it before the
+                version, so this is not a sender that is ready.
             FormatMismatchError: the spec asks for a shape or dtype that is not the
                 sender's. A view with that geometry could read past the ring slot.
         """
         spec = self._spec
         fmt = Format.from_shm(shm.buf, num_slots)
         if fmt is None:
-            if spec.shape is None or spec.dtype is None:
-                logger.warning("Could not detect metadata — using fallback (512, 512, 4) / float32")
-            return Format.from_overrides(spec.shape or (512, 512, 4), spec.dtype or "float32"), True
+            raise ProtocolError("Producer has not written the frame metadata yet — SharedMemory is not ready")
 
         shape = fmt.shape if spec.shape is None else tuple(spec.shape)
         dtype_str = fmt.dtype_str if spec.dtype is None else spec.dtype
@@ -1565,7 +1545,7 @@ class Importer:
             logger.info("Auto-detected shape: %s", fmt.shape)
         if spec.dtype is None:
             logger.info("Auto-detected dtype: %s", fmt.dtype_str)
-        return fmt, False
+        return fmt
 
     def _open_ipc_slots(
         self,
@@ -1868,22 +1848,6 @@ class Importer:
 
         self._prev_write_idx = self._last_write_idx
         self._last_write_idx = result.write_idx
-
-        # A1 fix: the first NEW_FRAME after a connect that had to guess geometry
-        # (_format_provisional, see _resolve_format) guarantees the producer has by
-        # now written real metadata under the SAME version — a case _reinitialize()
-        # never sees, since it only fires on VERSION_CHANGED. Re-resolve once here;
-        # no cost on subsequent frames once the flag is cleared.
-        # While the metadata is still not visible (shouldn't happen once NEW_FRAME is
-        # reported), the flag stays set and the next NEW_FRAME tries again.
-        if self._format_provisional and Format.from_shm(self._conn.shm_handle.buf, self._conn.num_slots) is not None:
-            try:
-                resolved_fmt, _ = self._resolve_format(self._conn.shm_handle, self._conn.num_slots)
-            except FormatMismatchError:
-                self._partial_cleanup_for_reconnect()
-                raise
-            self._apply_format_change(resolved_fmt)
-            self._format_provisional = False
 
         return result, ImportOutcome.NEW_FRAME
 
@@ -2260,13 +2224,6 @@ class Importer:
     def _apply_format_change(self, new_fmt: Format) -> None:
         """Update self._format and rebuild any already-materialized buffer views for it.
 
-        Shared tail for the two places a resolved geometry can supersede
-        self._format: ``_reinitialize()`` (after a full IPC handle reopen, producer
-        restart) and ``_try_acquire()``'s first-NEW_FRAME provisional re-resolve (A1
-        fix — same IPC memory, only the metadata was unavailable at connect time).
-        Callers differ in whether IPC handles were reopened; rebuilding torch/numpy
-        views for the new geometry is identical either way, so it lives here once.
-
         Compares via layout_differs_from(), not Format.__eq__ — __eq__ would
         false-positive when self._format is override-derived (kind=bits=flags=0
         sentinels) against an SHM-derived new_fmt with real non-zero values.
@@ -2320,12 +2277,9 @@ class Importer:
             new_num_slots = read_num_slots(shm.buf)
             self._require_running_sender(shm)
 
-            # Route through _resolve_format — same resolution used at connect time, so a
-            # fixed ImportSpec shape/dtype is checked against the new session. A provisional
-            # result (SHM metadata absent or all-zeros) keeps the current format rather
-            # than the hard-coded fallback.
-            resolved_fmt, provisional = self._resolve_format(shm, new_num_slots)
-            new_fmt = self._format if provisional else resolved_fmt
+            # Same rule as at connect, so a fixed ImportSpec shape/dtype is checked against
+            # the new session.
+            new_fmt = self._resolve_format(shm, new_num_slots)
 
             new_conn = self._open_ipc_slots(shm, new_num_slots, new_ipc_version, new_fmt)
             self._conn = new_conn
@@ -2336,10 +2290,6 @@ class Importer:
             self._failed_write_idx = None
 
             self._apply_format_change(new_fmt)
-            # A1: a genuine SHM read makes geometry authoritative, so _try_acquire() stops
-            # re-resolving; a provisional one (metadata not yet written by the restarted
-            # producer) must re-arm it, or the kept old format is never corrected.
-            self._format_provisional = provisional
 
             logger.debug("Reopened %d IPC handles v%d", new_num_slots, new_ipc_version)
         except FormatMismatchError:

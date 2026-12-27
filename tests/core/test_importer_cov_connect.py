@@ -319,38 +319,9 @@ def test_resolve_format_auto_detects_shape_and_dtype_from_shm(temp_shm_name: str
     shm, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=1, metadata=md)
     try:
         imp = _make_importer(temp_shm_name, shape=None, dtype=None)
-        fmt, provisional = imp._resolve_format(shm, 1)
-        assert provisional is False
+        fmt = imp._resolve_format(shm, 1)
         assert fmt.shape == (8, 8, 4)
         assert fmt.dtype_str == "uint8"
-    finally:
-        shm.close()
-
-
-def test_resolve_format_falls_back_when_no_metadata_present(temp_shm_name: str, shared_memory_cleanup: list) -> None:
-    """SHM metadata block is all-zero -- Format.from_shm() returns None -> hard-coded fallback."""
-    shm, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=1)
-    try:
-        imp = _make_importer(temp_shm_name, shape=None, dtype=None)
-        fmt, provisional = imp._resolve_format(shm, 1)
-        assert provisional is True
-        assert fmt.shape == (512, 512, 4)
-        assert fmt.dtype_str == "float32"
-    finally:
-        shm.close()
-
-
-def test_resolve_format_uses_a_fixed_spec_until_metadata_appears(
-    temp_shm_name: str, shared_memory_cleanup: list
-) -> None:
-    """No metadata to check spec.shape and spec.dtype against yet: use them, but provisionally."""
-    shm, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=1)
-    try:
-        imp = _make_importer(temp_shm_name, shape=(4, 4, 4), dtype="int8")
-        fmt, provisional = imp._resolve_format(shm, 1)
-        assert provisional is True
-        assert fmt.shape == (4, 4, 4)
-        assert fmt.dtype_str == "int8"
     finally:
         shm.close()
 
@@ -550,7 +521,8 @@ def test_connect_closes_shm_and_reraises_when_open_ipc_slots_fails(
     downstream _resolve_format()/_open_ipc_slots() step fails -- _open_ipc_slots
     only rolls back the per-slot resources it opened, not the shm handle
     _connect() is holding."""
-    writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=2)
+    md = _valid_metadata(shape=(4, 4, 4), dtype="uint8")
+    writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=2, metadata=md)
     try:
         imp = _make_importer(temp_shm_name, shape=(4, 4, 4), dtype="uint8", wait_backend="python")
         real_open = imp._cuda.ipc_open_mem_handle
@@ -587,7 +559,8 @@ def test_connect_closes_ipc_handles_and_shm_when_buffer_build_fails(
         _imp_mod.CupyBuffers, "build", classmethod(MagicMock(side_effect=RuntimeError("simulated cupy build failure")))
     )
 
-    writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=2)
+    md = _valid_metadata(shape=(4, 4, 4), dtype="uint8")
+    writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=2, metadata=md)
     try:
         imp = _make_importer(temp_shm_name, shape=(4, 4, 4), dtype="uint8", wait_backend="python")
         opened: list = []
@@ -625,7 +598,8 @@ def test_connect_bfloat16_with_cupy_installed_drops_only_cupy_views(
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
     monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
 
-    writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=2)
+    md = _valid_metadata(shape=(4, 4, 4), dtype="bfloat16")
+    writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=2, metadata=md)
     try:
         imp = _make_importer(temp_shm_name, shape=(4, 4, 4), dtype="bfloat16", wait_backend="python")
         with caplog.at_level("WARNING", logger="cuda_link.importer"):

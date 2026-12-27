@@ -432,13 +432,17 @@ def test_version_0_is_not_ready(rig: _Rig) -> None:
     assert receiver.connected is True
 
 
-def test_no_metadata(rig: _Rig) -> None:
+def test_no_metadata_is_not_ready(rig: _Rig) -> None:
     rig.sender.start(metadata=False)
     receiver = rig.open()
+    assert receiver.connected is False
+    assert rig.cuda.calls == []
 
-    assert receiver.connected is {IMPORTER: True, TOX: False}[rig.kind]
-    if rig.kind == IMPORTER:
-        assert receiver.shape == (512, 512, 4)
+    rig.sender.start(shape=(4, 8, 4))
+    receiver.connect_now()
+    receiver.poll()
+    assert receiver.connected is True
+    assert receiver.shape == (4, 8, 4)
 
 
 def test_a_data_size_that_is_not_the_size_of_the_frame(rig: _Rig) -> None:
