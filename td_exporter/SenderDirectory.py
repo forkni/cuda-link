@@ -527,7 +527,8 @@ def _conflict_before_the_directory(name: str) -> str | None:
     except FileNotFoundError:
         return None
     try:
-        holder = _segment_holder(segment.buf, _judge())
+        buf = segment.buf  # None only after close()
+        holder = None if buf is None else _segment_holder(buf, _judge())
     finally:
         segment.close()
     return None if holder is None else _held_by(name, holder)
@@ -570,9 +571,11 @@ def take_name(name: str, kind: SenderKind = SenderKind.PYTHON) -> Claim:
         raise SenderConflictError(_held_in_this_process(name))
     try:
         taken._list(name, kind)
-    except NameHeldError as e:
+    except BaseException as e:
         taken.release()
-        raise SenderConflictError(_held_by(name, e.pid)) from None
+        if isinstance(e, NameHeldError):
+            raise SenderConflictError(_held_by(name, e.pid)) from None
+        raise
     return taken
 
 

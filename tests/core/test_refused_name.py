@@ -91,14 +91,13 @@ def test_a_new_name_or_an_active_toggle_ends_the_refused_state() -> None:
     assert name.may_take(held=False, now_ms=1) is True
 
 
-@pytest.mark.parametrize(
-    ("cpp_name", "value"),
-    [("kRefusedNameFreeMs", REFUSED_NAME_FREE_MS), ("kRefusedNameMaxStepMs", REFUSED_NAME_MAX_STEP_MS)],
-)
-def test_the_times_are_the_ones_of_the_cpp_out_top(cpp_name: str, value: int) -> None:
-    if not _CPP_HEADER.is_file():
-        pytest.skip(f"cpp_top C++ tree not present in this checkout: {_CPP_HEADER}")
-    found = re.search(rf"constexpr\s+int64_t\s+{cpp_name}\s*=\s*(\d+)\s*;", _CPP_HEADER.read_text(encoding="utf-8"))
+@pytest.mark.skipif(not _CPP_HEADER.is_file(), reason="no cpp_top C++ tree in this checkout")
+def test_the_times_are_the_ones_of_the_cpp_out_top() -> None:
+    constants = dict(
+        re.findall(r"constexpr\s+int64_t\s+(kRefusedName\w+)\s*=\s*(\d+)\s*;", _CPP_HEADER.read_text(encoding="utf-8"))
+    )
 
-    assert found is not None, f"{cpp_name} not found in {_CPP_HEADER.name}"
-    assert int(found.group(1)) == value
+    assert constants == {
+        "kRefusedNameFreeMs": str(REFUSED_NAME_FREE_MS),
+        "kRefusedNameMaxStepMs": str(REFUSED_NAME_MAX_STEP_MS),
+    }

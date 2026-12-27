@@ -570,6 +570,7 @@ def test_an_old_claim_does_not_remove_the_one_that_replaced_it() -> None:
     try:
         old.release()
         assert sd.name_holder(name, SenderKind.CPP) == os.getpid()
+        assert _OPEN_EXPORTERS.get(name) is new
     finally:
         new.release()
 

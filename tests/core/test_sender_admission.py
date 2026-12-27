@@ -11,6 +11,7 @@ No GPU.
 from __future__ import annotations
 
 import contextlib
+import gc
 import os
 import sys
 import uuid
@@ -86,6 +87,19 @@ def _holders(
         pytest.param("publishes", "old", "other", marks=windows_only),
         pytest.param("own", "out-top", "this", marks=windows_only),
     ],
+    ids=[
+        "free",
+        "publishes",
+        "closed",
+        "crashed",
+        "own-segment",
+        "new-claim",
+        "old-claim",
+        "closed-then-claimed",
+        "crashed-then-claimed",
+        "publishes-with-old-claim",
+        "out-top-of-this-process",
+    ],
 )
 def test_who_keeps_a_sender_off_a_name(
     segment: str | None, claim: str | None, held_by: str | None, running_pid: int, ended_pid: int
@@ -132,11 +146,42 @@ def test_a_segment_that_may_not_be_opened_is_a_held_name() -> None:
     _open(name).close()
 
 
+@windows_only
 def test_a_name_that_is_no_name_is_not_free_and_not_a_conflict() -> None:
     """The question must not raise into a cook. The open tells the real error."""
     assert "cannot be opened: " in (sender_conflict("bad\0name") or "")
     with pytest.raises(ValueError, match="null"):
         _open("bad\0name")
+
+
+def test_an_interrupted_open_does_not_block_the_name() -> None:
+    """Ctrl+C in the allocation: open() cleans up after an Exception only, so the record must be weak."""
+
+    class Interrupted(FakeCUDAAdapter):
+        def malloc(self, size: int) -> None:
+            raise KeyboardInterrupt
+
+    name = _name()
+    with pytest.raises(KeyboardInterrupt):
+        _open(name, Interrupted(device=0))
+    gc.collect()
+
+    _open(name).close()
+
+
+def test_a_claim_that_fails_gives_the_name_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    name = _name()
+    with monkeypatch.context() as broken:
+        broken.setattr(sd.Claim, "_list", _raise_memory_error)
+        with pytest.raises(MemoryError) as kept:  # a caller can keep the error, and with it the claim
+            sd.take_name(name)
+
+    assert sender_conflict(name) is None
+    assert kept.type is MemoryError
+
+
+def _raise_memory_error(claim: sd.Claim, name: str, kind: SenderKind) -> None:
+    raise MemoryError
 
 
 # ---------------------------------------------------------------------------
@@ -197,14 +242,19 @@ class _Process:
     def __init__(self, *, error: int = 0, ended: bool = False) -> None:
         self.error = error
         self.ended = ended
+        self.open_handles = 0
 
     def OpenProcess(self, access: int, inherit: bool, pid: int) -> int:
-        return 0 if self.error else 77
+        if self.error:
+            return 0
+        self.open_handles += 1
+        return 77
 
     def WaitForSingleObject(self, handle: int, wait_ms: int) -> int:
         return 0x0 if self.ended else 0x102
 
     def CloseHandle(self, handle: int) -> int:
+        self.open_handles -= 1
         return 1
 
 
@@ -228,3 +278,4 @@ def test_a_process_runs_until_windows_says_that_it_ended(
     monkeypatch.setattr("ctypes.get_last_error", lambda: process.error)
 
     assert sd._is_running(4242) is running
+    assert process.open_handles == 0  # a refused sender asks on each cook

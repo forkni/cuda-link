@@ -78,7 +78,7 @@ def claim_of(name: str, pid: int, *, age_ms: int = 0, kind: SenderKind = SenderK
     assert directory.buf is not None
     try:
         assert sd._init_header(directory.buf)
-        claimed_at = ctypes.WinDLL("kernel32").GetTickCount64() - age_ms
+        claimed_at = sd._k32.GetTickCount64() - age_ms
         sd._write_record(directory.buf, 0, pid, kind, claimed_at, name.encode(), b"other.exe")
         yield
     finally:

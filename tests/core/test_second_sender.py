@@ -153,8 +153,7 @@ def test_a_sender_on_another_name_is_not_affected() -> None:
 
 
 def test_a_sender_dropped_without_close_does_not_block_the_name() -> None:
-    """The record of open senders is weak. The segment still names this process as its
-    sender with the shutdown flag clear, and that alone is not a conflict."""
+    """The garbage collector closes it, while a receiver still holds the segment."""
     spec = _spec()
     dropped = _open(spec)
     keep_segment = SharedMemory(name=spec.shm_name)  # a receiver that still holds it
