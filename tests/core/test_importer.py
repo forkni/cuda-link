@@ -533,6 +533,7 @@ def test_reinitialize_no_numpy_teardown_on_sentinel_mismatch(monkeypatch: pytest
         flags=flags,
         data_size=w * h * c * DtypeCodec.itemsize(dtype),
     ).pack_into(shm_buf, layout)
+    shm_buf[layout.mem_handle_offset(0)] = 0x01  # a written memory handle
 
     # Bump SHM version so _try_acquire returns VERSION_CHANGED and _reinitialize is needed
     cur_ver = _struct.unpack_from("<Q", shm_buf, VERSION_OFFSET)[0]

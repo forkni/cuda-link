@@ -1594,6 +1594,8 @@ class Importer:
 
             for slot in range(num_slots):
                 raw = read_slot_handle_bytes(shm.buf, layout, slot)
+                if not raw.has_mem:
+                    raise ProtocolError(f"Producer has not written the memory handle of slot {slot} yet")
                 logger.debug("Slot %d IPC read handle prefix: %s...", slot, raw.mem[:16].hex())
                 try:
                     ipc_handles[slot], dev_ptrs[slot], ipc_events[slot] = open_slot(cuda, raw)

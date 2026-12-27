@@ -453,11 +453,12 @@ def test_a_data_size_that_is_not_the_size_of_the_frame_is_refused(rig: _Rig) -> 
     rig.assert_nothing_open()
 
 
-def test_memory_handles_that_are_not_written(rig: _Rig) -> None:
+def test_memory_handles_that_are_not_written_are_not_opened(rig: _Rig) -> None:
     rig.sender.start(handles=False)
-    receiver = rig.open()
+    rig.open()
 
-    assert receiver.connected is {IMPORTER: True, TOX: False}[rig.kind]
+    assert rig.cuda.calls == []
+    rig.assert_nothing_open()
 
 
 # ---------------------------------------------------------------------------

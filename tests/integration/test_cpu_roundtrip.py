@@ -21,6 +21,7 @@ from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 
+import cuda_link._cuda_adapters as _adapters_mod
 import cuda_link.importer as _imp_mod
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link._exporter_port import ExportPolicy, FrameSpec, GpuFrame
@@ -140,6 +141,12 @@ def _no_gpu_buffers(monkeypatch: pytest.MonkeyPatch) -> None:
     builds (importer.py:1021 → TorchBuffers.build) never fire on no-GPU hosts."""
     monkeypatch.setattr(_imp_mod, "TORCH_AVAILABLE", False)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", False)
+
+
+@pytest.fixture(autouse=True)
+def _written_handles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fake sender publishes all-zero handles, which mean "not written yet" to a receiver."""
+    monkeypatch.setattr(_adapters_mod._FakeIpcHandle, "internal", b"\x01" * 64)
 
 
 # ---------------------------------------------------------------------------

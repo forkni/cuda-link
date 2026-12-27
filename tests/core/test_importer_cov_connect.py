@@ -78,6 +78,8 @@ def _make_valid_shm(
     shm.buf[: len(buf)] = buf
     if metadata is not None:
         metadata.pack_into(shm.buf, layout)
+    for slot in range(num_slots):
+        shm.buf[layout.mem_handle_offset(slot)] = 0x01  # a written memory handle
     for slot in nonzero_event_slots:
         off = layout.event_handle_offset(slot)
         shm.buf[off] = 0xAB
