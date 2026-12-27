@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-27
+
 ### Changed
 
+- **A 16-bit float TOP arrives as 16-bit float.** TouchDesigner does not share a 16-bit float texture
+  with CUDA, so the `.tox` Sender sends it as float32, and both receivers showed a 32-bit texture. The
+  Sender now marks such a stream, and the C++ In TOP (Pixel Format at Use Input) and the `.tox` Receiver
+  make a 16-bit texture from it, with equal pixels. The `.tox` Receiver does the same for a stream that
+  is float16, for example from the C++ Out TOP. The data sent stays float32, and a Python receiver still
+  gets `float32`. Both sides need this version; with an older one the output stays 32-bit. A switch of
+  the source between 16-bit and 32-bit float now opens the stream again. See ADR-0020.
 - **The Python `Importer` and the `.tox` Receiver connect, follow and leave a sender by the same rules.**
   Each had its own copy of these rules, and the copies were not equal. Now they share one:
   - The `.tox` Receiver waits while a sender still writes its segment (version 0). Before, it could
@@ -22,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Python receiver with a fixed `shape` or `dtype` checks it against the sender.** Before, an
+  `ImportSpec` with another size than the sender's gave frames of the requested size. With a larger
+  one, for example after the sender changed to a smaller resolution, a read of the frame went past the
+  end of the sender's memory: wrong pixels or a CUDA error. Now `Importer.open()` and the
+  `get_frame*()` methods raise `FormatMismatchError` (a `ValueError`), which names both formats. When
+  the sender goes back to the fixed format, a later `get_frame*()` call connects again. An
+  `ImportSpec` without `shape` and `dtype` follows the sender, as before. The deprecated `CUDAIPCImporter`
+  now also follows it after `cleanup()` and a new `connect()`.
 - **The `.tox` Receiver converts a float16 stream on the GPU, also without CuPy.** TouchDesigner takes
   no float16 from CUDA, so the Receiver makes float32 from it, for example for a stream of the C++ Out
   TOP. Only CuPy did that on the GPU, and TouchDesigner does not ship CuPy: without it, each frame went
@@ -47,29 +64,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.tox` Sender knew that this means a held name. A program that catches `PermissionError` or `OSError`
   for this case must now catch `SenderConflictError` (a `RuntimeError`). `sender_conflict()` returns the
   same text and no longer raises for such a name.
-
-## [2.6.0] - 2026-12-26
-
-### Changed
-
-- **A 16-bit float TOP arrives as 16-bit float.** TouchDesigner does not share a 16-bit float texture
-  with CUDA, so the `.tox` Sender sends it as float32, and both receivers showed a 32-bit texture. The
-  Sender now marks such a stream, and the C++ In TOP (Pixel Format at Use Input) and the `.tox` Receiver
-  make a 16-bit texture from it, with equal pixels. The `.tox` Receiver does the same for a stream that
-  is float16, for example from the C++ Out TOP. The data sent stays float32, and a Python receiver still
-  gets `float32`. Both sides need this version; with an older one the output stays 32-bit. A switch of
-  the source between 16-bit and 32-bit float now opens the stream again. See ADR-0020.
-
-### Fixed
-
-- **A Python receiver with a fixed `shape` or `dtype` checks it against the sender.** Before, an
-  `ImportSpec` with another size than the sender's gave frames of the requested size. With a larger
-  one, for example after the sender changed to a smaller resolution, a read of the frame went past the
-  end of the sender's memory: wrong pixels or a CUDA error. Now `Importer.open()` and the
-  `get_frame*()` methods raise `FormatMismatchError` (a `ValueError`), which names both formats. When
-  the sender goes back to the fixed format, a later `get_frame*()` call connects again. An
-  `ImportSpec` without `shape` and `dtype` follows the sender, as before. The deprecated `CUDAIPCImporter`
-  now also follows it after `cleanup()` and a new `connect()`.
 
 ## [2.5.0] - 2026-12-26
 
