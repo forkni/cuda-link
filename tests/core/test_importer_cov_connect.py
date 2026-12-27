@@ -50,6 +50,21 @@ def _open(shm_name: str, cuda: FakeCUDAAdapter | None = None, **policy: object) 
     )
 
 
+def _record_segments(monkeypatch: pytest.MonkeyPatch) -> list[SharedMemory]:
+    """The segments that the Importer opens. A closed one has no ``buf``.
+
+    The name says nothing about that on Linux: there it lives until a sender unlinks it.
+    """
+    opened: list[SharedMemory] = []
+
+    def open_segment(name: str) -> SharedMemory:
+        opened.append(SharedMemory(name=name))
+        return opened[-1]
+
+    monkeypatch.setattr(_imp_mod, "SharedMemory", open_segment)
+    return opened
+
+
 def _metadata(shape: tuple = (8, 8, 4), dtype: str = "uint8") -> Metadata:
     height, width, num_comps = shape
     kind, bits, flags = DtypeCodec.encode(dtype)
@@ -334,6 +349,7 @@ def test_a_failed_slot_closes_the_slots_before_it_and_the_segment(
 ) -> None:
     cuda = FakeCUDAAdapter()
     _fail_on_call(monkeypatch, cuda, "ipc_open_mem_handle", 2)
+    segments = _record_segments(monkeypatch)
     writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=2)
     try:
         with pytest.raises(RuntimeError, match="boom"):
@@ -341,8 +357,7 @@ def test_a_failed_slot_closes_the_slots_before_it_and_the_segment(
     finally:
         writer.close()
     assert cuda.opened_mem_handles == {}
-    with pytest.raises(FileNotFoundError):  # no receiver holds the segment
-        SharedMemory(name=temp_shm_name)
+    assert [segment.buf for segment in segments] == [None]  # opened once, and closed
 
 
 def _with_cupy_only(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -359,6 +374,7 @@ def test_a_failed_view_build_closes_the_slots_and_the_segment(
     build = MagicMock(side_effect=RuntimeError("simulated cupy build failure"))
     monkeypatch.setattr(_imp_mod.CupyBuffers, "build", classmethod(build))
     cuda = FakeCUDAAdapter()
+    segments = _record_segments(monkeypatch)
     writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=2)
     try:
         with pytest.raises(RuntimeError, match="simulated cupy build failure"):
@@ -366,8 +382,7 @@ def test_a_failed_view_build_closes_the_slots_and_the_segment(
     finally:
         writer.close()
     assert cuda.opened_mem_handles == {}
-    with pytest.raises(FileNotFoundError):  # no receiver holds the segment
-        SharedMemory(name=temp_shm_name)
+    assert [segment.buf for segment in segments] == [None]  # opened once, and closed
 
 
 def test_bfloat16_with_cupy_installed_drops_only_the_cupy_views(
