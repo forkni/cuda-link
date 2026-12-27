@@ -12,18 +12,21 @@ Each test runs with the current callbacks, with the frozen ones of 2.5.0
 (tests/td/fixtures/glue_v2.5.0), and with one of each. A COMP can hold a copy of an older
 callback, so the extension must give all of them the same frame.
 
-GPU-free: the Sender opens a fake Exporter, the Receiver reads an in-memory segment.
+GPU-free: both engines run on the fake CUDA adapter. The Sender publishes with the real Exporter, the
+Receiver reads an in-memory segment.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import types
-from ctypes import c_void_p
+import uuid
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any, Callable
 
 import callbacks_template
+import Exporter
 import Importer
 import pytest
 import script_top_callbacks
@@ -31,13 +34,12 @@ import TDReceiver
 import TDSender
 from CUDAAdapters import FakeCUDAAdapter
 from CUDAIPCExtension import CUDAIPCExtension
-from Exporter import FrameOutcome
-from fakes import FakeTDHost, FakeTOPHandle, fake_exporter_open  # noqa: F401  # fixture, used via usefixtures
+from fakes import FakeTDHost, FakeTOPHandle
+from fakes.sender_rig import sender_clock
 from TDConfig import TDSenderConfig
 from TDHost import RealTDHost, RealTOPHandle
 
 from cuda_link.shm_protocol import (
-    EMPTY_SLOT_META,
     FLAGS_MONO_ALPHA,
     FORMAT_KIND_FLOAT,
     FORMAT_KIND_UNSIGNED,
@@ -45,7 +47,6 @@ from cuda_link.shm_protocol import (
     SLOT_SIZE,
     Metadata,
     SHMLayout,
-    SlotMeta,
     publish_frame,
     set_version,
 )
@@ -152,42 +153,16 @@ class _CompHost(FakeTDHost):
         RealTDHost.cook_op(self, name)
 
 
-class _FakeExporter:
-    """Exporter double (fake_exporter_open builds it): an export is an event."""
-
-    events: list[str] = []  # the list of the rig's COMP; _Rig sets it
-
-    def __init__(self, spec: Any) -> None:
-        self.spec = spec
-        self.data_size = spec.width * spec.height * spec.channels * 4
-        self.write_idx = 0
-        self.frame_count = 0
-        self.ipc_stream = types.SimpleNamespace(value=0)
-        self.shm_handle = None
-        self.last_slot_meta = EMPTY_SLOT_META
-
-    def record_source_sync(self, stream_id: int) -> None:
-        pass
-
-    def is_ready(self) -> bool:
-        return True
-
-    def export(self, frame: Any) -> FrameOutcome:
-        self.events.append("export")
-        self.frame_count += 1
-        self.write_idx += 1
-        self.last_slot_meta = SlotMeta(1.0, self.write_idx, frame.source_timestamp_us, frame.stream_id, 0)
-        return FrameOutcome.PUBLISHED
-
-    def close(self, *, wait: bool = True) -> None:
-        pass
-
-
 class _Cuda(FakeCUDAAdapter):
-    """The Receiver reads the stream handle as the pointer that the real adapter returns."""
+    """The CUDA of both engines: a copy of the Sender is an event."""
 
-    def create_stream_with_priority(self, flags: int = 0x01, priority: int | None = None) -> c_void_p:  # noqa: ARG002
-        return c_void_p(0x5000)
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self._events = events
+
+    def memcpy_async(self, dst: Any, src: Any, count: int, kind: int, stream: Any) -> None:
+        self._events.append("export")
+        super().memcpy_async(dst, src, count, kind, stream)
 
 
 class _Shm:
@@ -233,7 +208,6 @@ class _Rig:
         for module in (execute_dat, script_top_dat):
             monkeypatch.setattr(module, "parent", lambda: self.comp, raising=False)
         monkeypatch.setattr(execute_dat, "op", self.comp.op, raising=False)
-        monkeypatch.setattr(_FakeExporter, "events", self.events)
 
         self.comp.ops = {name: _Op(self.comp, name) for name in ("ImportBuffer", "slot_meta")}
         self.comp.ops["MonoAlphaFix"] = _MonoAlphaFix(self.comp, "MonoAlphaFix")
@@ -241,21 +215,28 @@ class _Rig:
         self.import_buffer.on_cook = lambda: script_top_dat.onCook(self.import_buffer)
 
         self.segment = _Segment()
-        self.cuda = _Cuda()
+        self.cuda = _Cuda(self.events)
         monkeypatch.setattr(Importer, "SharedMemory", lambda name: _Shm(self.segment.data))
-        monkeypatch.setattr(TDReceiver, "get_cuda_runtime", lambda device: None)
-        monkeypatch.setattr(TDReceiver, "CTypesCUDAAdapter", lambda runtime: self.cuda)
         for engine_module in (TDReceiver, TDSender):
-            monkeypatch.setattr(engine_module, "free_retired_rings", lambda **_: self.events.append("free rings"))
+            monkeypatch.setattr(engine_module, "free_retired_rings", self._free_rings)
 
-        params = {"Mode": mode, "Ipcmemname": "frame_cycle", "Numslots": 2, "Active": True, "Debug": False}
+        name = f"test_frame_cycle_{uuid.uuid4().hex[:8]}"
+        params = {"Mode": mode, "Ipcmemname": name, "Numslots": 2, "Active": True, "Debug": False}
         source = FakeTOPHandle(width=8, height=8, gpu_ptr=0x1000)
         self.host = _CompHost(self.comp, params, {"ExportBuffer": source})
+        self.extensions: list[CUDAIPCExtension] = []
         self.ext = self.new_extension()
+
+    def _free_rings(self, **kwargs: bool) -> None:
+        self.events.append("free rings")
+        Exporter.free_retired_rings(**kwargs)
 
     def new_extension(self) -> CUDAIPCExtension:
         """(Re-)initialize the extension, as TouchDesigner does when the COMP loads."""
-        ext = CUDAIPCExtension(self.comp, host=self.host, config=TDSenderConfig(activation_barrier=False))
+        ext = CUDAIPCExtension(
+            self.comp, host=self.host, config=TDSenderConfig(activation_barrier=False), cuda=self.cuda
+        )
+        self.extensions.append(ext)
         resync = ext.resync_pars
 
         def _resync() -> bool:
@@ -288,13 +269,24 @@ def _load_frozen(name: str) -> types.ModuleType:
 
 
 @pytest.fixture(params=["current", "v2.5.0", "old_execute_dat", "old_script_top_dat"])
-def make_rig(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, fake_exporter_open: None):  # noqa: F811
+def make_rig(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Generator[Callable[[str], _Rig], None, None]:
     dats = [callbacks_template, script_top_callbacks]
     if request.param in ("v2.5.0", "old_execute_dat"):
         dats[0] = _load_frozen("callbacks_template")
     if request.param in ("v2.5.0", "old_script_top_dat"):
         dats[1] = _load_frozen("script_top_callbacks")
-    return lambda mode: _Rig(monkeypatch, *dats, mode)
+    rigs: list[_Rig] = []
+
+    def _make(mode: str) -> _Rig:
+        rigs.append(_Rig(monkeypatch, *dats, mode))
+        return rigs[-1]
+
+    with sender_clock(monkeypatch):
+        yield _make
+        for ext in (ext for rig in rigs for ext in rig.extensions):
+            ext.cleanup()
 
 
 @pytest.fixture

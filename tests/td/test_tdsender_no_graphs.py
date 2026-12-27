@@ -1,89 +1,62 @@
-"""The .tox Sender always opens its Exporter with the plain stream path (use_graphs=False).
+"""The policy that the .tox Sender gives its Exporter: no graphs, and no activation barrier check.
 
 CUDALINK_TD_USE_GRAPHS was removed in 2.0.0: graphs on vs off measured +0.1 % at 1920x1080
 on TD 2025.32820 (docs/BENCHMARKS.md, 2026-11-21). The variable must have no effect.
 
-GPU-free: Exporter.open is patched to record the policy and return a fake exporter.
+The Sender holds the activation barrier while it starts, so that other producers wait. Its own
+Exporter must not wait for it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
-import types
 import uuid
+from collections.abc import Generator
+from typing import Callable
 
+import ActivationBarrier
 import pytest
-from Exporter import Exporter, FrameOutcome
-from fakes import FakeTDHost, FakeTOPHandle
+from fakes.sender_rig import SenderRig, sender_rigs
 from TDConfig import TDSenderConfig
-from TDSender import TDSenderEngine
 
 
-class _FakeExporter:
-    """Minimal Exporter double: only the surface TDSender.py touches."""
-
-    def __init__(self, spec) -> None:  # noqa: ANN001
-        self.spec = spec
-        self.data_size = spec.width * spec.height * spec.channels
-        self.write_idx = 0
-        self.frame_count = 0
-        self.ipc_stream = types.SimpleNamespace(value=0)
-        self.shm_handle = None
-
-    def record_source_sync(self, stream_id: int) -> None:
-        pass
-
-    def is_ready(self) -> bool:
-        return True
-
-    def export(self, frame) -> FrameOutcome:  # noqa: ANN001
-        self.frame_count += 1
-        self.write_idx += 1
-        return FrameOutcome.PUBLISHED
-
-    def close(self, *, wait: bool = True) -> None:
-        pass
+@pytest.fixture
+def make_rig(monkeypatch: pytest.MonkeyPatch) -> Generator[Callable[..., SenderRig], None, None]:
+    yield from sender_rigs(monkeypatch)
 
 
 @pytest.mark.parametrize("env_value", [None, "0", "1"], ids=["unset", "off", "on"])
-def test_sender_opens_exporter_without_graphs(monkeypatch: pytest.MonkeyPatch, env_value: str | None) -> None:
+def test_sender_builds_and_launches_no_graph(
+    monkeypatch: pytest.MonkeyPatch, make_rig: Callable[..., SenderRig], env_value: str | None
+) -> None:
     if env_value is None:
         monkeypatch.delenv("CUDALINK_TD_USE_GRAPHS", raising=False)
     else:
         monkeypatch.setenv("CUDALINK_TD_USE_GRAPHS", env_value)
-    policies: list = []
+    rig = make_rig(config=dataclasses.replace(TDSenderConfig.from_env(), activation_barrier=False))
+    graph_calls: list[str] = []
+    for call in ("stream_begin_capture", "graph_instantiate", "graph_launch"):
+        monkeypatch.setattr(rig.cuda, call, lambda *_, name=call, **__: graph_calls.append(name))
 
-    def _recording_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
-        policies.append(policy)
-        return _FakeExporter(spec)
+    rig.open()
+    assert rig.cook() is True
+    rig.source.show(width=128)
+    assert rig.cook() is True
 
-    monkeypatch.setattr(Exporter, "open", _recording_open)
+    assert rig.rings_made == 2, "The size change must open a second Exporter."
+    assert graph_calls == []
 
-    config = dataclasses.replace(TDSenderConfig.from_env(), activation_barrier=False)
-    assert not hasattr(config, "use_graphs")
-    top = FakeTOPHandle(
-        pixel_format="8-bit fixed",
-        pixel_format_name="rgba8fixed",
-        width=64,
-        height=64,
-        channels=4,
-        gpu_ptr=0x1000,
-        cuda_size=64 * 64 * 4,
-    )
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = TDSenderEngine(
-        host=host,
-        config=config,
-        cuda=None,
-        log_fn=lambda *a, **k: None,
-        num_slots=1,
-        device=0,
-        shm_name=f"test_no_graphs_{uuid.uuid4().hex[:8]}",
-        verbose=False,
-    )
 
-    engine.export_frame()  # lazy-init probe opens the Exporter
-    engine.export_frame()
+def test_the_sender_publishes_while_it_holds_the_activation_barrier(
+    monkeypatch: pytest.MonkeyPatch, make_rig: Callable[..., SenderRig]
+) -> None:
+    monkeypatch.setattr(ActivationBarrier, "SHM_NAME", f"test_barrier_{uuid.uuid4().hex[:8]}")
+    with contextlib.closing(ActivationBarrier.open_or_create(create=True)) as barrier:
+        rig = make_rig(config=TDSenderConfig(activation_barrier=True, barrier_settle_frames=3))
+        rig.open()
 
-    assert policies, "the Sender never opened an Exporter"
-    assert all(p is not None and p.use_graphs is False for p in policies)
+        published_and_holders = [(rig.cook(), ActivationBarrier.read_state(barrier)[0]) for _ in range(4)]
+        barrier.unlink()
+
+    assert published_and_holders == [(True, 1), (True, 1), (True, 0), (True, 0)]

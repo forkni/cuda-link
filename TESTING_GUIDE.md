@@ -557,6 +557,9 @@ mutation work aims at the right targets instead of picking by file size or mock 
    canonical). Required 4 new `per-file-ignores` (`F811`) in `pyproject.toml`, scoped to exactly
    the 4 consuming files — pyflakes doesn't recognize the imported-fixture-as-parameter-name
    pytest idiom and flags a false redefinition.
+   **Gone since 2026-12-27:** the fixture, every `_FakeExporter` and the `F811` entries. The
+   `.tox` Sender tests run the real `Exporter` on `FakeCUDAAdapter`, through `SenderRig` in
+   `tests/fakes/sender_rig.py`.
 4. **The imperative `pytest.xfail()`** at `test_graph_coexistence_capture.py` converted to
    `@pytest.mark.xfail(strict=True, reason=...)` + an explicit `raise AssertionError(...)` in
    the error branch (which the decorator catches as XFAIL); the `pytest.skip(...)` branch for
@@ -1347,7 +1350,7 @@ stubs and pinned wording. Each rewrite was checked against hand mutants of the c
 | `test_deferred_warning_on_a_deleted_comp_does_not_raise` (`test_extension_info_page.py`) | **rewritten** | called `_apply_native_tops_warning` directly; it now runs the callback that `run()` deferred. Mutant killed: `except Exception` → `except RuntimeError` |
 | `test_torch_available_check`, `test_numpy_available_check` (`tests/integration/test_cuda_ipc_importer.py`) | **deleted** | `isinstance(flag, bool)`: always passes |
 | `test_native_tops_condition_is_deferred_in_td` (`test_extension_info_page.py`) | **kept** | it matches the script text `"args[0](args[1])"` and `delayFrames == 5`, but the outcome (the condition is set by the callback) is asserted too, and the text is the production call |
-| `_FakeExporter` copied in 10 test files | **kept** | `fakes/__init__.py:313` says the copies are intentional; low priority |
+| `_FakeExporter` copied in 10 test files | **kept** in Phase K, **deleted** on 2026-12-27 | each copy had its own rules for a refused, failed or held frame, and nothing compared them with the real `Exporter`. The tests now run the real one (`tests/fakes/sender_rig.py`) |
 
 ### K2 — A clock seam for the source-hold retry
 

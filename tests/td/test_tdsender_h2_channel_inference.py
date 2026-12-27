@@ -1,5 +1,4 @@
-"""
-Characterization tests: TDSender's H2 physical-channel inference (TDSender.py:662-706).
+"""TDSender's H2 physical-channel inference.
 
 TD may report cm.channels=1 (logical mono) for a source TOP while the underlying CUDA
 allocation is actually RGBA-padded (4-channel) -- e.g. a mono float32 TOP: cm.channels=1
@@ -9,120 +8,52 @@ test_tdsender_pixelformat_override.py), export_frame tries reinterpreting the bu
 4-channel then 2-channel before giving up. This block only fires as a *defensive*
 fallback (H2) after the primary resolution path and the override both fail to explain
 the byte count.
-
-See test_tdsender_grow_safety.py for the shared GPU-free harness rationale.
 """
 
 from __future__ import annotations
 
-import types
-import uuid
+from collections.abc import Generator
 
-from Exporter import FrameOutcome
-from fakes import FakeTDHost, FakeTOPHandle, fake_exporter_open  # noqa: F401
-from SHMProtocol import DtypeCodec
-from TDConfig import TDSenderConfig
-from TDSender import TDSenderEngine
+import pytest
+from fakes.sender_rig import SenderRig, sender_rigs
 
+from cuda_link.shm_protocol import DtypeCodec
 
-class _FakeExporter:
-    """Minimal Exporter double -- see test_tdsender_grow_safety.py for rationale."""
-
-    def __init__(self, spec) -> None:
-        self.data_size = spec.width * spec.height * spec.channels * DtypeCodec.itemsize(spec.dtype)
-        self.write_idx = 0
-        self.frame_count = 0
-        self.ipc_stream = types.SimpleNamespace(value=0)
-        self.shm_handle = None
-
-    def record_source_sync(self, stream_id: int) -> None:
-        pass
-
-    def is_ready(self) -> bool:
-        return True
-
-    def export(self, frame) -> FrameOutcome:
-        self.frame_count += 1
-        self.write_idx += 1
-        return FrameOutcome.PUBLISHED
-
-    def close(self, *, wait: bool = True) -> None:
-        pass
+_PIXELS = 64 * 64
 
 
-def _make_engine(shm_name: str, host: FakeTDHost, log_calls: list[str] | None = None) -> TDSenderEngine:
-    config = TDSenderConfig(activation_barrier=False)
-    return TDSenderEngine(
-        host=host,
-        config=config,
-        cuda=None,
-        log_fn=(log_calls.append if log_calls is not None else (lambda *a, **k: None)),
-        num_slots=1,
-        device=0,
-        shm_name=shm_name,
-        verbose=False,
-    )
+@pytest.fixture
+def rig(monkeypatch: pytest.MonkeyPatch) -> Generator[SenderRig, None, None]:
+    for make_rig in sender_rigs(monkeypatch):
+        yield make_rig()
 
 
-def test_infers_rgba_padded_mono(fake_exporter_open: None) -> None:
-    """cm.channels=1 but cm.size implies a 4-channel float32 allocation -- H2 must infer
-    phys_ch=4/float32 and reopen accordingly."""
-    w = h = 64
-    top = FakeTOPHandle(
-        pixel_format="32-bit float (R)",
-        pixel_format_name="useinput",  # excluded from the override so H2 can run
-        width=w,
-        height=h,
-        channels=1,  # cm.channels reported as mono (logical)
-        gpu_ptr=0x6000,
-        cuda_size=w * h * 4 * 4,  # actual allocation: RGBA-padded float32
-    )
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    log_calls: list[str] = []
-    engine = _make_engine(f"test_h2_infer_{uuid.uuid4().hex[:8]}", host, log_calls=log_calls)
+def test_infers_rgba_padded_mono(rig: SenderRig) -> None:
+    """One channel is reported, and the block has the size of four float32 channels."""
+    rig.source.show_unnamed("32-bit float (R)", channels=1, block_size=_PIXELS * 4 * 4)
+    rig.open()
 
-    assert engine.export_frame() is False  # lazy-init: guesses uint8 (unsupported bpp fallback)
-    result = engine.export_frame()
+    assert rig.cook() is True, "The block has the size of the inferred frame: nothing to skip."
+    header = rig.header()
+    assert DtypeCodec.decode(header.format_kind, header.bits_per_comp, header.flags) == "float32"
+    assert header.num_comps == 4, "The 4 physical channels, not the logical one."
+    assert len(rig.logged("inferring 4ch float32")) == 1
 
-    assert engine._last_resolved_dtype == "float32", "H2 must infer float32 from the RGBA-padded byte count."
-    assert engine._last_cm_channels == 4, "H2 must infer 4 physical channels, not the logical cm.channels=1."
-    assert engine._current_spec.channels == 4
-    assert engine._current_spec.dtype == "float32"
-    assert result is True, "Once inferred and reopened, data_size == cm.size (no grow-safety skip)."
-    assert any("inferring" in m for m in log_calls), "Inference must be logged."
-
-    # Same geometry again -- fast path caches the result, no repeat inference log.
-    log_calls.clear()
-    engine.export_frame()
-    assert not any("inferring" in m for m in log_calls)
+    assert rig.cook() is True
+    assert len(rig.logged("inferring")) == 1, "The same geometry again must not log again."
 
 
-def test_unsupported_bytes_per_pixel_skips_and_warns_once(fake_exporter_open: None) -> None:
-    """A byte count that matches none of uint8/uint16/float32 at any of the tried channel
-    counts must skip the frame, log once, and set _warned_dtype_size."""
-    w = h = 64
-    top = FakeTOPHandle(
-        pixel_format="32-bit float (R)",
-        pixel_format_name="useinput",
-        width=w,
-        height=h,
-        channels=1,
-        gpu_ptr=0x7000,
-        cuda_size=w * h * 3,  # 3 bytes/pixel at channels=1 -- not 1/2/4 at any tried phys_ch
-    )
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    log_calls: list[str] = []
-    engine = _make_engine(f"test_h2_unsupported_{uuid.uuid4().hex[:8]}", host, log_calls=log_calls)
+def test_unsupported_bytes_per_pixel_skips_and_warns_once(rig: SenderRig) -> None:
+    """3 bytes for each pixel is no dtype at 1, 2 or 4 channels."""
+    rig.source.show_unnamed("32-bit float (R)", channels=1, block_size=_PIXELS * 3)
+    rig.open()
 
-    assert engine.export_frame() is False  # lazy-init
-    log_calls.clear()
-    assert engine.export_frame() is False, "Unsupported bytes-per-pixel must skip the frame."
-    assert engine._warned_dtype_size is True
-    unsupported_logs = [m for m in log_calls if "Unsupported bytes-per-pixel" in m]
-    assert len(unsupported_logs) == 1
+    for _ in range(3):
+        assert rig.cook() is False, "Unsupported bytes-per-pixel must skip the frame."
+    assert len(rig.logged("Unsupported bytes-per-pixel")) == 1
 
-    # Second consecutive call with the identical (still-unsupported) geometry must not
-    # re-log -- _warned_dtype_size gates the message.
-    log_calls.clear()
-    assert engine.export_frame() is False
-    assert not any("Unsupported bytes-per-pixel" in m for m in log_calls)
+    rig.source.show("rgba8fixed")
+    assert rig.cook() is True
+    rig.source.show_unnamed("32-bit float (R)", channels=1, block_size=_PIXELS * 3)
+    assert rig.cook() is False
+    assert len(rig.logged("Unsupported bytes-per-pixel")) == 2, "After a good frame it is a new fault."
