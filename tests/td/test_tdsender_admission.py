@@ -3,7 +3,7 @@
 """A refused .tox Sender starts when the name stays free: the whole rule, with real holders.
 
 The real Exporter and the real name check run here, on the fake CUDA adapter.
-test_tdsender_sender_conflict.py has the log and the status, with a replaced name check.
+test_tdsender_sender_conflict.py has the log, the status and the times of the retry.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ import contextlib
 import sys
 import uuid
 from collections.abc import Iterator
-from ctypes import c_void_p
 
 import Exporter
 import pytest
@@ -23,21 +22,9 @@ from TDConfig import TDSenderConfig
 from TDSender import TDSenderEngine
 
 
-class _Cuda(FakeCUDAAdapter):
-    """The Sender reads the stream handle as the pointer that the real adapter returns."""
-
-    def create_stream(self, flags: int = 0x01) -> c_void_p:
-        return c_void_p(0x5000)
-
-    def create_stream_with_priority(self, flags: int = 0x01, priority: int | None = None) -> c_void_p:
-        return c_void_p(0x5000)
-
-
 @pytest.fixture
-def cuda(monkeypatch: pytest.MonkeyPatch) -> FakeCUDAAdapter:
-    fake = _Cuda(device=0)
-    monkeypatch.setattr(Exporter.CTypesCUDAAdapter, "for_device", lambda device: fake)
-    return fake
+def cuda() -> FakeCUDAAdapter:
+    return FakeCUDAAdapter()
 
 
 @contextlib.contextmanager
@@ -80,7 +67,7 @@ def test_a_refused_sender_starts_when_the_name_stays_free(
     engine = TDSenderEngine(
         host=host,
         config=TDSenderConfig(activation_barrier=False),
-        cuda=None,
+        cuda=cuda,
         log_fn=lambda text, **_: log.append(text),
         num_slots=2,
         device=0,

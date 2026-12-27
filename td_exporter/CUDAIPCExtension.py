@@ -518,8 +518,11 @@ class CUDAIPCExtension:
         ownerComp: COMP,
         host: TDHost | None = None,
         config: TDSenderConfig | None = None,
+        cuda: object | None = None,
     ) -> None:
+        """cuda: the CUDA adapter of each engine. None, as in the .tox: the engines make their own."""
         self.ownerComp = ownerComp
+        self._cuda = cuda
         self._host: TDHost = host if host is not None else RealTDHost(ownerComp)
         self._config: TDSenderConfig = config if config is not None else TDSenderConfig.from_env()
         # Resolved once here, like the sender config: a mode switch does not read the environment again.
@@ -791,7 +794,7 @@ class CUDAIPCExtension:
             return TDSenderEngine(  # type: ignore[not-callable]
                 host=self._host,
                 config=self._config,  # type: ignore[bad-argument-type]
-                cuda=None,
+                cuda=self._cuda,
                 log_fn=self._log,
                 num_slots=rs.num_slots,
                 device=self._device,
@@ -801,7 +804,7 @@ class CUDAIPCExtension:
         return TDReceiverEngine(  # type: ignore[not-callable]
             host=self._host,
             config=self._receiver_config,  # type: ignore[bad-argument-type]
-            cuda=None,
+            cuda=self._cuda,
             log_fn=self._log,
             num_slots=rs.num_slots,
             device=self._device,

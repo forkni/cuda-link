@@ -188,7 +188,7 @@ class TDSenderEngine:
         self,
         host: TDHost,
         config: TDSenderConfig,
-        cuda: Any,  # ignored — Exporter.open(cuda=None) creates its own CTypesCUDAAdapter
+        cuda: Any,
         log_fn: Callable,
         num_slots: int,
         device: int,
@@ -197,8 +197,14 @@ class TDSenderEngine:
         *,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
-        """clock: the monotonic seconds that time the retry of a stopped Sender (tests pass a fake)."""
+        """
+        Args:
+            cuda: the CudaPort adapter of each Exporter that this engine opens. None: each open
+                makes the CTypesCUDAAdapter of ``device`` (tests pass a FakeCUDAAdapter).
+            clock: the monotonic seconds that time the retry of a stopped Sender (tests pass a fake).
+        """
         self._host = host
+        self._cuda = cuda
         self._clock = clock
         self._config = config
         self._log_fn = log_fn
@@ -723,9 +729,8 @@ class TDSenderEngine:
                 doorbell=self._config.doorbell,
             )
 
-            # Exporter.open() with cuda=None creates CTypesCUDAAdapter.for_device(spec.device).
             # The kind keeps it apart from a C++ Out TOP of this TouchDesigner on the same name.
-            self._exporter = Exporter.open(spec, policy=policy, cuda=None, sender_kind=SenderKind.TOX)
+            self._exporter = Exporter.open(spec, policy=policy, cuda=self._cuda, sender_kind=SenderKind.TOX)
             self._current_spec = spec
             self._policy = policy
 
@@ -1080,7 +1085,9 @@ class TDSenderEngine:
                     extra_flags=_extra_flags,
                 )
                 try:
-                    self._exporter = Exporter.open(new_spec, policy=self._policy, cuda=None, sender_kind=SenderKind.TOX)
+                    self._exporter = Exporter.open(
+                        new_spec, policy=self._policy, cuda=self._cuda, sender_kind=SenderKind.TOX
+                    )
                 except (OSError, RuntimeError, ValueError) as open_err:
                     # The old Exporter is already closed: drop it so the next cook takes
                     # the lazy-init path instead of exporting through a dead handle.

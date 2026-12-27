@@ -79,8 +79,10 @@ class _FakePointerAttributes:
 class _FakeHandle:
     """Opaque handle sentinel used by FakeCUDAAdapter for events, streams, etc."""
 
-    def __init__(self, tag: str) -> None:
+    def __init__(self, tag: str, value: int = 0) -> None:
         self._tag = tag
+        self.value = value  # a stream: the raw handle, as c_void_p.value of the real one
+        self.done_after = 0  # an event: done when this many copies of the adapter have completed
 
     def __repr__(self) -> str:
         return f"<FakeHandle {self._tag}>"
@@ -128,7 +130,7 @@ class FakeCUDAAdapter:
         returns a fake c_void_p pointer.
       - ipc_close_mem_handle() removes the entry from self.opened_mem_handles.
       - ipc_open_event_handle() returns a _FakeHandle sentinel.
-      - query_event() always returns True (event immediately ready).
+      - query_event() returns True (event immediately ready), except with hold_copies.
       - synchronize() is a no-op.
       - malloc_host_alloc() allocates a real ctypes buffer (no real DMA pinning).
       - free_host() frees it.
@@ -140,6 +142,15 @@ class FakeCUDAAdapter:
       - Set fail_on_event_create = True to make create_ipc_event raise.
       - Set fail_ipc_capability = True to make check_ipc_capability() raise (simulates
         cudaDevAttrIpcEventSupport == 0).
+      - Call fail_stream(code) to give the stream a CUDA error.
+
+    Stream simulation:
+      - Each stream has a handle value of its own in ``.value``.
+      - Set hold_copies = True to keep each memcpy_async() copy queued until finish_copy() or a
+        stream_synchronize(). The copies complete in order, as on one stream. query_event() is
+        False while a copy that was queued before the record_event() of that event is queued.
+      - queued_copies is the number of copies that are queued now; stream_waits counts the
+        stream_synchronize() calls.
 
     Graph simulation:
       - graph_instantiate / graph_launch are no-ops (returns _FakeHandle).
@@ -164,6 +175,15 @@ class FakeCUDAAdapter:
 
         # Sticky-error simulation
         self._sticky_error: int = 0
+
+        # Stream simulation
+        self.hold_copies: bool = False
+        self.stream_waits: int = 0
+        self._next_stream = 0x5000
+        self._copies_started = 0
+        self._copies_done = 0
+        self._stream_error: int = 0
+        self._stream_error_calls: int | None = None  # None: each call
 
         # Recorded events: list of (event_tag, stream_tag) tuples
         self.recorded_events: list[tuple[str, str]] = []
@@ -223,7 +243,9 @@ class FakeCUDAAdapter:
         kind: int,
         stream: Any,
     ) -> None:
-        pass  # no-op in tests
+        self._copies_started += 1
+        if not self.hold_copies:
+            self._copies_done = self._copies_started
 
     # --- float16 conversion --------------------------------------------------
 
@@ -253,15 +275,45 @@ class FakeCUDAAdapter:
 
     # --- Streams -----------------------------------------------------------
 
-    def create_stream(self, flags: int = 0x01) -> Any:
+    @property
+    def queued_copies(self) -> int:
+        return self._copies_started - self._copies_done
+
+    def finish_copy(self) -> None:
+        """The oldest queued copy completes."""
+        if not self.queued_copies:
+            raise AssertionError("FakeCUDAAdapter: no copy is queued")
+        self._copies_done += 1
+
+    def fail_stream(self, code: int, calls: int | None = None) -> None:
+        """record_event(), query_event() and stream_synchronize() latch *code* and raise.
+
+        For the next *calls* calls, or for each call when None. A queued copy stays queued.
+        fail_stream(0) ends the error, and so does a new stream: the error is on the old one.
+        """
+        self._stream_error = code
+        self._stream_error_calls = calls
+
+    def _raise_stream_error(self, call: str) -> None:
+        if self._stream_error == 0 or self._stream_error_calls == 0:
+            return
+        if self._stream_error_calls is not None:
+            self._stream_error_calls -= 1
+        self._sticky_error = self._stream_error
+        raise RuntimeError(f"FakeCUDAAdapter: injected CUDA error {self._stream_error} in {call}")
+
+    def _new_stream(self, tag: str) -> _FakeHandle:
         if self.fail_on_stream_create:
             raise RuntimeError("FakeCUDAAdapter: injected stream creation failure")
-        return _FakeHandle(f"stream:flags={flags:#x}")
+        self.fail_stream(0)
+        self._next_stream += 0x100
+        return _FakeHandle(tag, value=self._next_stream)
+
+    def create_stream(self, flags: int = 0x01) -> Any:
+        return self._new_stream(f"stream:flags={flags:#x}")
 
     def create_stream_with_priority(self, flags: int = 0x01, priority: int | None = None) -> Any:
-        if self.fail_on_stream_create:
-            raise RuntimeError("FakeCUDAAdapter: injected stream creation failure")
-        return _FakeHandle(f"stream:prio={priority}:flags={flags:#x}")
+        return self._new_stream(f"stream:prio={priority}:flags={flags:#x}")
 
     def destroy_stream(self, stream: Any) -> None:
         pass
@@ -270,10 +322,12 @@ class FakeCUDAAdapter:
         pass
 
     def stream_synchronize(self, stream: Any) -> None:
-        pass
+        self.stream_waits += 1
+        self._raise_stream_error("stream_synchronize")
+        self._copies_done = self._copies_started
 
     def stream_query(self, stream: Any) -> bool:
-        return True
+        return not self.queued_copies
 
     def synchronize(self) -> None:
         pass
@@ -292,6 +346,9 @@ class FakeCUDAAdapter:
         return _FakeIpcHandle("ipc_event_handle")
 
     def record_event(self, event: Any, stream: Any = None) -> None:
+        self._raise_stream_error("record_event")
+        if isinstance(event, _FakeHandle):
+            event.done_after = self._copies_started
         event_tag = getattr(event, "_tag", str(event))
         stream_tag = getattr(stream, "_tag", str(stream)) if stream is not None else "default"
         self.recorded_events.append((event_tag, stream_tag))
@@ -307,7 +364,8 @@ class FakeCUDAAdapter:
         pass
 
     def query_event(self, event: Any) -> bool:
-        return True  # events are always immediately ready in tests
+        self._raise_stream_error("query_event")
+        return getattr(event, "done_after", 0) <= self._copies_done
 
     # --- IPC memory --------------------------------------------------------
 

@@ -3,8 +3,8 @@
 """Exporter.slot_copy_done() and Exporter.drain(): the two calls an async producer uses to keep
 its source buffer alive until the queued copy has read it.
 
-GPU-free: a real Exporter is opened on a FakeCUDAAdapter subclass that reports a settable set of
-events as not done and records each stream wait.
+GPU-free: a real Exporter is opened on a FakeCUDAAdapter subclass that records each event query and
+each stream wait.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from cuda_link import ExportPolicy, FrameSpec
+from cuda_link import ExportPolicy, FrameOutcome, FrameSpec, GpuFrame
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link.exporter import Exporter
 
@@ -22,20 +22,16 @@ _NUM_SLOTS = 3
 class _Cuda(FakeCUDAAdapter):
     def __init__(self) -> None:
         super().__init__(device=0)
-        self.pending: list[Any] = []  # events whose copy has not completed
         self.queried: list[Any] = []
         self.synced: list[Any] = []
-        self.permanent_error = 0  # a code that each stream wait latches again and raises
 
     def query_event(self, event: Any) -> bool:
         self.queried.append(event)
-        return not any(event is p for p in self.pending)
+        return super().query_event(event)
 
     def stream_synchronize(self, stream: Any) -> None:
         self.synced.append(stream)
-        if self.permanent_error:
-            self._sticky_error = self.permanent_error
-            raise RuntimeError(f"CUDA error {self.permanent_error}")
+        super().stream_synchronize(stream)
 
 
 def _open() -> tuple[Exporter, _Cuda]:
@@ -52,16 +48,22 @@ def _open() -> tuple[Exporter, _Cuda]:
     return Exporter.open(spec, policy=ExportPolicy.for_testing(), cuda=cuda), cuda
 
 
+def _export(exp: Exporter) -> None:
+    assert exp.export(GpuFrame(ptr=0x9000, size=exp.data_size)) is FrameOutcome.PUBLISHED
+
+
 def test_slot_copy_done_reads_the_event_of_that_slot() -> None:
     exp, cuda = _open()
     try:
         assert all(exp.ipc_events), "The fake adapter gives each slot an IPC event."
-        cuda.pending = [exp.ipc_events[1]]
+        _export(exp)  # slot 0: its copy completes
+        cuda.hold_copies = True
+        _export(exp)  # slot 1: its copy stays queued
         cuda.queried.clear()
 
         assert exp.slot_copy_done(0) is True
         assert exp.slot_copy_done(1) is False
-        assert exp.slot_copy_done(2) is True
+        assert exp.slot_copy_done(2) is True, "Nothing was queued for this slot."
         assert [any(q is e for e in exp.ipc_events) for q in cuda.queried] == [True, True, True]
         assert cuda.queried[1] is exp.ipc_events[1]
     finally:
@@ -151,12 +153,12 @@ def test_recover_returns_the_code_of_an_error_that_comes_back() -> None:
     exp, cuda = _open()
     try:
         cuda._sticky_error = 719
-        cuda.permanent_error = 719
+        cuda.fail_stream(719)
 
         assert exp.recover() == 719
         assert exp.recover() == 719
     finally:
-        cuda.permanent_error = 0
+        cuda.fail_stream(0)
         cuda._sticky_error = 0
         exp.close()
 
