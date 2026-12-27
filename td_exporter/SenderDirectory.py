@@ -501,8 +501,15 @@ def _held_by(name: str, pid: int) -> str:
     )
 
 
+def _cannot_open(name: str, error: Exception) -> str:
+    return f"SharedMemory {name!r} cannot be opened: {error}"
+
+
 def _conflict_before_the_directory(name: str) -> str | None:
-    """The first two checks: the claims of this process, then the segment."""
+    """The first two checks: the claims of this process, then the segment.
+
+    Raises OSError or ValueError when the segment cannot be opened.
+    """
     if _OPEN_EXPORTERS.get(name) is not None:
         return _held_in_this_process(name)
     try:
@@ -519,10 +526,14 @@ def _conflict_before_the_directory(name: str) -> str | None:
 def name_conflict(name: str, kind: SenderKind = SenderKind.PYTHON) -> str | None:
     """Why take_name() would refuse *name* now, with the same text; None when the name is free.
 
-    Takes nothing and never waits, so a refused sender can ask on each cook. The caller must not
-    hold the name itself.
+    Takes nothing, never waits and never raises for a name, so a refused sender can ask on each
+    cook. A segment that cannot be opened is not a free name. The caller must not hold the name
+    itself.
     """
-    conflict = _conflict_before_the_directory(name)
+    try:
+        conflict = _conflict_before_the_directory(name)
+    except (OSError, ValueError) as e:
+        return _cannot_open(name, e)
     if conflict is not None:
         return conflict
     holder = name_holder(name, kind)
@@ -533,9 +544,14 @@ def take_name(name: str, kind: SenderKind = SenderKind.PYTHON) -> Claim:
     """Take *name* for a sender, before it allocates or writes anything.
 
     Raises:
-        SenderConflictError: a live sender holds the name. Nothing is taken then.
+        SenderConflictError: a live sender holds the name, or its segment is there but this
+            process may not open it (its sender runs as administrator, for example). Nothing is
+            taken then.
     """
-    conflict = _conflict_before_the_directory(name)
+    try:
+        conflict = _conflict_before_the_directory(name)
+    except PermissionError as e:
+        raise SenderConflictError(_cannot_open(name, e)) from e
     if conflict is not None:
         raise SenderConflictError(conflict)
     taken = Claim()

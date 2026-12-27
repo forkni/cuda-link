@@ -69,8 +69,6 @@ class _Name:
         def _conflict(shm_name: str, kind: object = None) -> str | None:
             self.asked.append(shm_name)
             self.kinds.add(kind)
-            if isinstance(self.error, OSError):
-                raise self.error
             return str(self.error) if isinstance(self.error, SenderConflictError) else None
 
         monkeypatch.setattr(Exporter, "open", _open)
@@ -256,53 +254,6 @@ def test_cleanup_ends_the_refused_state(monkeypatch: pytest.MonkeyPatch) -> None
     assert engine.export_frame() is True
 
 
-def test_a_name_that_may_not_be_opened_is_not_free(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The next holder can be a process whose segment this one may not open."""
-    name = _Name(monkeypatch, SenderConflictError(_OTHER_PROCESS))
-    clock = _Clock()
-    log: list[str] = []
-    engine, host = _engine(log, clock)
-    engine.export_frame()
-
-    name.error = PermissionError("access denied")
-    for _ in range(3):
-        assert engine.export_frame() is False
-        clock.now += _REFUSED_NAME_FREE_S
-
-    assert name.opens == 1
-    message = f"Initialization failed: SharedMemory {engine.shm_name!r} cannot be opened: access denied"
-    assert _failure_lines(log)[1:] == [message]
-    assert host.status_calls[-1] == ("error", message)
-    assert "Traceback" not in capsys.readouterr().err
-
-
-def test_a_start_on_a_name_that_may_not_be_opened_is_refused(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Not refused before: the first open itself gets the access error."""
-    name = _Name(monkeypatch, PermissionError("access denied"))
-    clock = _Clock()
-    log: list[str] = []
-    engine, host = _engine(log, clock)
-
-    for _ in range(5):
-        assert engine.export_frame() is False
-
-    message = f"Initialization failed: SharedMemory {engine.shm_name!r} cannot be opened: access denied"
-    assert name.opens == 1
-    assert _failure_lines(log) == [message]
-    assert host.status_calls[-1] == ("error", message)
-    assert "Traceback" not in capsys.readouterr().err
-
-    name.error = None
-    engine.export_frame()
-    _cook_for(engine, clock, _REFUSED_NAME_FREE_S)
-    assert name.opens == 2
-    assert engine.export_frame() is True
-
-
 def test_the_sender_says_that_it_is_a_tox_sender(monkeypatch: pytest.MonkeyPatch) -> None:
     """Without the kind, a C++ Out TOP of the same TouchDesigner could not be told apart from it."""
     name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
@@ -335,7 +286,6 @@ def test_an_access_error_that_is_not_about_the_name_keeps_its_traceback(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _Name(monkeypatch, PermissionError("a DLL that may not be loaded"))
-    monkeypatch.setattr("TDSender.sender_conflict", lambda _shm_name, _kind: None)
     log: list[str] = []
     engine, _host = _engine(log)
 

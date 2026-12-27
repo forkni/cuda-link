@@ -119,17 +119,24 @@ def test_who_keeps_a_sender_off_a_name(
 
 
 @windows_only
-def test_a_segment_that_may_not_be_opened() -> None:
+def test_a_segment_that_may_not_be_opened_is_a_held_name() -> None:
     name = _name()
     cuda = FakeCUDAAdapter(device=0)
     with segment_without_access(name):
-        with pytest.raises(PermissionError):
-            sender_conflict(name)
-        with pytest.raises(PermissionError):
+        with pytest.raises(SenderConflictError) as refused:
             _open(name, cuda)
+        assert str(refused.value).startswith(f"SharedMemory {name!r} cannot be opened: ")
+        assert sender_conflict(name) == str(refused.value)
         assert cuda.allocations == {}
 
     _open(name).close()
+
+
+def test_a_name_that_is_no_name_is_not_free_and_not_a_conflict() -> None:
+    """The question must not raise into a cook. The open tells the real error."""
+    assert "cannot be opened: " in (sender_conflict("bad\0name") or "")
+    with pytest.raises(ValueError, match="null"):
+        _open("bad\0name")
 
 
 # ---------------------------------------------------------------------------

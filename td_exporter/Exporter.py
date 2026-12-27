@@ -333,8 +333,8 @@ class Exporter:
         Raises:
             ValueError: dtype or num_slots invalid, or device mismatch.
             RuntimeError: CUDA or SHM allocation failed.
-            SenderConflictError: a running sender holds spec.shm_name (a RuntimeError;
-                raised before any GPU allocation).
+            SenderConflictError: a running sender holds spec.shm_name, or this process may
+                not open that segment (a RuntimeError; raised before any GPU allocation).
             OSError: SHM create/open failed.
         """
         if policy is None:

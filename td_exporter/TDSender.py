@@ -762,12 +762,6 @@ class TDSenderEngine:
             self._refuse(str(e))
             return False
         except (OSError, RuntimeError, ValueError) as e:
-            if isinstance(e, PermissionError):
-                # The segment of a sender that this process may not open is a held name too.
-                conflict = self._name_conflict()
-                if conflict is not None:
-                    self._refuse(conflict)
-                    return False
             self._conflict_logged = ""  # not refused now: the name was ours to take
             self._name_free_checked = None
             self._log(f"Initialization failed: {e}", force=True)
@@ -794,22 +788,13 @@ class TDSenderEngine:
             self._conflict_logged = message
         self._show_error_status(message)
 
-    def _name_conflict(self) -> str | None:
-        """Why this Sender may not take its name now; None when the name is free. Does not raise."""
-        try:
-            return sender_conflict(self.shm_name, SenderKind.TOX)
-        except (OSError, ValueError) as e:
-            # The segment exists, but this process may not open it (its sender runs as
-            # administrator, for example). Not free, and it must not raise into the cook.
-            return f"SharedMemory {self.shm_name!r} cannot be opened: {e}"
-
     def _refused_name_is_free(self) -> bool:
         """True when the name of this refused Sender was free for _REFUSED_NAME_FREE_S.
 
         A sender that closes and opens again at a size change keeps its name this way. The
         error status stays until the Exporter opens.
         """
-        conflict = self._name_conflict()
+        conflict = sender_conflict(self.shm_name, SenderKind.TOX)
         if conflict is not None:
             self._refuse(conflict)
             return False
