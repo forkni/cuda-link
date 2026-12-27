@@ -362,20 +362,22 @@ On warnings: change the source TOP's Pixel Format to 8/16-bit fixed or 32-bit fl
 
 `copyCUDAMemory` makes an RG texture from every 2-channel frame, because `CUDAMemoryShape` has
 no Mono+Alpha layout. For a Mono+Alpha stream the Receiver uses this TOP to put the channels
-back, on the GPU. For all other formats the component sets its Bypass flag, so it costs nothing.
+back, on the GPU. `copyCUDAMemory` also makes a 32-bit texture from the frames of a 16-bit float
+source, and this TOP makes it 16-bit again ([ADR-0020](adr/0020-float16-source-flag.md)). For all
+other formats the component sets its Bypass flag, so it costs nothing.
 
 1. Add a **Reorder TOP** inside the component and name it `MonoAlphaFix`.
 2. Connect `ImportBuffer` to its first input, and connect its output to the Out TOP (in place
    of the direct wire from `ImportBuffer`).
 3. Set Output Red, Output Green and Output Blue to `Input 1` / `Red`, and Output Alpha to
    `Input 1` / `Green`.
-4. Turn its Bypass flag on. The component sets the flag and the Pixel Format of this TOP when
-   the stream format changes.
+4. Turn its Bypass flag on. The component sets the flag, the Pixel Format and the channels of this
+   TOP when the stream format changes.
 5. The `bg` Select TOP (the node viewer image) needs no change. In Receiver mode the component
-   points it at `MonoAlphaFix` for a Mono+Alpha stream and at `ImportBuffer` for all others.
+   points it at `MonoAlphaFix` while that TOP is in use and at `ImportBuffer` for all others.
 
 A component without this TOP still works: a Mono+Alpha stream then arrives as RG (mono in R,
-alpha in G).
+alpha in G), and a 16-bit float source as 32-bit float.
 
 ### Step 6b: Configure ImportBuffer for TD 2025+ (Optional Optimization)
 

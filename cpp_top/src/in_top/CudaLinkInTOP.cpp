@@ -850,7 +850,10 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
             {static_cast<float>(wireSize.w), static_cast<float>(wireSize.h)},
             {suggested.aspectX, suggested.aspectY});
         const char* formatName = inputs->getParString("format");
-        TD::OP_PixelFormat targetFormat = pixelFormat;
+        // Use Input: the format of the source texture. The .tox Sender sends a 16-bit float TOP
+        // as float32, and the kernel below makes it 16-bit again without a loss.
+        const TD::OP_PixelFormat sourceFormat = cudalink::in_top::mapToSourceFormat(myMetadata);
+        TD::OP_PixelFormat targetFormat = sourceFormat;
         if (formatName != nullptr && std::strcmp(formatName, "useinput") != 0 &&
             suggested.pixelFormat != TD::OP_PixelFormat::Invalid) {
             targetFormat = suggested.pixelFormat;
@@ -866,13 +869,16 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
         myConverted = convert;
         // The Common Pixel Format defaults to rgba8fixed on a new node, so a float stream is
         // converted unless the user picks Use Input: say so (a BGRA <-> RGBA swap loses
-        // nothing and gets no warning).
-        if (targetFormat != pixelFormat && std::strcmp(cudalink::common::pixelFormatName(targetFormat),
-                                                       cudalink::common::pixelFormatName(pixelFormat)) != 0) {
-            myWarning = cudalink::common::formatConvertWarning("stream", pixelFormat, targetFormat);
+        // nothing and gets no warning, and so does the choice of the frame data's own format).
+        if (targetFormat != pixelFormat &&
+            std::strcmp(cudalink::common::pixelFormatName(targetFormat),
+                        cudalink::common::pixelFormatName(sourceFormat)) != 0) {
+            myWarning = cudalink::common::formatConvertWarning("stream", sourceFormat, targetFormat);
         }
         // Read before beginCUDAOperations(): OP_Inputs may not be used inside the bracket.
-        const bool bilinear = cudalink::common::commonBilinear(inputs);
+        // At equal sizes nearest gives each texel its own value; bilinear can mix in a neighbour,
+        // because the sample position is rounded.
+        const bool bilinear = !(outSize == wireSize) && cudalink::common::commonBilinear(inputs);
 
         TD::TOP_CUDAOutputInfo info;
         info.textureDesc.width = outSize.w;

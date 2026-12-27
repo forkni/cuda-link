@@ -1261,6 +1261,45 @@ void test_pixel_codec_roundtrip() {
     }
 }
 
+void test_source_bits() {
+    g_ctx = "source_bits";
+    auto bits = [](uint8_t kind, uint8_t bits_per_comp, uint16_t flags) {
+        Metadata m;
+        m.format_kind = kind;
+        m.bits_per_comp = bits_per_comp;
+        m.flags = flags;
+        return m.source_bits();
+    };
+    CHECK(bits(FORMAT_KIND_FLOAT, 32, FLAGS_FLOAT16_SOURCE) == 16);
+    CHECK(bits(FORMAT_KIND_FLOAT, 32, FLAGS_FLOAT16_SOURCE | FLAGS_MONO_ALPHA) == 16);
+    CHECK(bits(FORMAT_KIND_FLOAT, 32, FLAGS_MONO_ALPHA) == 32);
+    // The flag means nothing on a stream whose data is not float32.
+    CHECK(bits(FORMAT_KIND_FLOAT, 16, FLAGS_FLOAT16_SOURCE) == 16);
+    CHECK(bits(FORMAT_KIND_UNSIGNED, 32, FLAGS_FLOAT16_SOURCE) == 32);
+    CHECK(bits(FORMAT_KIND_UNSIGNED, 8, FLAGS_FLOAT16_SOURCE) == 8);
+    // The size of the frame data does not follow the flag.
+    Metadata m;
+    m.width = 4;
+    m.height = 2;
+    m.num_comps = 4;
+    m.format_kind = FORMAT_KIND_FLOAT;
+    m.bits_per_comp = 32;
+    m.flags = FLAGS_FLOAT16_SOURCE;
+    CHECK(m.expected_size() == 4U * 2U * 4U * 4U);
+}
+
+// A float16 value that went over the wire as float32 comes back with the same bits.
+void test_float16_through_float32_is_lossless() {
+    g_ctx = "float16_through_float32";
+    uint32_t wrong = 0;
+    for (uint32_t h = 0; h <= 0xFFFFU; ++h) {
+        const float f = half_bits_to_float(static_cast<uint16_t>(h));
+        if (std::isnan(f)) continue; // a NaN stays a NaN; its payload does not matter
+        wrong += float_to_half_bits(f) != h ? 1U : 0U;
+    }
+    CHECK(wrong == 0);
+}
+
 void test_pixel_codec_rules() {
     g_ctx = "pixel_codec_rules";
     // BGRA8 byte order on the wire: B, G, R, A.
@@ -1348,6 +1387,8 @@ int main(int argc, char** argv) {
     test_half_float_bits();
     test_pixel_codec_roundtrip();
     test_pixel_codec_rules();
+    test_source_bits();
+    test_float16_through_float32_is_lossless();
 
     std::printf("topcore_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

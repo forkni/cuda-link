@@ -142,6 +142,19 @@ public:
         return error.text;
     }
 
+    std::string warning() const {
+        FakeString warning;
+        myTop->getWarningString(&warning, nullptr);
+        return warning.text;
+    }
+
+    // Pixel Format of the Common page: the menu name and the format that TD makes of it.
+    void pick_format(const char* menu_name, TD::OP_PixelFormat format) {
+        inputs.format = menu_name;
+        myOutput.suggested = format;
+    }
+    TD::OP_PixelFormat asked_format() const { return myOutput.asked; }
+
     std::string status() { return info(1); }
     std::string last_error() { return info(2); }
 
@@ -383,6 +396,53 @@ void test_a_frame_that_cannot_be_shown() {
     CHECK(contains(node.last_error(), kCrash));
 }
 
+// The .tox Sender shares a 16-bit float TOP as float32 and sets a flag (ADR-0020).
+void test_a_float16_source_gets_a_16_bit_texture() {
+    using TD::OP_PixelFormat;
+    const std::string name = begin("float16_source");
+    const Segment segment(name);
+    const Sender sender(std::string(kSend) + " " + name);
+    CHECK(segment.wait_for_start());
+    Node node(name);
+
+    uint32_t frame = 0;
+    auto asked = [&](uint32_t comps, uint16_t flags) {
+        cudalink::core::Metadata metadata;
+        metadata.width = 1; // the buffer of the child must hold it as float32
+        metadata.height = 1;
+        metadata.num_comps = comps;
+        metadata.format_kind = cudalink::core::FORMAT_KIND_FLOAT;
+        metadata.bits_per_comp = 32;
+        metadata.flags = flags;
+        metadata.data_size = comps * 4;
+        metadata.pack_into(segment.view, segment.layout);
+        cudalink::core::commit_version(segment.view, segment.layout,
+                                       cudalink::core::read_version(segment.view) + 1);
+        segment.announce_frame(++frame);
+        node.cook(); // the new header
+        node.cook(); // the frame
+        return node.asked_format();
+    };
+    const uint16_t half = cudalink::core::FLAGS_FLOAT16_SOURCE;
+    const uint16_t monoAlpha = cudalink::core::FLAGS_MONO_ALPHA;
+
+    node.pick_format("useinput", OP_PixelFormat::Invalid);
+    CHECK(asked(4, 0) == OP_PixelFormat::RGBA32Float);
+    CHECK(asked(4, half) == OP_PixelFormat::RGBA16Float);
+    CHECK(asked(2, half) == OP_PixelFormat::RG16Float);
+    CHECK(asked(1, half) == OP_PixelFormat::Mono16Float);
+    CHECK(asked(2, half | monoAlpha) == OP_PixelFormat::MonoA16Float);
+    CHECK(node.warning().empty());
+
+    // The user can still ask for the 32 bits of the frame data, or for a third format.
+    node.pick_format("rgba32float", OP_PixelFormat::RGBA32Float);
+    CHECK(asked(4, half) == OP_PixelFormat::RGBA32Float);
+    CHECK(node.warning().empty());
+    node.pick_format("rgba8fixed", OP_PixelFormat::RGBA8Fixed);
+    CHECK(asked(4, half) == OP_PixelFormat::RGBA8Fixed);
+    CHECK(contains(node.warning(), "from rgba16float to rgba8fixed"));
+}
+
 void test_a_sender_that_cannot_be_watched() {
     const std::string name = begin("no_watch");
     const Segment segment(name);
@@ -530,6 +590,7 @@ int main(int argc, char** argv) {
     test_a_sender_in_this_process_after_another_one();
     test_a_header_without_a_version();
     test_a_frame_that_cannot_be_shown();
+    test_a_float16_source_gets_a_16_bit_texture();
     test_a_sender_that_cannot_be_watched();
     test_the_menu_lists_the_running_senders();
     test_a_selected_sender_overrides_the_name();

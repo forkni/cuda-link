@@ -69,9 +69,10 @@ constexpr uint32_t BITS_PER_BYTE = 8;
 constexpr uint8_t FORMAT_KIND_SIGNED = 0;
 constexpr uint8_t FORMAT_KIND_UNSIGNED = 1;
 constexpr uint8_t FORMAT_KIND_FLOAT = 2;
-constexpr uint16_t FLAGS_BFLOAT16 = 0x0001;   // bit0: bfloat16 (kind=Float, bits=16)
-constexpr uint16_t FLAGS_MONO_ALPHA = 0x0002; // bit1: 2-channel source is mono+alpha, not RG
-constexpr uint16_t FLAGS_BGRA = 0x0004;       // bit2: 4-channel uint8 source is BGRA-ordered, not RGBA
+constexpr uint16_t FLAGS_BFLOAT16 = 0x0001;       // bit0: bfloat16 (kind=Float, bits=16)
+constexpr uint16_t FLAGS_MONO_ALPHA = 0x0002;     // bit1: 2-channel source is mono+alpha, not RG
+constexpr uint16_t FLAGS_BGRA = 0x0004;           // bit2: 4-channel uint8 source is BGRA-ordered, not RGBA
+constexpr uint16_t FLAGS_FLOAT16_SOURCE = 0x0008; // bit3: float32 data, converted from a float16 source
 
 // Pre-computed byte offsets for a SHM region with num_slots IPC slots.
 // Mirrors shm_protocol.py::SHMLayout exactly.
@@ -126,6 +127,15 @@ struct Metadata {
     // width * height * num_comps * (bits_per_comp / 8)
     [[nodiscard]] constexpr uint64_t expected_size() const noexcept {
         return static_cast<uint64_t>(width) * height * num_comps * (bits_per_comp / BITS_PER_BYTE);
+    }
+
+    // Bits per component of the sender's source texture. The .tox Sender can share a
+    // float16 TOP only as float32 and then sets FLAGS_FLOAT16_SOURCE (ADR-0020); in all
+    // other cases this is the depth of the frame data.
+    [[nodiscard]] constexpr uint8_t source_bits() const noexcept {
+        const bool widened =
+            (flags & FLAGS_FLOAT16_SOURCE) != 0 && format_kind == FORMAT_KIND_FLOAT && bits_per_comp == 32;
+        return widened ? uint8_t{16} : bits_per_comp;
     }
 
     // Writes this metadata into a mapped SHM buffer at layout.metadata_offset(). 'buf'

@@ -138,6 +138,9 @@ int dump(const uint8_t* buf, size_t size, bool full) {
     if (m.flags & FLAGS_BGRA) {
         std::printf(" bgra");
     }
+    if (m.flags & FLAGS_FLOAT16_SOURCE) {
+        std::printf(" float16_source");
+    }
     std::printf("\ndata_size   %u (expected %llu)%s\n", m.data_size,
                 static_cast<unsigned long long>(m.expected_size()),
                 m.data_size == m.expected_size() ? "" : " MISMATCH");

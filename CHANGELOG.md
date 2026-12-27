@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A 16-bit float TOP arrives as 16-bit float.** TouchDesigner does not share a 16-bit float texture
+  with CUDA, so the `.tox` Sender sends it as float32, and both receivers showed a 32-bit texture. The
+  Sender now marks such a stream, and the C++ In TOP (Pixel Format at Use Input) and the `.tox` Receiver
+  make a 16-bit texture from it, with equal pixels. The `.tox` Receiver does the same for a stream that
+  is float16, for example from the C++ Out TOP. The data sent stays float32, and a Python receiver still
+  gets `float32`. Both sides need this version; with an older one the output stays 32-bit. A switch of
+  the source between 16-bit and 32-bit float now opens the stream again. See ADR-0020.
+
 ## [2.5.0] - 2026-12-26
 
 ### Added

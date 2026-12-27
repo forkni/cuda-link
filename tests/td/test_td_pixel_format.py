@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 import TDPixelFormat
 from Importer import Format
-from SHMProtocol import FLAGS_BGRA, FLAGS_MONO_ALPHA, DtypeCodec
+from SHMProtocol import FLAGS_BGRA, FLAGS_FLOAT16_SOURCE, FLAGS_MONO_ALPHA, DtypeCodec
 
 # name -> (dtype, channels, flags on the wire, the name the receiver gives the Script TOP)
 # The last column differs from the first for 1-channel names: the receiver cannot tell
@@ -73,6 +73,36 @@ def test_float16_share_target_is_the_float32_twin(f16_name: str) -> None:
     dtype, channels, flags, _ = _CASES[target]
     assert (dtype, channels) == ("float32", f16_channels)
     assert TDPixelFormat.to_wire(target) == (dtype, channels, flags)
+
+
+@pytest.mark.parametrize(
+    ("channels", "flags", "receiver_name"),
+    [
+        (4, 0, "rgba16float"),
+        (2, 0, "rg16float"),
+        (1, 0, "r16float"),
+        (2, FLAGS_MONO_ALPHA, "monoalpha16float"),
+    ],
+    ids=["rgba", "rg", "mono", "monoalpha"],
+)
+def test_a_float16_source_gets_a_16_bit_name_on_the_receiver(channels: int, flags: int, receiver_name: str) -> None:
+    """The stream is float32, and the flag says that the source TOP was float16."""
+    kind, bits, _ = DtypeCodec.encode("float32")
+    fmt = Format.from_overrides((2, 2, channels), "float32")
+
+    on_wire = replace(fmt, kind=kind, bits=bits, flags=flags | FLAGS_FLOAT16_SOURCE)
+
+    assert TDPixelFormat.to_name(on_wire) == receiver_name
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "uint16", "float16"], ids=["uint8", "uint16", "float16"])
+def test_the_float16_flag_changes_only_a_float32_stream(dtype: str) -> None:
+    kind, bits, _ = DtypeCodec.encode(dtype)
+    plain = replace(Format.from_overrides((2, 2, 4), dtype), kind=kind, bits=bits, flags=0)
+
+    flagged = replace(plain, flags=FLAGS_FLOAT16_SOURCE)
+
+    assert TDPixelFormat.to_name(flagged) == TDPixelFormat.to_name(plain)
 
 
 def test_bgra_flag_follows_the_frame_not_the_name() -> None:

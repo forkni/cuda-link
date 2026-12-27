@@ -45,6 +45,7 @@ from NVTXShim import pop_range as _nvtx_pop  # noqa: E402
 from NVTXShim import push_range as _nvtx_push  # noqa: E402
 from SenderDirectory import SenderKind  # noqa: E402
 from SHMProtocol import (  # noqa: E402
+    FLAGS_FLOAT16_SOURCE,
     INFO_CHOP_FRAME_MOD,
     SLOT_META_CHANNELS,
     DtypeCodec,
@@ -854,6 +855,8 @@ class TDSenderEngine:
                 self._log(f"Float16 source {_pf_name!r} — sharing as {_convert_to!r} via cudaMemory()", force=True)
             self._f16_convert_to = _convert_to
         _cm_kwargs = {"pixel_format": _convert_to} if _convert_to is not None else {}
+        # Tells a TouchDesigner receiver to make a 16-bit texture again (ADR-0020).
+        _f16_flag = FLAGS_FLOAT16_SOURCE if _convert_to is not None else 0
         if _convert_to is not None:
             _pf_name = _convert_to
 
@@ -907,7 +910,13 @@ class TDSenderEngine:
                         f"Auto-init dtype from pixelFormatName={_pf_init!r}: {_init_dtype}/{_init_ch}ch",
                         force=True,
                     )
-                self.initialize(cm_probe.width, cm_probe.height, _init_ch, _init_size, extra_flags=_init_extra_flags)
+                self.initialize(
+                    cm_probe.width,
+                    cm_probe.height,
+                    _init_ch,
+                    _init_size,
+                    extra_flags=_init_extra_flags | _f16_flag,
+                )
             else:
                 # Unmapped name (e.g. "useinput"): derive flags from the same dtype guess
                 # initialize() makes, so a 4ch uint8 source gets FLAGS_BGRA from the start
@@ -1067,7 +1076,7 @@ class TDSenderEngine:
                 self._last_cm_channels = cm_channels
                 self._last_pub_status = ""  # force status string rebuild after any change
 
-            _extra_flags = _channel_flags(_pf_name, cm_channels, resolved_dtype)
+            _extra_flags = _channel_flags(_pf_name, cm_channels, resolved_dtype) | _f16_flag
             if (
                 (cm.height, cm.width) != (self._current_spec.height, self._current_spec.width)
                 or cm_channels != self._current_spec.channels
