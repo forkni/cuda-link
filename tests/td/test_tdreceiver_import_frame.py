@@ -166,3 +166,14 @@ def test_the_debug_lines(rig: ToxRig) -> None:
     (report,) = [message for message in rig.logs if message.startswith("Frame ")]
     assert "shape=(4, 8, 4) dtype=uint8" in report
     assert "(slot=1, write_idx=6)" in report
+
+
+def test_no_debug_lines_with_debug_off(rig: ToxRig) -> None:
+    rig.engine._rx_report_every = 1
+    rig.connect()
+    rig.sender.publish(1)
+
+    assert rig.cook() is True
+
+    assert not rig.logged("[DIAG]")
+    assert not rig.logged("FPS")

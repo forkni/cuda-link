@@ -28,7 +28,7 @@ import sys
 import time
 from dataclasses import dataclass
 from multiprocessing.shared_memory import SharedMemory
-from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Protocol, TypeVar
 
 from . import _doorbell, _nvtx
 from ._importer_port import (
@@ -792,10 +792,44 @@ class NumpyBuffers:
 
 
 # ---------------------------------------------------------------------------
-# Connect helpers — shared by the Importer and the .tox Receiver (TDReceiver.py)
+# Connect helpers
 # ---------------------------------------------------------------------------
-# Plain functions with typed results and no logging: each caller keeps its own log
-# text, its own exceptions and its own rollback.
+# Plain functions with typed results and no logging. ReceiverSession uses them, and so does the
+# .tox Receiver of each older component down to the glue floor (ADR-0018): it imports
+# BackoffNotice, Format, HeaderFault, SlotEventOpenError, _RetryState, check_header, open_slot and
+# read_slot_handle_bytes. Keep their names, arguments and results until the floor rises.
+
+
+class ConnectFault(enum.Enum):
+    """What a receiver could not connect to: ``fault`` of the exception of ReceiverSession.connect().
+
+    For a receiver with its own words for the user. An exception without a fault did not come from
+    the segment (the CUDA runtime, the consumer of the session).
+    """
+
+    NO_SEGMENT = "no_segment"
+    UNREADABLE_HEADER = "unreadable_header"
+    INCOMPATIBLE = "incompatible"  # another protocol version, or a sender in this process
+    BAD_NUM_SLOTS = "bad_num_slots"
+    UNREADABLE_SHUTDOWN_FLAG = "unreadable_shutdown_flag"
+    SHUT_DOWN = "shut_down"
+    NOT_PUBLISHED = "not_published"  # version 0
+    SENDER_ENDED = "sender_ended"
+    NO_METADATA = "no_metadata"
+    EMPTY_METADATA = "empty_metadata"
+    WRONG_SIZE = "wrong_size"
+    NO_MEM_HANDLE = "no_mem_handle"
+    MEM_HANDLE_OPEN = "mem_handle_open"
+    EVENT_HANDLE_OPEN = "event_handle_open"
+
+
+_AnyError = TypeVar("_AnyError", bound=Exception)
+
+
+def _with_fault(error: _AnyError, fault: ConnectFault, **detail: object) -> _AnyError:
+    """Put ``fault`` on the error of a connect, and the values that a text about it needs."""
+    error.__dict__.update(fault=fault, detail=detail)
+    return error
 
 
 class HeaderFault(enum.Enum):
@@ -847,13 +881,21 @@ def read_format(buf: Any, num_slots: int) -> Format:
     try:
         md = Metadata.read_from(buf, SHMLayout(num_slots))
     except (struct.error, ValueError, IndexError) as e:
-        raise ProtocolError(f"Cannot read the frame metadata: {e}") from e
+        raise _with_fault(ProtocolError(f"Cannot read the frame metadata: {e}"), ConnectFault.NO_METADATA) from e
     if 0 in (md.width, md.height, md.num_comps, md.bits_per_comp, md.data_size):
-        raise ProtocolError("Producer has not written the frame metadata yet — SharedMemory is not ready")
+        raise _with_fault(
+            ProtocolError("Producer has not written the frame metadata yet — SharedMemory is not ready"),
+            ConnectFault.EMPTY_METADATA,
+        )
     if md.data_size != md.expected_size:
-        raise ProtocolError(
-            f"Frame metadata does not agree: {md.width}x{md.height}x{md.num_comps} with {md.bits_per_comp} bits "
-            f"is {md.expected_size} bytes, but data_size is {md.data_size}"
+        raise _with_fault(
+            ProtocolError(
+                f"Frame metadata does not agree: {md.width}x{md.height}x{md.num_comps} with {md.bits_per_comp} bits "
+                f"is {md.expected_size} bytes, but data_size is {md.data_size}"
+            ),
+            ConnectFault.WRONG_SIZE,
+            expected_size=md.expected_size,
+            data_size=md.data_size,
         )
     return Format.from_metadata(md)
 
@@ -936,10 +978,7 @@ class BackoffNotice(enum.Enum):
 
 @dataclass
 class _RetryState:
-    """Retry policy and transient counters for the connection-attempt loop.
-
-    The .tox Receiver uses this class too (RetryState in td_exporter/TDReceiver.py is an alias).
-    """
+    """Retry policy and transient counters for the connection-attempt loop."""
 
     connect_attempts: int = 0
     max_connect_attempts: int = 20
@@ -1063,15 +1102,17 @@ class ReceiverSession:
     def connect(self) -> None:
         """Connect to the live sender now. Does nothing when connected.
 
-        A failure raises, and everything that this call opened is closed again.
+        A failure raises, and everything that this call opened is closed again. ``fault`` of the
+        exception says what was wrong with the segment (ConnectFault).
         """
         if self.conn is not None:
             return
         cuda = self._get_cuda()
         try:
             shm = SharedMemory(name=self._shm_name)
-        except FileNotFoundError:
+        except FileNotFoundError as e:
             logger.debug("SharedMemory %r not found", self._shm_name)
+            _with_fault(e, ConnectFault.NO_SEGMENT)
             raise
         logger.info("Opened SharedMemory: %s", self._shm_name)
         try:
@@ -1086,6 +1127,25 @@ class ReceiverSession:
         self.conn = conn
         self.fmt = fmt
         self.last_write_idx = last_write_idx
+
+    def needs_poll(self) -> bool:
+        """False when poll() would find nothing: connected, no new frame, and a live sender.
+
+        A few reads of the segment, for a receiver that can skip its work then. Takes nothing.
+        """
+        conn = self.conn
+        if conn is None:
+            return True
+        try:
+            buf = conn.shm_handle.buf
+            return (
+                read_write_idx(buf) != self.last_write_idx
+                or read_version(buf) != conn.ipc_version
+                or buf[conn.shutdown_offset] != 0
+                or conn.sender_exited()
+            )
+        except (AttributeError, struct.error, ValueError, IndexError, OSError):
+            return True  # the segment cannot be read: poll() decides
 
     def poll(self) -> SessionStep:
         """One frame of the receiver: connect when that is due, then look for a new frame."""
@@ -1183,7 +1243,11 @@ class ReceiverSession:
         try:
             # A crash leaves the segment without a shutdown flag, and its handles lead nowhere.
             if conn.sender_exited():
-                raise ProtocolError(f"Producer process {sender_pid} has ended — SharedMemory is stale")
+                raise _with_fault(
+                    ProtocolError(f"Producer process {sender_pid} has ended — SharedMemory is stale"),
+                    ConnectFault.SENDER_ENDED,
+                    pid=sender_pid,
+                )
             fmt = read_format(shm.buf, num_slots)
             self._consumer.accept(fmt)
             self._open_slots(conn)
@@ -1204,23 +1268,35 @@ class ReceiverSession:
         if header.fault is HeaderFault.UNREADABLE:
             # ProtocolError is a ValueError, so poll() takes it as one more failed attempt.
             # A bare struct.error went through it.
-            raise ProtocolError(f"Cannot read the SHM header: {header.error}") from header.error
+            raise _with_fault(
+                ProtocolError(f"Cannot read the SHM header: {header.error}"), ConnectFault.UNREADABLE_HEADER
+            ) from header.error
         if header.fault is HeaderFault.BAD_MAGIC:
-            raise IncompatiblePeerError(protocol_mismatch_message(header.magic))
+            raise _with_fault(IncompatiblePeerError(protocol_mismatch_message(header.magic)), ConnectFault.INCOMPATIBLE)
         if header.fault is HeaderFault.SAME_PROCESS:
-            raise IncompatiblePeerError(SAME_PROCESS_MESSAGE)
+            raise _with_fault(IncompatiblePeerError(SAME_PROCESS_MESSAGE), ConnectFault.INCOMPATIBLE)
         if header.fault is HeaderFault.BAD_NUM_SLOTS:
-            raise ProtocolError(f"Invalid num_slots={header.num_slots} in SHM (expected 1–{MAX_SLOTS})")
+            raise _with_fault(
+                ProtocolError(f"Invalid num_slots={header.num_slots} in SHM (expected 1–{MAX_SLOTS})"),
+                ConnectFault.BAD_NUM_SLOTS,
+                num_slots=header.num_slots,
+            )
 
         try:
             shutdown_flag = buf[SHMLayout(header.num_slots).shutdown_offset]
         except (OSError, BufferError, IndexError) as e:
-            raise CudaIpcError(f"Could not read shutdown flag: {e}") from e
+            raise _with_fault(
+                CudaIpcError(f"Could not read shutdown flag: {e}"), ConnectFault.UNREADABLE_SHUTDOWN_FLAG
+            ) from e
         if shutdown_flag == 1:
-            raise ProtocolError("Producer shutdown flag set — SharedMemory is stale")
+            raise _with_fault(
+                ProtocolError("Producer shutdown flag set — SharedMemory is stale"), ConnectFault.SHUT_DOWN
+            )
         # The version is the last write of a sender's start: at 0 the rest is not complete.
         if header.ipc_version == 0:
-            raise ProtocolError("Producer has not published yet — SharedMemory is not ready")
+            raise _with_fault(
+                ProtocolError("Producer has not published yet — SharedMemory is not ready"), ConnectFault.NOT_PUBLISHED
+            )
         logger.info("Ring buffer with %d slots (v%d)", header.num_slots, header.ipc_version)
         return header.ipc_version, header.num_slots
 
@@ -1230,7 +1306,11 @@ class ReceiverSession:
         for slot in range(conn.num_slots):
             raw = read_slot_handle_bytes(conn.shm_handle.buf, conn.layout, slot)
             if not raw.has_mem:
-                raise ProtocolError(f"Producer has not written the memory handle of slot {slot} yet")
+                raise _with_fault(
+                    ProtocolError(f"Producer has not written the memory handle of slot {slot} yet"),
+                    ConnectFault.NO_MEM_HANDLE,
+                    slot=slot,
+                )
             logger.debug("Slot %d IPC read handle prefix: %s...", slot, raw.mem[:16].hex())
             try:
                 conn.ipc_handles[slot], conn.dev_ptrs[slot], conn.ipc_events[slot] = open_slot(conn.cuda, raw)
@@ -1239,9 +1319,17 @@ class ReceiverSession:
                 # order against the producer, so every frame would be read unsynced.
                 # Fail the connect instead of degrading silently.
                 conn.ipc_handles[slot], conn.dev_ptrs[slot] = e.ipc_handle, e.dev_ptr
-                raise IPCEventOpenError(
-                    f"Failed to open IPC event for slot {slot}: {e.cause}", code=getattr(e.cause, "code", None)
+                raise _with_fault(
+                    IPCEventOpenError(
+                        f"Failed to open IPC event for slot {slot}: {e.cause}", code=getattr(e.cause, "code", None)
+                    ),
+                    ConnectFault.EVENT_HANDLE_OPEN,
+                    slot=slot,
+                    cause=str(e.cause),
                 ) from e.cause
+            except (RuntimeError, OSError) as e:
+                _with_fault(e, ConnectFault.MEM_HANDLE_OPEN, slot=slot, cause=str(e))
+                raise
             logger.info(
                 "Slot %d: GPU ptr=0x%016x, event=%s",
                 slot,

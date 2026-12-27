@@ -242,8 +242,7 @@ class _Rig:
 
         self.segment = _Segment()
         self.cuda = _Cuda()
-        for module in (Importer, TDReceiver):  # the one that opens the segment
-            monkeypatch.setattr(module, "SharedMemory", lambda name: _Shm(self.segment.data), raising=False)
+        monkeypatch.setattr(Importer, "SharedMemory", lambda name: _Shm(self.segment.data))
         monkeypatch.setattr(TDReceiver, "get_cuda_runtime", lambda device: None)
         monkeypatch.setattr(TDReceiver, "CTypesCUDAAdapter", lambda runtime: self.cuda)
         for engine_module in (TDReceiver, TDSender):

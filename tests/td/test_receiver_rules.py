@@ -253,14 +253,14 @@ def test_a_slot_that_does_not_open_rolls_the_connect_back(rig: _Rig, which: str,
 
 
 def test_an_os_error_on_a_later_slot(rig: _Rig) -> None:
-    """The .tox Receiver leaks the slots that it opened before."""
+    """A CUDA port can raise it in place of a RuntimeError. The slots before it must close too."""
     rig.sender.start()
     rig.cuda.error = OSError
     rig.cuda.fail_mem_open_at = 2
     receiver = rig.open()
 
     assert receiver.connected is False
-    assert rig.cuda.open_slots == {IMPORTER: 0, TOX: 1}[rig.kind]
+    assert (rig.cuda.open_slots, rig.cuda.open_events, rig.processes.watched) == (0, 0, [])
 
 
 def test_a_receiver_that_cannot_use_the_connection_rolls_it_back(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
