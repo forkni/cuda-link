@@ -290,11 +290,6 @@ class _DefaultingFields(dict):
         return ""
 
 
-# CuPy deferred import flag (tests may patch this)
-CUPY_AVAILABLE: bool = False
-cp = None
-
-
 # ---------------------------------------------------------------------------
 # Info page: live version label and the C++ TOPs row
 # ---------------------------------------------------------------------------

@@ -94,7 +94,6 @@ class _TDTOP:
         self.par = _TDPar(format="useinput", outputresolution=0, resolutionw=0, resolutionh=0)
         self._inputs = inputs or []
         self._copy_calls: list[tuple] = []
-        self._numpy_calls: list[Any] = []
 
     def cudaMemory(self, stream: Any = None) -> _TDCUDAMemory:
         size = self._width * self._height * self._channels * 4
@@ -106,9 +105,6 @@ class _TDTOP:
 
     def copyCUDAMemory(self, ptr: int, size: int, shape: Any, *, stream: int) -> None:
         self._copy_calls.append((ptr, size, shape, stream))
-
-    def copyNumpyArray(self, arr: Any) -> None:
-        self._numpy_calls.append(arr)
 
 
 class _TDComp:
@@ -230,18 +226,6 @@ def test_real_top_handle_copy_cuda_memory() -> None:
     assert size == 1024
     assert shape is fake_shape
     assert stream == 42
-
-
-def test_real_top_handle_copy_numpy_array() -> None:
-    """copy_numpy_array() delegates to top.copyNumpyArray()."""
-    from TDHost import RealTOPHandle
-
-    top = _TDTOP()
-    handle = RealTOPHandle(top)
-    arr = object()
-    handle.copy_numpy_array(arr)
-
-    assert top._numpy_calls == [arr]
 
 
 def test_real_top_handle_set_resolution() -> None:
