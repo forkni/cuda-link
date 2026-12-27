@@ -419,12 +419,17 @@ def test_a_receiver_that_cannot_use_the_connection_rolls_it_back(rig: _Rig, monk
 # ---------------------------------------------------------------------------
 
 
-def test_version_0(rig: _Rig) -> None:
+def test_version_0_is_not_ready(rig: _Rig) -> None:
     """The first sender still writes its header."""
     rig.sender.start(commit=False)
     receiver = rig.open()
+    assert receiver.connected is False
+    assert rig.cuda.calls == []
 
-    assert receiver.connected is {IMPORTER: False, TOX: True}[rig.kind]
+    rig.sender.commit()
+    receiver.connect_now()
+    receiver.poll()
+    assert receiver.connected is True
 
 
 def test_no_metadata(rig: _Rig) -> None:

@@ -915,6 +915,12 @@ class TDReceiverEngine:
                 return False
             ipc_version, num_slots = header.ipc_version, header.num_slots
 
+            # The version is the last write of a sender's start: at 0 the rest is not complete.
+            if ipc_version == 0:
+                self._log("Sender has not published yet (version 0). Will retry with backoff.", force=True)
+                shm_handle.close()
+                return False
+
             # A crash leaves the segment without a shutdown flag while another process holds
             # it, and its handles lead nowhere.
             sender_pid = read_sender_pid(shm_handle.buf)
