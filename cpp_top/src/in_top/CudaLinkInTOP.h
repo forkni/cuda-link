@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,9 +22,7 @@
 #include "../common/process_watch.h"
 #include "../common/raii_handles.h"
 #include "../common/sender_directory_win.h"
-#include "../core/frame_wait.h"
-#include "../core/ring_reader.h"
-#include "../core/shm_layout.h"
+#include "../core/sender_connection.h"
 
 class CudaLinkInTOP : public TD::TOP_CPlusPlusBase {
 public:
@@ -73,50 +72,53 @@ private:
     void onProducerCrash();
 
     // Closes only the currently-open IPC mem/event handles (not the SHM mapping itself).
-    // Called on VERSION_CHANGED before re-deriving the layout and reopening.
+    // Called when the sender started again, before the new handles are opened.
     void closeHandles();
 
-    // Opens the SHM mapping named by 'name'. Returns false (status set to "Waiting for
-    // producer") if the mapping doesn't exist yet, or if its producer crashed and another
-    // process still holds it -- normal, retried every cook.
+    // Opens the SHM mapping named by 'name' and attaches myConnection to it. Returns false
+    // (status set to "Waiting for producer") if the mapping doesn't exist yet, or if its
+    // producer crashed and another process still holds it -- normal, retried every cook.
     bool openSHM(const char* name);
 
-    // C4 stutter fix (Framewaitms > 0, default 3): bounded wait on the producer's publish
-    // doorbell when acquire_slot() classified this cook as NoFrame. Waits in 1 ms slices,
-    // re-polls acquire_slot() after each wake or slice, and returns the latest
-    // classification -- NewFrame if the producer published within the budget (a "rescued"
-    // frame that would otherwise have been a visible repeat), or NoFrame on timeout. See the
-    // .cpp definition for the auto-reset/stale-signal and second-consumer caveats.
-    cudalink::core::AcquireResult waitForFreshFrame(cudalink::core::AcquireResult result, int waitMs);
-    // Stores result.slot_meta for the Info CHOP/DAT and counts write_idx / producer_frame
-    // gaps against the previous shown frame. Call after a successful copy, before
-    // myLastWriteIdx takes result.write_idx.
-    void recordSlotMeta(const cudalink::core::AcquireResult& result);
+    // The answers of the OS for myConnection.
+    cudalink::core::SenderOs senderOs();
 
-    // Reads num_slots + metadata from the currently-mapped view, (re)builds mLayout,
-    // and opens cudaIpcMemHandle/cudaIpcEventHandle for every slot. Covers both the
-    // true first-connect case and the VERSION_CHANGED fall-through case uniformly --
-    // handles are opened once per version and cached.
-    bool openSlotHandlesIfNeeded();
+    // One wait on the producer's publish doorbell, at most 'ms' (Framewaitms, the C4 stutter
+    // fix). False when there is no doorbell. See the .cpp definition for the caveats.
+    bool waitDoorbell(uint32_t ms);
 
-    // Validates a wire-sourced num_slots value before it's used to construct a
-    // SHMLayout: rejects 0 (division-by-zero in acquire_slot's modulo), rejects
-    // anything above a sane cap (SHMLayout's offset math is uint32_t and can silently
-    // wrap on pathological inputs), and rejects a layout whose total_size() would read
-    // past the actual mapped view (queried via VirtualQuery at open time -- named SHM
-    // is attachable by any process that knows the name, so its contents, including
-    // num_slots, are treated as untrusted). Returns false (myError set) on rejection.
-    bool validateNumSlots(uint32_t numSlots);
+    // Steps of a cook up to the frame: parameter changes, the SHM mapping, the question to
+    // myConnection and the slot handles. Empty when there is nothing to show; the status or
+    // myError then says why. After a frame, the handles of its slot are open.
+    std::optional<cudalink::core::Look> nextFrame(const TD::OP_Inputs* inputs);
 
-    // Validates the wire-sourced Metadata read in openSlotHandlesIfNeeded() before it's used
-    // to size the D2D copy in execute(): rejects zero width/height/num_comps/bits_per_comp,
-    // and rejects a data_size that doesn't match Metadata::expected_size() (width * height *
-    // num_comps * bytes-per-comp). An honest sender always writes these consistently
-    // (CudaLinkOutTOP::reallocate's Metadata construction); a mismatch means a corrupt or
-    // adversarial SHM segment, since named SHM is attachable by any process that knows the
-    // name (same untrusted-wire-input stance as validateNumSlots). Returns false (myError
-    // set) on rejection.
-    bool validateMetadata(const cudalink::core::Metadata& metadata);
+    // Resolves the Common page against the frame that nextFrame() found. Empty when this TOP cannot
+    // make that texture; myWarning or myError then says why.
+    struct OutputPlan;
+    std::optional<OutputPlan> planOutput(TD::TOP_Output* output, const TD::OP_Inputs* inputs);
+
+    // Waits for the sender's event and copies the slot myReadSlot to the output, all on myStream.
+    // Each failure sets myError.
+    void copyFrame(const OutputPlan& plan, const TD::OP_CUDAArrayInfo& outputInfo);
+    // The copy through the resize/convert kernel. 'rowBytes' is one row of the slot.
+    void convertSlot(const OutputPlan& plan, size_t rowBytes, cudaArray* target);
+    // Reads the last GPU times and says whether this cook records new ones (Debug only).
+    bool armGpuTimers();
+
+    // The error text of a cook after myFatal was set.
+    void reportLatchedError();
+    void logInitNoteOnce();
+
+    // Counts the answer of this cook for the cadence log and channels (Debug only).
+    void tallyCadence(const cudalink::core::Look& look);
+
+    // Tells myConnection that the frame of 'look' is on the output, stores its slot meta for the
+    // Info CHOP/DAT and counts the write_idx / producer_frame gaps. Call after a successful copy.
+    void recordShownFrame(const cudalink::core::Look& look);
+
+    // Opens cudaIpcMemHandle/cudaIpcEventHandle for every slot of myConnection.layout(). Called
+    // once for each start of a sender; on failure (myError set) the next frame tries again.
+    bool openSlotHandles();
 
     // Debug-gated diagnostics: the receiver's own transient error badge (e.g. during a
     // sender format/resolution switch) can disappear before it's read, so this gives an
@@ -155,25 +157,20 @@ private:
     void* myShmHandle = nullptr; // HANDLE, void* to avoid <windows.h> in the header
 
     // Producer's publish doorbell (named auto-reset event, "Local\cudalink_db_<Ipcmemname>"),
-    // opened lazily by waitForFreshFrame() on the first Framewaitms-enabled NoFrame cook and
+    // opened lazily by waitDoorbell() on the first Framewaitms-enabled NoFrame cook and
     // held until teardown(). The name depends only on Ipcmemname, so it deliberately survives
     // VERSION_CHANGED (closeHandles()) -- a restarted producer re-creates/reuses the same
     // named object. HANDLE as void*, same convention as myShmHandle.
     void* myDoorbellHandle = nullptr;
-    // The producer's process: tells a crash, which leaves no shutdown flag. Opened with the
-    // mapping, and again with the slot handles, because a restarted producer is another process.
-    cudalink::common::ProcessWatch myProducerWatch;
     uint8_t* myShmView = nullptr;
-    size_t myShmMappedSize = 0; // actual mapped region size (VirtualQuery), for bounds checks
-    cudalink::core::SHMLayout myLayout{0};
-    uint64_t myLastVersion = 0;
-    uint32_t myLastWriteIdx = 0;
-    // The frame that a cook tried last. While it is newer than myLastWriteIdx, that cook could
-    // not show it (an error or a warning says why), and each cook tries it again.
-    uint32_t myTriedWriteIdx = 0;
-    bool myHandlesOpen = false;
+    // The producer's process: tells a crash, which leaves no shutdown flag. myConnection says
+    // which process to watch.
+    cudalink::common::ProcessWatch myProducerWatch;
+    int myFrameWaitMs = 0; // Framewaitms of this cook
+    // What this TOP knows of its sender: layout, version, the last frame shown.
+    cudalink::core::SenderConnection myConnection{senderOs()};
 
-    // Per-slot IPC resources, sized to myLayout.num_slots() once handles are open.
+    // Per-slot IPC resources, one for each slot of myConnection.layout() once handles are open.
     std::vector<void*> mySlotDevPtrs;
     std::vector<cudaEvent_t> mySlotEvents;
 
@@ -181,8 +178,6 @@ private:
     // freed in teardown), and whether the last cook took that path (Info CHOP).
     cudalink::common::ScratchBuffer myConvertScratch;
     bool myConverted = false;
-
-    cudalink::core::Metadata myMetadata;
 
     // Status/error/warning surfaces.
     std::string myError;
@@ -249,14 +244,14 @@ private:
     uint64_t myTotalVersionChanged = 0;
 
     // Session-lifetime count of doorbell-rescued frames: cooks initially classified NoFrame
-    // that waitForFreshFrame() converted into a fresh NewFrame within the Framewaitms budget
+    // that the doorbell wait converted into a fresh NewFrame within the Framewaitms budget
     // (each one a repeat frame the viewer never saw). Debug-gated increments, mirroring
     // myTotalNoFrame; feeds the rescued_count Info CHOP channel.
     uint64_t myTotalRescued = 0;
 
     uint32_t myReadSlot = 0;
 
-    // Slot meta of the frame on the output (Info CHOP / DAT), set by recordSlotMeta() after a
+    // Slot meta of the frame on the output (Info CHOP / DAT), set by recordShownFrame() after a
     // successful copy. The gap counters are session-lifetime, like myTotalNoFrame.
     uint64_t myProducerFrame = 0;
     uint64_t mySourceTimestampUs = 0;
@@ -265,8 +260,7 @@ private:
     uint64_t myFrameGapCount = 0;
     uint64_t myProducerSkipCount = 0;
 
-    // Framewaitms guard: the sender's publish cadence (from recordSlotMeta()) and the
-    // session count of no-frame cooks that skipped the wait because it could not succeed.
-    cudalink::core::PublishCadence myPublishCadence;
+    // Framewaitms guard: the session count of no-frame cooks that skipped the wait because it
+    // could not succeed.
     uint64_t myFrameWaitSkipCount = 0;
 };
