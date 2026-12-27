@@ -168,6 +168,9 @@ class FakeCUDAAdapter:
         # Recorded events: list of (event_tag, stream_tag) tuples
         self.recorded_events: list[tuple[str, str]] = []
 
+        # float16_to_float32() calls: (dst, src, count, stream)
+        self.float16_conversions: list[tuple] = []
+
         # IPC tracking (importer-side)
         self.opened_mem_handles: dict[int, Any] = {}  # fake_ptr_int → handle
 
@@ -221,6 +224,14 @@ class FakeCUDAAdapter:
         stream: Any,
     ) -> None:
         pass  # no-op in tests
+
+    # --- float16 conversion --------------------------------------------------
+
+    def load_float16_kernel(self) -> None:
+        pass  # no-op in tests
+
+    def float16_to_float32(self, dst: c_void_p, src: c_void_p, count: int, stream: Any) -> None:
+        self.float16_conversions.append((dst.value, src.value, count, getattr(stream, "value", stream)))
 
     # --- Memory (host / pinned) --------------------------------------------
 

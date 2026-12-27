@@ -168,11 +168,6 @@ def cadence_wait_useful(c: PublishCadence, now_s: float, wait_ms: int) -> bool:
 _NVTX_RECEIVER_SLOT_NAMES: tuple[str, ...] = tuple(f"cudalink.receiver.import_frame.slot{i}" for i in range(10))
 
 
-# CuPy import deferred (heavy; only needed for float16 receiver path)
-CUPY_AVAILABLE: bool = False
-cp = None
-
-
 def _numpy() -> Any:
     """numpy, also when it came on sys.path after the import of this module."""
     if numpy is not None:
@@ -259,13 +254,8 @@ class TDReceiverEngine:
         self._last_fmt_status: str = ""  # cached set_info_status string; rebuilt on format change
         self._pending = PendingUpdates()
 
-        # Engine-private F16 conversion scratch (mutable per-format caches; not value objects)
-        self._f16_cpu_buf = None
-        self._f32_cpu_buf = None
-        self._f16_pinned_ptr = None
-        self._f16_host_registered = False  # True only when pageable fallback was page-locked via cudaHostRegister
-        self._cupy_f32_buf = None
-        self._cupy_f16_views: list = []
+        # GPU buffer for a float16 stream: each frame goes there as float32. None for other formats.
+        self._float32_buffer: Any = None
         self._cached_shape = None
 
         self._diag_frames_since_reinit: int = 0
@@ -549,16 +539,15 @@ class TDReceiverEngine:
                 self.cuda.stream_synchronize(self._stream)
 
         t_copy = time.perf_counter()
-        address = conn.dev_ptrs[slot].value
-        if not self._copy_to_top(handle, slot, address):
-            return False
+        source = conn.dev_ptrs[slot]
+        self._copy_to_top(handle, source)
         copy_s = time.perf_counter() - t_copy
         self._rx_window.add_sample(copy_s)
 
         if diag:
             self._log(
                 f"[DIAG] import_frame #{self._diag_frames_since_reinit}: "
-                f"slot={slot} write_idx={write_idx} addr=0x{address:x} "
+                f"slot={slot} write_idx={write_idx} addr=0x{source.value:x} "
                 f"stream_wait={(t_copy - t_event) * 1000.0:.2f}ms copyCUDAMemory={copy_s * 1000.0:.2f}ms",
             )
 
@@ -586,46 +575,17 @@ class TDReceiverEngine:
             )
         return True
 
-    def _copy_to_top(self, handle: object, slot: int, address: int) -> bool:
-        """Copy one slot to the TOP, ordered after its event on the stream. False: the frame is dropped."""
-        if self._format.dtype_str != "float16":
-            handle.copy_cuda_memory(
-                address, self._format.frame_nbytes, self._cached_shape, stream=int(self._stream.value)
-            )
-            return True
-        if CUPY_AVAILABLE and self._cupy_f32_buf is not None:
-            return self._copy_float16_on_gpu(handle, slot)
-        return self._copy_float16_on_cpu(handle, address)
+    def _copy_to_top(self, handle: object, source: c_void_p) -> None:
+        """Copy one slot to the TOP, ordered after its event on the stream.
 
-    def _copy_float16_on_gpu(self, handle: object, slot: int) -> bool:
-        """Convert float16 to float32 on the GPU, then copy that. Nothing goes over PCIe."""
-        stream = int(self._stream.value)
-        try:
-            # The cast runs on the stream of the copy, so the copy comes after it.
-            with cp.cuda.ExternalStream(stream):
-                cp.copyto(self._cupy_f32_buf, self._cupy_f16_views[slot], casting="same_kind")
-            handle.copy_cuda_memory(
-                self._cupy_f32_buf.data.ptr,
-                self._format.frame_nbytes * 2,  # float32 has 2x the bytes
-                self._cached_shape,
-                stream=stream,
-            )
-        except Exception as e:  # noqa: BLE001  # CuPy OutOfMemoryError is not MemoryError/RuntimeError — keep broad so a GPU OOM here degrades this frame instead of escaping into onCook
-            self._log(f"float16 GPU conversion failed ({e}); dropping frame", force=True)
-            return False
-        return True
-
-    def _copy_float16_on_cpu(self, handle: object, address: int) -> bool:
-        """D2H copy, numpy cast, copyNumpyArray: without CuPy, or after its GPU buffer did not fit."""
-        if self._f16_cpu_buf is None or self._f32_cpu_buf is None:
-            self._log("[CUDAIPCLink] float16 CPU buffers not allocated — skipping frame", force=True)
-            return False
-        cpu_ptr = self._f16_cpu_buf.ctypes.data_as(c_void_p)
-        self.cuda.memcpy_async(cpu_ptr, c_void_p(address), self._format.frame_nbytes, 2, self._stream)
-        self.cuda.stream_synchronize(self._stream)
-        numpy.copyto(self._f32_cpu_buf, self._f16_cpu_buf.reshape(self._format.shape), casting="same_kind")
-        handle.copy_numpy_array(self._f32_cpu_buf)
-        return True
+        copyCUDAMemory() takes no float16, so such a frame goes through float32 first. Both steps
+        run on the GPU, on the same stream, and the CPU does not wait for them.
+        """
+        nbytes = self._format.frame_nbytes
+        if self._float32_buffer is not None:
+            self.cuda.float16_to_float32(self._float32_buffer, source, nbytes // 2, self._stream)
+            source, nbytes = self._float32_buffer, nbytes * 2
+        handle.copy_cuda_memory(source.value, nbytes, self._cached_shape, stream=int(self._stream.value))
 
     def update_receiver_resolution(self, handle: object) -> bool:
         """Update ImportBuffer resolution from outside the cook cycle.
@@ -807,7 +767,10 @@ class TDReceiverEngine:
             self._pending.format = True
 
         if fmt.dtype_str == "float16":
-            self._build_f16_staging(conn, fmt)
+            # There is no CPU path to fall back to: without these the connect fails, and a later one
+            # tries again.
+            self.cuda.load_float16_kernel()
+            self._float32_buffer = self.cuda.malloc(fmt.frame_nbytes * 2)
         # copyCUDAMemory() takes no float16: the engine converts it to float32 before the copy.
         # float32 also stands in for a dtype that numpy does not have (bfloat16).
         is_numpy_dtype = fmt.dtype_str != "float16" and fmt.numpy_dtype is not None
@@ -836,91 +799,13 @@ class TDReceiverEngine:
 
     def _detach_ring(self) -> None:
         """Free what _attach_ring() built, before the handles close (idempotent)."""
-        self._release_f16_staging()
+        if self._float32_buffer is not None:
+            try:
+                self.cuda.free(self._float32_buffer)
+            except (RuntimeError, OSError) as e:
+                self._log(f"float16 buffer not freed (context gone): {e}")
+            self._float32_buffer = None
         self._cached_shape = None
-
-    def _build_f16_staging(self, conn: IPCConnection, fmt: Format) -> None:
-        """Allocate the float16 conversion scratch for this ring.
-
-        copyCUDAMemory has no float16 input, so a float16 sender is converted either
-        on the GPU (CuPy views over each slot's dev_ptr + a float32 staging buffer) or
-        via a D2H copy into a pinned (or page-locked pageable) host buffer.
-        """
-        np_module = _numpy()
-        n_elems = fmt.width * fmt.height * fmt.num_comps
-        f16_bytes = n_elems * 2
-        try:
-            import ctypes as _ctypes
-
-            self._f16_pinned_ptr = self.cuda.malloc_host_alloc(f16_bytes)
-            _buf = (_ctypes.c_ubyte * f16_bytes).from_address(self._f16_pinned_ptr.value)
-            self._f16_cpu_buf = np_module.frombuffer(_buf, dtype=np_module.float16)
-            self._log("float16 receiver: allocated pinned CPU buffer for D2H (async path)", force=True)
-        except (RuntimeError, OSError) as _e:
-            self._f16_pinned_ptr = None
-            self._f16_cpu_buf = np_module.empty(n_elems, dtype=np_module.float16)
-            self._log(f"float16 receiver: pinned alloc failed ({_e}), using pageable buffer", force=True)
-            # R3: page-lock the pageable fallback buffer so D2H runs at pinned bandwidth
-            try:
-                self.cuda.host_register(self._f16_cpu_buf.ctypes.data, self._f16_cpu_buf.nbytes)
-                self._f16_host_registered = True
-                self._log("float16 receiver: pageable buffer page-locked via cudaHostRegister", force=True)
-            except (RuntimeError, OSError) as _re:
-                self._f16_host_registered = False
-                self._log(f"float16 receiver: host_register skipped ({_re})", force=True)
-        self._f32_cpu_buf = np_module.empty(fmt.shape, dtype=np_module.float32)
-
-        # GPU-side float32 staging buffer for CuPy conversion path
-        global CUPY_AVAILABLE, cp
-        if cp is None:
-            try:
-                import cupy as cp  # noqa: PLC0415
-
-                CUPY_AVAILABLE = True
-            except ImportError:
-                CUPY_AVAILABLE = False
-
-        if CUPY_AVAILABLE:
-            try:
-                self._cupy_f32_buf = cp.empty(fmt.shape, dtype=cp.float32)
-                self._log(
-                    "float16 receiver: CuPy GPU float32 buffer allocated (GPU-side conversion path)",
-                    force=True,
-                )
-                self._cupy_f16_views = []
-                for dev_ptr in conn.dev_ptrs:
-                    mem = cp.cuda.UnownedMemory(dev_ptr.value, fmt.frame_nbytes, owner=self)
-                    self._cupy_f16_views.append(
-                        cp.ndarray(fmt.shape, dtype=cp.float16, memptr=cp.cuda.MemoryPointer(mem, 0))
-                    )
-            except Exception as _e:  # noqa: BLE001  # CuPy OutOfMemoryError is not MemoryError; keep broad so alloc failures always degrade to CPU fallback
-                self._cupy_f32_buf = None
-                self._cupy_f16_views = []
-                self._log(
-                    f"float16 receiver: CuPy GPU buffer alloc failed ({_e}), CPU fallback active",
-                    force=True,
-                )
-
-    def _release_f16_staging(self) -> None:
-        """Free the float16 conversion scratch built by _build_f16_staging() (idempotent)."""
-        # Free pinned float16 D2H buffer if allocated
-        if self._f16_pinned_ptr is not None:
-            try:
-                self.cuda.free_host(self._f16_pinned_ptr)
-            except (RuntimeError, OSError) as e:
-                self._log(f"free_host skipped (context gone): {e}")
-            self._f16_pinned_ptr = None
-        # R3: unregister the pageable fallback buffer if it was page-locked
-        if self._f16_host_registered and self._f16_cpu_buf is not None:
-            try:
-                self.cuda.host_unregister(self._f16_cpu_buf.ctypes.data)
-            except (RuntimeError, OSError) as e:
-                self._log(f"host_unregister skipped (context gone): {e}")
-            self._f16_host_registered = False
-        self._f16_cpu_buf = None
-        self._f32_cpu_buf = None
-        self._cupy_f32_buf = None  # CuPy memory pool handles GPU free on GC
-        self._cupy_f16_views = []
 
     def cleanup(self) -> None:
         """Let go of the sender. The next import_frame() looks for one again, at once."""

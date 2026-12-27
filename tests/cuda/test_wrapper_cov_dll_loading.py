@@ -31,6 +31,7 @@ import pytest
 # bind a *different* class object than cuda_link.cuda_runtime_types.CudaLinkError, and
 # pytest.raises() needs the exact class _load_cuda_runtime actually raises.
 from cuda_link.cuda_ipc_wrapper import CudaLinkError
+from cuda_link.cuda_runtime_types import CUDAStream_t
 from tests.fakes import make_bare_runtime_api
 
 
@@ -301,7 +302,7 @@ def test_load_driver_api_cuinit_nonzero_returns_none() -> None:
 
 def test_load_driver_api_success_returns_drv() -> None:
     """When nvcuda.dll loads and cuInit() succeeds, the driver handle is returned
-    with all 7 driver symbols bound to the argtypes/restype _load_driver_api sets."""
+    with all 10 driver symbols bound to the argtypes/restype _load_driver_api sets."""
     api = make_bare_runtime_api()
 
     fake_drv = MagicMock()
@@ -312,7 +313,7 @@ def test_load_driver_api_success_returns_drv() -> None:
 
     assert result is fake_drv
 
-    # All 7 driver symbols _load_driver_api binds, keyed by name, with their exact
+    # All 10 driver symbols _load_driver_api binds, keyed by name, with their exact
     # (argtypes, restype) pair per the production bindings.
     expected_signatures: dict[str, tuple[list, type]] = {
         "cuInit": ([ctypes.c_uint], ctypes.c_int),
@@ -322,6 +323,21 @@ def test_load_driver_api_success_returns_drv() -> None:
         "cuCtxGetCurrent": ([ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
         "cuCtxSetCurrent": ([ctypes.c_void_p], ctypes.c_int),
         "cuGetErrorString": ([ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)], ctypes.c_int),
+        "cuModuleLoadData": ([ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p], ctypes.c_int),
+        "cuModuleGetFunction": (
+            [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p],
+            ctypes.c_int,
+        ),
+        "cuLaunchKernel": (
+            [
+                ctypes.c_void_p,
+                *[ctypes.c_uint] * 7,
+                CUDAStream_t,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_void_p),
+            ],
+            ctypes.c_int,
+        ),
     }
     for symbol, (argtypes, restype) in expected_signatures.items():
         bound = getattr(fake_drv, symbol)

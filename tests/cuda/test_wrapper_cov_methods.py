@@ -214,6 +214,42 @@ def test_free_forwards_pointer() -> None:
 
 
 # ---------------------------------------------------------------------------
+# load_float16_kernel
+# ---------------------------------------------------------------------------
+
+
+def test_the_float16_kernel_needs_the_driver_api() -> None:
+    api = make_bare_runtime_api()
+    api._drv = None
+
+    with pytest.raises(CudaIpcError, match="nvcuda.dll"):
+        api.load_float16_kernel()
+
+
+def test_the_float16_kernel_loads_once() -> None:
+    api = make_bare_runtime_api()
+    api._drv = MagicMock()
+    api._drv.cuModuleLoadData.return_value = 0
+    api._drv.cuModuleGetFunction.return_value = 0
+
+    api.load_float16_kernel()
+    api.load_float16_kernel()
+
+    api._drv.cuModuleLoadData.assert_called_once()
+
+
+def test_a_float16_kernel_that_does_not_compile_is_an_error_each_time() -> None:
+    api = make_bare_runtime_api()
+    api._drv = MagicMock()
+    api._drv.cuModuleLoadData.return_value = 218
+    api._drv.cuGetErrorString.return_value = 1
+
+    for _ in range(2):
+        with pytest.raises(CudaIpcError, match="cuModuleLoadData"):
+            api.load_float16_kernel()
+
+
+# ---------------------------------------------------------------------------
 # _check_drv
 # ---------------------------------------------------------------------------
 

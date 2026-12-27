@@ -222,6 +222,45 @@ _CUDART_SIGNATURES: tuple[tuple[str, tuple[object, ...] | None, object, bool], .
 )
 
 
+# float16 -> float32 for ``count`` values, one thread each, in blocks of _KERNEL_BLOCK. PTX text,
+# because the driver compiles it (and caches the result): no CUDA Toolkit, CuPy or DLL of ours is
+# needed. sm_50 code runs on every later GPU.
+_KERNEL_BLOCK = 256
+_FLOAT16_KERNEL_PTX = b"""
+.version 6.0
+.target sm_50
+.address_size 64
+.visible .entry float16_to_float32(.param .u64 p_dst, .param .u64 p_src, .param .u64 p_count)
+{
+    .reg .pred %past_end;
+    .reg .b16 %half;
+    .reg .f32 %value;
+    .reg .u32 %block, %block_size, %thread;
+    .reg .u64 %dst, %src, %count, %index, %offset;
+    ld.param.u64 %dst, [p_dst];
+    ld.param.u64 %src, [p_src];
+    ld.param.u64 %count, [p_count];
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %block_size, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    mul.wide.u32 %index, %block, %block_size;
+    cvt.u64.u32 %offset, %thread;
+    add.u64 %index, %index, %offset;
+    setp.ge.u64 %past_end, %index, %count;
+    @%past_end bra done;
+    shl.b64 %offset, %index, 1;
+    add.u64 %src, %src, %offset;
+    shl.b64 %offset, %index, 2;
+    add.u64 %dst, %dst, %offset;
+    ld.global.b16 %half, [%src];
+    cvt.f32.f16 %value, %half;
+    st.global.f32 [%dst], %value;
+done:
+    ret;
+}
+"""
+
+
 class CUDARuntimeAPI(CUDAGraphsMixin):
     """CUDA Runtime API wrapper using ctypes.
 
@@ -271,6 +310,7 @@ class CUDARuntimeAPI(CUDAGraphsMixin):
         # Load the driver API (nvcuda.dll) for primary-context save/restore in set_device().
         # Must follow _setup_function_signatures() so cudart argtypes are already wired.
         self._drv: ctypes.CDLL | None = self._load_driver_api()
+        self._float16_kernel: c_void_p | None = None  # load_float16_kernel()
         # Establish CUDA primary context on the requested device.
         # Must run AFTER _setup_function_signatures() (argtypes needed) but as the
         # very next statement — ensures context exists before any IPC handle operation.
@@ -445,7 +485,7 @@ class CUDARuntimeAPI(CUDAGraphsMixin):
             )
 
     def _load_driver_api(self) -> ctypes.CDLL | None:
-        """Load nvcuda.dll (CUDA Driver API) and bind the 5 context-management symbols.
+        """Load nvcuda.dll (CUDA Driver API) and bind the symbols for contexts and the float16 kernel.
 
         Returns the loaded DLL, or None if unavailable (Linux, driver not installed).
         Failure is non-fatal: set_device() falls back to the runtime-API path.
@@ -470,6 +510,13 @@ class CUDARuntimeAPI(CUDAGraphsMixin):
         drv.cuCtxSetCurrent.restype = c_int
         drv.cuGetErrorString.argtypes = [c_int, POINTER(c_char_p)]
         drv.cuGetErrorString.restype = c_int
+        drv.cuModuleLoadData.argtypes = [POINTER(c_void_p), c_char_p]
+        drv.cuModuleLoadData.restype = c_int
+        drv.cuModuleGetFunction.argtypes = [POINTER(c_void_p), c_void_p, c_char_p]
+        drv.cuModuleGetFunction.restype = c_int
+        # function, grid x/y/z, block x/y/z, shared memory bytes, stream, parameters, extra
+        drv.cuLaunchKernel.argtypes = [c_void_p, *[c_uint] * 7, CUDAStream_t, POINTER(c_void_p), POINTER(c_void_p)]
+        drv.cuLaunchKernel.restype = c_int
 
         r = drv.cuInit(0)
         if r != 0:
@@ -684,6 +731,48 @@ class CUDARuntimeAPI(CUDAGraphsMixin):
                 # LIFO: release the device retained by the most recent unmatched set_device().
                 device = self._retained_ctx_stack.pop()
                 self._check_drv(self._drv.cuDevicePrimaryCtxRelease(c_int(device)), "cuDevicePrimaryCtxRelease")
+
+    def load_float16_kernel(self) -> None:
+        """Compile the kernel of float16_to_float32() for this GPU, once per process.
+
+        Takes some ms, so a receiver calls it at the connect and not at the first frame. The kernel
+        belongs to the CUDA context that is current now.
+
+        Raises:
+            CudaIpcError: without the driver API (nvcuda.dll), or if the driver cannot compile it.
+        """
+        if self._float16_kernel is not None:
+            return
+        if self._drv is None:
+            raise CudaIpcError("The float16 conversion needs the CUDA driver API (nvcuda.dll)")
+        module, kernel = c_void_p(), c_void_p()
+        self._check_drv(self._drv.cuModuleLoadData(byref(module), _FLOAT16_KERNEL_PTX), "cuModuleLoadData")
+        self._check_drv(
+            self._drv.cuModuleGetFunction(byref(kernel), module, b"float16_to_float32"), "cuModuleGetFunction"
+        )
+        self._float16_kernel = kernel
+
+    def float16_to_float32(self, dst: c_void_p, src: c_void_p, count: int, stream: CUDAStream_t) -> None:
+        """Enqueue the conversion of ``count`` float16 values at src to float32 at dst, on the GPU.
+
+        Args:
+            dst: Device pointer to count * 4 bytes
+            src: Device pointer to count * 2 bytes
+            count: Number of values, at least 1 (not bytes)
+            stream: The conversion is ordered with the other work of this stream
+
+        Raises:
+            CudaIpcError: if the kernel cannot load or start
+        """
+        self.load_float16_kernel()
+        assert self._drv is not None  # noqa: S101  # load_float16_kernel() raised otherwise
+        values = (c_uint64(dst.value or 0), c_uint64(src.value or 0), c_uint64(count))
+        params = (c_void_p * len(values))(*(ctypes.addressof(value) for value in values))
+        blocks = (count + _KERNEL_BLOCK - 1) // _KERNEL_BLOCK
+        self._check_drv(
+            self._drv.cuLaunchKernel(self._float16_kernel, blocks, 1, 1, _KERNEL_BLOCK, 1, 1, 0, stream, params, None),
+            "cuLaunchKernel",
+        )
 
     def malloc_host(self, size: int) -> c_void_p:
         """Allocate pinned (page-locked) host memory via cudaMallocHost.

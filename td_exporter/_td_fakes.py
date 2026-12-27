@@ -91,7 +91,6 @@ class FakeTOPHandle(TOPHandle):
         self._cuda_data_type = cuda_data_type
         self.format_set: list[str] = []
         self.copy_cuda_calls: list[tuple] = []
-        self.copy_numpy_calls: list[Any] = []
         self.resolution_set: list[tuple[int, int]] = []
         self.cook_calls: list[bool] = []
         self.cuda_memory_calls: list[tuple[Any, str | None]] = []  # (stream, pixel_format)
@@ -132,9 +131,6 @@ class FakeTOPHandle(TOPHandle):
 
     def copy_cuda_memory(self, ptr: int, size: int, shape: Any, *, stream: int) -> None:
         self.copy_cuda_calls.append((ptr, size, shape, stream))
-
-    def copy_numpy_array(self, arr: Any) -> None:
-        self.copy_numpy_calls.append(arr)
 
     def set_resolution(self, width: int, height: int) -> bool:
         self.resolution_set.append((width, height))

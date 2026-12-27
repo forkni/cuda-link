@@ -3,7 +3,7 @@ The connect of the .tox Receiver: ``TDReceiverEngine.initialize_receiver()``.
 
 test_receiver_rules.py holds the rules that it shares with the Importer. Here is the work for
 TouchDesigner: the Textport text of each reason, the stream, the ``Numslots`` par, the
-CUDAMemoryShape, the float16 buffers and the Status text.
+CUDAMemoryShape, the float16 buffer and the Status text.
 """
 
 from __future__ import annotations
@@ -99,21 +99,34 @@ def test_the_cuda_shape_follows_the_metadata(rig: ToxRig, start: dict, shape_dty
     assert rig.engine.consume_pending_format() is not None
 
 
-def test_a_float16_sender_gets_cpu_buffers_without_cupy(rig: ToxRig, monkeypatch: pytest.MonkeyPatch) -> None:
-    import TDReceiver
+def test_a_float16_sender_without_gpu_memory_to_convert(rig: ToxRig) -> None:
+    """There is no CPU path to fall back to: the connect fails, and a later one tries again."""
+    rig.cuda.fail_on_malloc_count = 1
+    rig.sender.start(dtype="float16")
 
-    # CuPy is optional: pin the no-CuPy branch so the test does not depend on the host install.
-    monkeypatch.setattr(TDReceiver, "cp", object())
-    monkeypatch.setattr(TDReceiver, "CUPY_AVAILABLE", False)
-    rig.cuda.pinned_memory = False
+    assert rig.engine.initialize_receiver() is False
 
-    rig.connect(dtype="float16", shape=(4, 8, 4))
+    assert rig.logged("Receiver initialization failed")
+    assert rig.cuda.open_slots == 0
 
-    assert rig.engine._f16_cpu_buf.dtype == np.float16
-    assert rig.engine._f16_cpu_buf.size == 4 * 8 * 4
-    assert rig.engine._f32_cpu_buf.shape == (4, 8, 4)
-    # Pinned alloc was refused, so the pageable fallback is page-locked.
-    assert rig.cuda.host_registered == [(rig.engine._f16_cpu_buf.ctypes.data, 4 * 8 * 4 * 2)]
+    rig.cuda.fail_on_malloc_count = None
+    assert rig.engine.initialize_receiver() is True
+
+
+def test_a_float16_sender_without_the_kernel(rig: ToxRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The connect finds it, not each frame."""
+
+    def fail() -> None:
+        raise RuntimeError("no kernel")
+
+    monkeypatch.setattr(rig.cuda, "load_float16_kernel", fail)
+    rig.sender.start(dtype="float16")
+
+    assert rig.engine.initialize_receiver() is False
+
+    assert rig.logged("Receiver initialization failed: no kernel")
+    assert rig.cuda.allocations == {}
+    rig.assert_nothing_open()
 
 
 def test_without_a_cuda_port_the_engine_wraps_the_process_wide_runtime(
@@ -271,6 +284,6 @@ def test_a_failure_after_the_handles_are_open(rig: ToxRig, monkeypatch: pytest.M
     assert rig.cook() is False
 
     assert rig.logged("Receiver initialization failed: shape factory failed")
-    assert rig.engine._f16_cpu_buf is None
+    assert rig.cuda.allocations == {}
     assert rig.engine._retry.retry_interval_frames > 1  # it still backs off
     rig.assert_nothing_open()

@@ -9,7 +9,6 @@ texture that keeps the old pixel format is filled in part only (uint16 -> float3
 from __future__ import annotations
 
 from collections.abc import Iterator
-from unittest.mock import MagicMock
 
 import pytest
 from fakes.receiver_rig import SECOND_PID, ToxRig, tox_rig
@@ -141,54 +140,21 @@ def test_a_restart_that_fails_falls_back_to_a_full_connect(rig: ToxRig) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_a_restart_builds_the_float16_views_on_the_new_ring(rig: ToxRig, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The CuPy views wrap the slot pointers, and the old ones are closed."""
-    import TDReceiver
-
-    cupy = MagicMock()
-    monkeypatch.setattr(TDReceiver, "cp", cupy)
-    monkeypatch.setattr(TDReceiver, "CUPY_AVAILABLE", True)
-
-    def wrapped() -> list[int]:
-        calls = [call.args[0] for call in cupy.cuda.UnownedMemory.call_args_list]
-        cupy.cuda.UnownedMemory.reset_mock()
-        return calls
-
-    rig.connect(dtype="float16")
-    old = [ptr.value for ptr in rig.engine.dev_ptrs]
-    assert wrapped() == old
+def test_a_restart_makes_the_float16_buffer_for_the_new_size(rig: ToxRig) -> None:
+    rig.connect(dtype="float16", shape=(4, 8, 4))
+    assert list(rig.cuda.allocations.values()) == [4 * 8 * 4 * 4]
 
     rig.restart(pid=SECOND_PID, tag=2, dtype="float16", shape=(16, 32, 4))
 
-    new = [ptr.value for ptr in rig.engine.dev_ptrs]
-    assert set(new).isdisjoint(old)
-    assert wrapped() == new
-    assert len(rig.engine._cupy_f16_views) == 2
-    assert rig.engine._f16_cpu_buf.size == 16 * 32 * 4
+    assert list(rig.cuda.allocations.values()) == [16 * 32 * 4 * 4]
 
 
-def test_a_restart_from_float16_frees_its_buffers(rig: ToxRig) -> None:
+def test_a_restart_from_float16_frees_its_buffer(rig: ToxRig) -> None:
     rig.connect(dtype="float16")
-    assert rig.engine._f16_cpu_buf is not None
 
     rig.restart(pid=SECOND_PID, tag=2, dtype="float32")
 
-    assert rig.engine._f16_cpu_buf is None
-    assert rig.engine._cupy_f16_views == []
-
-
-def test_a_float16_frame_without_buffers_is_logged_and_dropped(rig: ToxRig, monkeypatch: pytest.MonkeyPatch) -> None:
-    import TDReceiver
-
-    monkeypatch.setattr(TDReceiver, "cp", object())
-    monkeypatch.setattr(TDReceiver, "CUPY_AVAILABLE", False)
-    rig.connect(dtype="float16")
-    rig.engine._f16_cpu_buf = None
-    rig.sender.publish(1)
-
-    assert rig.cook() is False
-
-    assert rig.logged("float16 CPU buffers not allocated")
+    assert rig.cuda.allocations == {}
 
 
 # ---------------------------------------------------------------------------

@@ -51,6 +51,31 @@ def test_malloc_zero_size(cuda_runtime: object) -> None:
 
 
 @pytest.mark.requires_cuda
+@pytest.mark.parametrize("count", [1, 257, 65536, 65536 + 13], ids=["one", "two_blocks", "each_value", "odd"])
+def test_float16_to_float32(cuda_runtime: object, count: int) -> None:
+    """Equal to numpy for each float16 bit pattern, and nothing is written past the end."""
+    np = pytest.importorskip("numpy")
+    source = np.arange(count, dtype=np.uint32).astype(np.uint16).view(np.float16)
+    result = np.full(count + 64, 7, np.float32)
+    src, dst = cuda_runtime.malloc(source.nbytes), cuda_runtime.malloc(result.nbytes)
+    stream = cuda_runtime.create_stream()
+    try:
+        cuda_runtime.memcpy(src, ctypes.c_void_p(source.ctypes.data), source.nbytes, 1)
+        cuda_runtime.memcpy(dst, ctypes.c_void_p(result.ctypes.data), result.nbytes, 1)
+
+        cuda_runtime.float16_to_float32(dst, src, count, stream)
+        cuda_runtime.stream_synchronize(stream)
+
+        cuda_runtime.memcpy(ctypes.c_void_p(result.ctypes.data), dst, result.nbytes, 2)
+    finally:
+        cuda_runtime.destroy_stream(stream)
+        cuda_runtime.free(src)
+        cuda_runtime.free(dst)
+    assert np.array_equal(result[:count], source.astype(np.float32), equal_nan=True)
+    assert (result[count:] == 7).all()
+
+
+@pytest.mark.requires_cuda
 def test_memcpy_d2d(cuda_runtime: object) -> None:
     """A device-to-device copy carries the source bytes to the destination."""
     size = 1024  # 1 KB

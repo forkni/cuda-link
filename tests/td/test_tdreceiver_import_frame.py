@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
-from unittest.mock import MagicMock
 
 import pytest
 from fakes.receiver_rig import ToxRig, tox_rig
@@ -69,54 +68,33 @@ def test_an_inactive_receiver_does_nothing(rig: ToxRig) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_float16_without_cupy_converts_on_the_cpu(rig: ToxRig, monkeypatch: pytest.MonkeyPatch) -> None:
-    import TDReceiver
-
-    monkeypatch.setattr(TDReceiver, "cp", object())
-    monkeypatch.setattr(TDReceiver, "CUPY_AVAILABLE", False)
-
-    def copy(dst: object, src: object, count: int, kind: int, stream: object) -> None:  # noqa: ARG001
-        copied.append((src.value, count, kind))
-        rig.engine._f16_cpu_buf[:] = np.arange(4 * 8 * 4, dtype=np.float16)
-
-    copied: list[tuple] = []
-    monkeypatch.setattr(rig.cuda, "memcpy_async", copy)
+def test_a_float16_frame_stays_on_the_gpu(rig: ToxRig) -> None:
+    """copyCUDAMemory() takes no float16. The conversion must not go through the CPU, with CuPy or without."""
     rig.connect(dtype="float16", shape=(4, 8, 4))
     rig.sender.publish(1)
 
     assert rig.cook() is True
 
-    assert copied == [(rig.engine.dev_ptrs[0].value, 4 * 8 * 4 * 2, 2)]
-    assert rig.cuda.stream_calls == ["wait", "synchronize"]  # the CPU reads after the copy
-    (frame,) = rig.top.copy_numpy_calls
-    assert frame.dtype == np.float32
-    assert np.array_equal(frame, np.arange(4 * 8 * 4, dtype=np.float32).reshape(4, 8, 4))
+    ((dst, src, count, stream),) = rig.cuda.float16_conversions
+    assert (src, count, stream) == (rig.engine.dev_ptrs[0].value, 4 * 8 * 4, 0x5000)
+    assert rig.cuda.allocations[dst] == 4 * 8 * 4 * 4
+    ((address, size, _, copy_stream),) = rig.top.copy_cuda_calls
+    assert (address, size, copy_stream) == (dst, 4 * 8 * 4 * 4, 0x5000)
+    assert rig.cuda.stream_calls == ["wait"]  # the wait for the sender's event; the CPU waits for nothing
 
 
-def test_float16_with_cupy_converts_on_the_gpu(rig: ToxRig, monkeypatch: pytest.MonkeyPatch) -> None:
-    import TDReceiver
+def test_a_float16_frame_that_cannot_convert_is_dropped(rig: ToxRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object) -> None:
+        raise RuntimeError("launch failed")
 
-    cupy = MagicMock()
-    monkeypatch.setattr(TDReceiver, "cp", cupy)
-    monkeypatch.setattr(TDReceiver, "CUPY_AVAILABLE", True)
-    rig.connect(dtype="float16", shape=(4, 8, 4))
+    rig.connect(dtype="float16")
+    monkeypatch.setattr(rig.cuda, "float16_to_float32", fail)
     rig.sender.publish(1)
 
-    assert rig.cook() is True
-
-    cupy.cuda.ExternalStream.assert_called_once_with(0x5000)
-    (_, view), options = cupy.copyto.call_args
-    assert view is rig.engine._cupy_f16_views[0]
-    assert options == {"casting": "same_kind"}
-    ((address, size, _, stream),) = rig.top.copy_cuda_calls
-    assert address is rig.engine._cupy_f32_buf.data.ptr
-    assert (size, stream) == (4 * 8 * 4 * 4, 0x5000)
-
-    # An OutOfMemoryError of CuPy is not a RuntimeError. It must not reach the cook.
-    cupy.copyto.side_effect = Exception("out of memory")
-    rig.sender.publish(2)
     assert rig.cook() is False
-    assert rig.logged("float16 GPU conversion failed (out of memory); dropping frame")
+
+    assert rig.logged("Import failed: launch failed")
+    assert rig.top.copy_cuda_calls == []
 
 
 # ---------------------------------------------------------------------------

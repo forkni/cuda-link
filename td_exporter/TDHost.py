@@ -95,10 +95,6 @@ class TOPHandle(Protocol):
         """Call script_top.copyCUDAMemory(ptr, size, shape, stream=stream)."""
         ...
 
-    def copy_numpy_array(self, arr: Any) -> None:
-        """Call script_top.copyNumpyArray(arr)."""
-        ...
-
     def set_resolution(self, width: int, height: int) -> bool:
         """Set Script TOP to custom resolution: outputresolution=9, resolutionw, resolutionh.
 
@@ -324,9 +320,6 @@ class RealTOPHandle(TOPHandle):
 
     def copy_cuda_memory(self, ptr: int, size: int, shape: Any, *, stream: int) -> None:
         self._top.copyCUDAMemory(ptr, size, shape, stream=stream)
-
-    def copy_numpy_array(self, arr: Any) -> None:
-        self._top.copyNumpyArray(arr)
 
     def set_resolution(self, width: int, height: int) -> bool:
         try:

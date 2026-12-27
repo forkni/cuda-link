@@ -22,6 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The `.tox` Receiver converts a float16 stream on the GPU, also without CuPy.** TouchDesigner takes
+  no float16 from CUDA, so the Receiver makes float32 from it, for example for a stream of the C++ Out
+  TOP. Only CuPy did that on the GPU, and TouchDesigner does not ship CuPy: without it, each frame went
+  through the CPU. In a Python test on an RTX 4090 that took 6.5 ms of the main thread per 1080p RGBA
+  frame and 26 ms per 4K frame; now it is 0.02 ms for both. The Receiver uses a small CUDA kernel that
+  the NVIDIA driver compiles, and it no longer uses CuPy. When the GPU has no memory left for the
+  conversion, the Receiver does not connect, writes the error to the Textport and tries again. Before,
+  it went to the CPU.
 - **An `Importer` finds the next sender sooner.** It kept its count of failed connect attempts after it
   connected. After a long first wait for a sender, it then looked for the next one only at each 120th
   call. Now the count starts again after each connection, as in the `.tox` Receiver.
