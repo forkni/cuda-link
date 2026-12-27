@@ -251,6 +251,15 @@ class IncompatiblePeerError(ProtocolError):
     """
 
 
+class FormatMismatchError(ProtocolError):
+    """``ImportSpec`` asks for a shape or dtype that is not the sender's.
+
+    ``Importer.open()`` and the ``get_frame*()`` methods raise it instead of returning a frame: a
+    view with the requested geometry could read past the end of the sender's buffer. Leave out
+    ``shape`` and ``dtype`` to follow the sender.
+    """
+
+
 class ProducerTimeoutError(CudaLinkError, TimeoutError):
     """Timed out waiting for the producer to signal a slot/doorbell.
 

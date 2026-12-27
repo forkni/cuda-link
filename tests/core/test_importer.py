@@ -455,7 +455,7 @@ def test_cupy_buffers_bfloat16_raises_clear_error() -> None:
 
 def test_reinitialize_uses_format_from_shm(monkeypatch: pytest.MonkeyPatch) -> None:
     """_reinitialize resolves geometry like _connect: SHM metadata via Format.from_shm,
-    with ImportSpec overrides layered on top, and restarts frame tracking at 0."""
+    checked against a fixed ImportSpec shape, and restarts frame tracking at 0."""
     import dataclasses
     import struct as _struct
 
@@ -472,20 +472,20 @@ def test_reinitialize_uses_format_from_shm(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(Format, "from_shm", staticmethod(spy_from_shm))
 
     imp = _make_connected_importer(shape=(4, 4, 4), dtype="float32", num_slots=1, write_idx=5, last_write_idx=5)
-    # Shape stays a spec override; dtype is auto-detected from SHM.
+    # The shape is fixed; dtype is auto-detected from SHM.
     imp._spec = dataclasses.replace(imp._spec, dtype=None)
 
-    # The restarted producer publishes different geometry and dtype.
+    # The restarted producer publishes the same geometry with another dtype.
     shm_buf = imp._conn.shm_handle.buf
     kind, bits, flags = DtypeCodec.encode("uint8")
     Metadata(
-        width=2,
-        height=2,
+        width=4,
+        height=4,
         num_comps=4,
         format_kind=kind,
         bits_per_comp=bits,
         flags=flags,
-        data_size=2 * 2 * 4,
+        data_size=4 * 4 * 4,
     ).pack_into(shm_buf, imp._conn.layout)
     # Bump version to trigger VERSION_CHANGED
     current_ver = _struct.unpack_from("<Q", shm_buf, VERSION_OFFSET)[0]
@@ -496,7 +496,7 @@ def test_reinitialize_uses_format_from_shm(monkeypatch: pytest.MonkeyPatch) -> N
 
     assert len(calls) >= 1, "_reinitialize must call Format.from_shm"
     assert imp._initialized
-    assert imp._format.shape == (4, 4, 4), "spec shape override must survive a restart"
+    assert imp._format.shape == (4, 4, 4)
     assert imp._format.dtype_str == "uint8", "auto-detected dtype must follow the SHM"
     assert imp._last_write_idx == 0, "frame tracking must restart for the new producer session"
 
@@ -706,8 +706,7 @@ def test_reinitialize_numpy_teardown_on_genuine_shape_change(monkeypatch: pytest
     mock_numpy = MagicMock()
     mock_numpy.needs_rebuild.return_value = False
     imp = _make_connected_importer(shape=old_shape, dtype=dtype, num_slots=1, write_idx=1, numpy=mock_numpy)
-    # Auto-detecting consumer: with spec overrides set, _reinitialize keeps them and
-    # the SHM shape below would not count as a change.
+    # Auto-detecting consumer: with a fixed spec, _reinitialize refuses the SHM shape below.
     import dataclasses
 
     imp._spec = dataclasses.replace(imp._spec, shape=None, dtype=None)
@@ -751,6 +750,8 @@ def test_try_acquire_reresolves_provisional_format_on_first_new_frame() -> None:
     branch must re-resolve directly instead of leaving the bogus fallback format
     stuck for the life of the connection.
     """
+    import dataclasses
+
     from cuda_link.shm_protocol import WRITE_IDX_OFFSET, DtypeCodec, Metadata, SHMLayout
 
     real_shape = (1080, 1920, 4)  # (H, W, C)
@@ -759,6 +760,7 @@ def test_try_acquire_reresolves_provisional_format_on_first_new_frame() -> None:
     # Connect as _resolve_format's fallback branch would: guessed (512, 512, 4)
     # format, no frame written yet (write_idx=0), and the provisional marker set.
     imp = _make_connected_importer(shape=(512, 512, 4), dtype="float32", num_slots=1, write_idx=0, last_write_idx=0)
+    imp._spec = dataclasses.replace(imp._spec, shape=None, dtype=None)
     imp._format_provisional = True
 
     # Producer now writes real metadata + its first frame, SAME version (no reinit).

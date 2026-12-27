@@ -129,8 +129,9 @@ from cuda_link import Importer, ImportSpec, ImportOutcome
 importer = Importer.open(
     ImportSpec(
         shm_name="my_texture_ipc",
-        shape=(1080, 1920, 4),  # height, width, channels (RGBA) — or None for auto-detect
-        dtype="float32",  # "float32", "float16", "uint8" — or None for auto-detect
+        # shape and dtype follow the sender. Fix them, for example shape=(1080, 1920, 4)
+        # (height, width, channels) and dtype="uint8", only to refuse any other format:
+        # open() and get_frame*() then raise FormatMismatchError.
         timeout_ms=5000.0,  # Wait up to 5s for producer to appear (default)
     )
 )

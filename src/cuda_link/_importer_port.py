@@ -37,6 +37,9 @@ class ImportSpec:
     auto-detection from the SHM metadata block written by the producer; if
     absent from SHM the Importer falls back to (512, 512, 4) / 'float32'.
 
+    A fixed shape or dtype must be the sender's: if it is not, open() and get_frame*()
+    raise FormatMismatchError.
+
     Both the Importer and any downstream consumer must agree on all fields.
     The SHM name is the only routing key.
     """
