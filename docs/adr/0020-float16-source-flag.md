@@ -45,7 +45,8 @@ pixel is equal to the source.
 
 - **Send float16 data from the `.tox`.** It would halve the bytes per frame. TouchDesigner's Python
   cannot do it without a CUDA kernel of its own, and the `.tox` does not need CuPy today. The C++ Out TOP
-  already sends float16.
+  already sends float16. (Since 2.6.0 `cuda_ipc_wrapper.py` has such a kernel for the other direction,
+  float16 to float32, for the `.tox` Receiver.)
 - **The per-slot flags of the slot meta.** They are free too, and a switch between 16-bit and 32-bit
   would then not open the stream again. But a receiver selects its texture from the stream header, and
   all other format facts are there.
