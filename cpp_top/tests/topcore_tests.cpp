@@ -831,6 +831,14 @@ void test_connection_attach() {
         CHECK(attached.error.find("num_slots") != std::string::npos);
     }
 
+    // The limit of the protocol holds also for a segment that has the room.
+    Receiver most(MAX_SLOTS);
+    CHECK(most.connected());
+    Receiver more(MAX_SLOTS + 1);
+    attached = more.attach();
+    CHECK(attached.state == Attached::State::Waiting);
+    CHECK(attached.error.find("invalid num_slots") != std::string::npos);
+
     // The first sender still writes its header: nothing to report.
     Receiver fresh;
     std::memset(fresh.segment.data() + VERSION_OFFSET, 0, VERSION_SIZE);

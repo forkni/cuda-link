@@ -6,13 +6,10 @@ namespace cudalink::core {
 
 namespace {
 
-// The offsets of SHMLayout are uint32_t: a large slot count would wrap them, and a check of
-// total_size() after that proves nothing. Real senders use 2 to 4 slots.
-constexpr uint32_t kMaxReasonableSlots = 64;
-
-// Empty when a segment of 'mapped_size' bytes can have this many slots, else the reason.
+// Empty when a segment of 'mapped_size' bytes can have this many slots, else the reason. The
+// limit comes first: the offsets of SHMLayout are uint32_t, and a large count would wrap them.
 std::string slot_count_error(uint32_t num_slots, size_t mapped_size) {
-    if (num_slots == 0 || num_slots > kMaxReasonableSlots) {
+    if (num_slots == 0 || num_slots > MAX_SLOTS) {
         return "invalid num_slots on wire (" + std::to_string(num_slots) + ")";
     }
     if (SHMLayout(num_slots).total_size() > mapped_size) {

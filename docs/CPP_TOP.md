@@ -908,7 +908,7 @@ These steps still block TD's main thread:
   refuse a name to a sender, or offer a name in a menu. The readers check each field.
 - cuda-link does not authenticate the sender. Use it on a machine whose processes you trust.
 - The In TOP reads the segment as untrusted input. It refuses a wrong magic, a `num_slots` of
-  0 or more than 64, a layout larger than the mapped size, and metadata with a zero size or a
+  0 or more than 10, a layout larger than the mapped size, and metadata with a zero size or a
   `data_size` that does not agree with the width, height and format. It shows the reason in
   `last_error`.
 
