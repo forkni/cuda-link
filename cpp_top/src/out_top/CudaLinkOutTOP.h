@@ -86,6 +86,12 @@ private:
     bool reallocate(uint32_t width, uint32_t height, const cudalink::out_top::WireFormat& fmt, int numSlots,
                     const char* name);
 
+    // Creates the named segment, or opens the one that an earlier session left, into 'segment',
+    // and asks myAdmission again. Returns false (myError set) when it cannot, or when another
+    // sender has the name now.
+    bool openSegment(const char* name, const cudalink::core::SHMLayout& layout,
+                     cudalink::common::ShmViewGuard& segment);
+
     // Shows the answer of myAdmission: the error or the warning, and the status. True when this
     // TOP may start.
     bool admitted(const cudalink::core::Admission& answer);
