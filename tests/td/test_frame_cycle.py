@@ -435,8 +435,8 @@ def test_receiver_without_an_import_buffer_frees_the_rings_only(receiver: _Rig) 
     assert receiver.frame_start() == ["resync", "free rings"]
 
 
-@pytest.mark.parametrize("error", [AttributeError, RuntimeError])
-@pytest.mark.parametrize("par", ["resolutionw", "format"])
+@pytest.mark.parametrize("error", [AttributeError, RuntimeError], ids=["attribute_error", "runtime_error"])
+@pytest.mark.parametrize("par", ["resolutionw", "format"], ids=["resolution", "format"])
 def test_receiver_that_cannot_set_a_par_logs_it_and_imports(
     receiver: _Rig, capsys: pytest.CaptureFixture[str], par: str, error: type[Exception]
 ) -> None:
