@@ -221,6 +221,7 @@ def test_make_engine_receiver_mode_passes_receiver_config() -> None:
     ext._config = TDSenderConfig()
     ext._receiver_config = TDReceiverConfig(report_every=7)
     ext._mode = "Receiver"
+    ext._cuda = None
     ext._device = 0
     ext._runtime_state = TDRuntimeState(shm_name="test", num_slots=3, verbose=False)
     ext._log = lambda msg, force=False: None
