@@ -10,162 +10,26 @@ Where the two receivers answer in different ways, the test has one expected valu
 
 from __future__ import annotations
 
-import contextlib
 import os
-import uuid
 from collections.abc import Iterator
 from ctypes import c_void_p
 from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 from fakes import FakeProcesses, FakeTDHost, FakeTOPHandle
+from fakes.receiver_rig import FIRST_PID, SECOND_PID, FakeSender, RecordingCuda
 
 import cuda_link._doorbell as package_doorbell
 import cuda_link.importer as importer_module
-from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link._importer_port import ImportOutcome, ImportPolicy, ImportSpec
 from cuda_link.importer import Importer
-from cuda_link.shm_protocol import (
-    MAGIC_OFFSET,
-    NUM_SLOTS_OFFSET,
-    DtypeCodec,
-    Metadata,
-    SHMLayout,
-    bump_version,
-    publish_frame,
-    set_shutdown,
-    write_header,
-)
+from cuda_link.shm_protocol import MAGIC_OFFSET, NUM_SLOTS_OFFSET
 
 pytest.importorskip("numpy")
 
 IMPORTER = "importer"
 TOX = "tox"
-_FIRST = 4242
-_SECOND = 4343
 _SLOTS = 2
-
-
-# ---------------------------------------------------------------------------
-# The sender side
-# ---------------------------------------------------------------------------
-
-
-class _Sender:
-    """What a sender writes to its segment. Each step of a start can be left out."""
-
-    def __init__(self) -> None:
-        self.name = f"test_receiver_rules_{uuid.uuid4().hex[:8]}"
-        self.layout = SHMLayout(_SLOTS)
-        self.shm: SharedMemory | None = None
-
-    @property
-    def buf(self) -> memoryview:
-        return self.shm.buf
-
-    def start(
-        self,
-        pid: int = _FIRST,
-        *,
-        tag: int = 1,
-        shape: tuple[int, int, int] = (4, 8, 4),
-        dtype: str = "uint8",
-        data_size: int | None = None,
-        metadata: bool = True,
-        handles: bool = True,
-        commit: bool = True,
-    ) -> None:
-        if self.shm is None:
-            self.shm = SharedMemory(name=self.name, create=True, size=self.layout.total_size)
-        height, width, num_comps = shape
-        kind, bits, flags = DtypeCodec.encode(dtype)
-        size = height * width * num_comps * bits // 8 if data_size is None else data_size
-        if metadata:
-            Metadata(width, height, num_comps, kind, bits, flags, size).pack_into(self.buf, self.layout)
-        write_header(self.buf, _SLOTS, pid)
-        if handles:
-            self.write_handles(tag)
-        self.buf[self.layout.shutdown_offset] = 0
-        if commit:
-            self.commit()
-
-    def write_handles(self, tag: int) -> None:
-        """The memory handle of slot n is all ``tag * 16 + n``, its event handle too."""
-        for slot in range(_SLOTS):
-            offset = self.layout.mem_handle_offset(slot)
-            self.buf[offset : offset + 128] = bytes([tag * 16 + slot]) * 128
-
-    def commit(self) -> None:
-        bump_version(self.buf)
-
-    def publish(self, write_idx: int) -> None:
-        publish_frame(self.buf, self.layout, write_idx, host_timestamp=0.0)
-
-    def shut_down(self) -> None:
-        set_shutdown(self.buf, self.layout)
-
-    def close(self) -> None:
-        if self.shm is not None:
-            self.shm.close()
-            with contextlib.suppress(FileNotFoundError):
-                self.shm.unlink()
-            self.shm = None
-
-    def segment_is_gone(self) -> bool:
-        """True when no receiver holds the segment. Call it after close().
-
-        On Windows a segment lives as long as one process has it open.
-        """
-        try:
-            SharedMemory(name=self.name).close()
-        except FileNotFoundError:
-            return True
-        return False
-
-
-class _Cuda(FakeCUDAAdapter):
-    """Records opens and closes in order, and can fail one open."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls: list[tuple[str, int]] = []  # ("open", first handle byte) / ("close", pointer)
-        self.open_events = 0
-        self.fail_mem_open_at: int | None = None  # 1 = the next open
-        self.fail_event_open_at: int | None = None
-        self.error: type[Exception] = RuntimeError
-
-    def create_stream_with_priority(self, flags: int = 0x01, priority: int | None = None) -> c_void_p:
-        return c_void_p(0x5000)
-
-    def ipc_open_mem_handle(self, handle: object, flags: int = 1) -> c_void_p:
-        if self.fail_mem_open_at is not None:
-            self.fail_mem_open_at -= 1
-            if self.fail_mem_open_at == 0:
-                self.fail_mem_open_at = None
-                raise self.error("injected memory open failure")
-        self.calls.append(("open", bytes(handle)[0]))
-        return super().ipc_open_mem_handle(handle, flags=flags)
-
-    def ipc_close_mem_handle(self, dev_ptr: c_void_p) -> None:
-        self.calls.append(("close", 0))
-        super().ipc_close_mem_handle(dev_ptr)
-
-    def ipc_open_event_handle(self, handle: object) -> object:
-        if self.fail_event_open_at is not None:
-            self.fail_event_open_at -= 1
-            if self.fail_event_open_at == 0:
-                self.fail_event_open_at = None
-                raise self.error("injected event open failure")
-        self.open_events += 1
-        return super().ipc_open_event_handle(handle)
-
-    def destroy_event(self, event: object) -> None:
-        self.open_events -= 1
-        super().destroy_event(event)
-
-    @property
-    def open_slots(self) -> int:
-        return len(self.opened_mem_handles)
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +40,7 @@ class _Cuda(FakeCUDAAdapter):
 class _ImporterReceiver:
     kind = IMPORTER
 
-    def __init__(self, name: str, cuda: _Cuda) -> None:
+    def __init__(self, name: str, cuda: RecordingCuda) -> None:
         self._importer = Importer.open(
             ImportSpec(shm_name=name, device=0),
             policy=ImportPolicy(
@@ -207,7 +71,7 @@ class _ImporterReceiver:
 class _ToxReceiver:
     kind = TOX
 
-    def __init__(self, name: str, cuda: _Cuda) -> None:
+    def __init__(self, name: str, cuda: RecordingCuda) -> None:
         from TDConfig import TDReceiverConfig
         from TDReceiver import TDReceiverEngine
 
@@ -252,8 +116,8 @@ class _Rig:
     def __init__(self, kind: str, processes: FakeProcesses) -> None:
         self.kind = kind
         self.processes = processes
-        self.sender = _Sender()
-        self.cuda = _Cuda()
+        self.sender = FakeSender()
+        self.cuda = RecordingCuda()
         self.receiver: _ImporterReceiver | _ToxReceiver | None = None
 
     def open(self) -> _ImporterReceiver | _ToxReceiver:
@@ -317,7 +181,7 @@ def test_connect_opens_every_slot_and_follows_the_format(rig: _Rig) -> None:
     assert receiver.shape == (4, 8, 4)
     assert rig.cuda.calls == [("open", 0x10), ("open", 0x11)]
     assert rig.cuda.open_events == _SLOTS
-    assert rig.processes.watched == [_FIRST]
+    assert rig.processes.watched == [FIRST_PID]
 
 
 def test_a_receiver_that_starts_first_waits_for_the_sender(rig: _Rig) -> None:
@@ -348,7 +212,7 @@ def _shutdown_flag(rig: _Rig) -> None:
 
 
 def _dead_sender(rig: _Rig) -> None:
-    rig.processes.dead.add(_FIRST)
+    rig.processes.dead.add(FIRST_PID)
 
 
 @pytest.mark.parametrize("spoil", [_foreign_magic, _no_slots, _too_many_slots, _shutdown_flag, _dead_sender])
@@ -530,17 +394,17 @@ def test_a_shutdown_releases_everything_and_the_next_sender_is_found(rig: _Rig) 
     assert receiver.connected is False
     assert (rig.cuda.open_slots, rig.cuda.open_events, rig.processes.watched) == (0, 0, [])
 
-    rig.sender.start(_SECOND, tag=2)
+    rig.sender.start(SECOND_PID, tag=2)
     rig.sender.publish(7)  # the same write_idx as the last frame of the first sender
     receiver.connect_now()
     assert receiver.poll() is True
-    assert rig.processes.watched == [_SECOND]
+    assert rig.processes.watched == [SECOND_PID]
 
 
 def test_a_crash_ends_the_connection(rig: _Rig) -> None:
     rig.sender.start()
     receiver = rig.open()
-    rig.processes.dead.add(_FIRST)
+    rig.processes.dead.add(FIRST_PID)
 
     assert receiver.poll() is False
     rig.assert_nothing_open()
@@ -550,15 +414,15 @@ def test_a_crash_ends_the_connection(rig: _Rig) -> None:
 def test_what_a_sender_writes_just_before_its_exit_is_read(rig: _Rig, before_the_exit: str) -> None:
     rig.sender.start()
     receiver = rig.open()
-    rig.processes.dead.add(_FIRST)
+    rig.processes.dead.add(FIRST_PID)
     if before_the_exit == "frame":
         rig.processes.at_exit = lambda: rig.sender.publish(1)
         assert receiver.poll() is True
     else:
-        rig.processes.at_exit = lambda: rig.sender.start(_SECOND, tag=2)
+        rig.processes.at_exit = lambda: rig.sender.start(SECOND_PID, tag=2)
         assert receiver.poll() is False
         assert receiver.connected is True
-        assert rig.processes.watched == [_SECOND]
+        assert rig.processes.watched == [SECOND_PID]
 
 
 def test_the_wait_after_failed_connects_grows(rig: _Rig) -> None:
@@ -599,13 +463,13 @@ def test_a_restart_opens_the_new_ring_and_its_first_frame_is_new(rig: _Rig) -> N
     rig.sender.publish(1)
     assert receiver.poll() is True
 
-    rig.sender.start(_SECOND, tag=2, shape=(8, 16, 4), dtype="float32")
+    rig.sender.start(SECOND_PID, tag=2, shape=(8, 16, 4), dtype="float32")
     rig.sender.publish(1)
     assert receiver.poll() is False  # this call reopens
     assert receiver.connected is True
     assert receiver.shape == (8, 16, 4)
     assert (rig.cuda.open_slots, rig.cuda.open_events) == (_SLOTS, _SLOTS)
-    assert rig.processes.watched == [_SECOND]
+    assert rig.processes.watched == [SECOND_PID]
     assert receiver.poll() is True
 
 
@@ -614,7 +478,7 @@ def test_a_restart_closes_the_old_ring_before_it_opens_the_new_one(rig: _Rig) ->
     receiver = rig.open()
     rig.cuda.calls.clear()
 
-    rig.sender.start(_SECOND, tag=2)
+    rig.sender.start(SECOND_PID, tag=2)
     receiver.poll()
 
     assert rig.cuda.calls == [("close", 0)] * _SLOTS + [("open", 0x20), ("open", 0x21)]
@@ -625,7 +489,7 @@ def test_a_restart_that_does_not_open_leaves_nothing_open(rig: _Rig, which: str)
     rig.sender.start()
     receiver = rig.open()
 
-    rig.sender.start(_SECOND, tag=2)
+    rig.sender.start(SECOND_PID, tag=2)
     setattr(rig.cuda, which, 2)
     assert receiver.poll() is False
     assert receiver.connected is False
@@ -642,8 +506,8 @@ def test_a_restarted_sender_that_died_too_is_not_opened(rig: _Rig) -> None:
     receiver = rig.open()
     rig.cuda.calls.clear()
 
-    rig.sender.start(_SECOND, tag=2)
-    rig.processes.dead.update({_FIRST, _SECOND})
+    rig.sender.start(SECOND_PID, tag=2)
+    rig.processes.dead.update({FIRST_PID, SECOND_PID})
     receiver.poll()
 
     assert ("open", 0x20) not in rig.cuda.calls
@@ -671,14 +535,14 @@ def test_close_releases_everything_and_can_be_called_again(rig: _Rig) -> None:
 def test_the_sender_is_watched_during_the_whole_connect(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     """An open watch keeps the process id of the sender from another process."""
     seen: list[list[int]] = []
-    real = _Cuda.ipc_open_mem_handle
+    real = RecordingCuda.ipc_open_mem_handle
 
-    def spy(self: _Cuda, handle: object, flags: int = 1) -> c_void_p:
+    def spy(self: RecordingCuda, handle: object, flags: int = 1) -> c_void_p:
         seen.append(list(rig.processes.watched))
         return real(self, handle, flags)
 
-    monkeypatch.setattr(_Cuda, "ipc_open_mem_handle", spy)
+    monkeypatch.setattr(RecordingCuda, "ipc_open_mem_handle", spy)
     rig.sender.start()
     rig.open()
 
-    assert seen == [[_FIRST]] * _SLOTS
+    assert seen == [[FIRST_PID]] * _SLOTS
