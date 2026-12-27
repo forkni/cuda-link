@@ -15,6 +15,7 @@ import os
 import sys
 import uuid
 from collections.abc import Iterator
+from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 from fakes.name_holders import claim_of, ended_process, running_process, segment_of, segment_without_access
@@ -25,6 +26,7 @@ from cuda_link import sender_directory as sd
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link.cuda_runtime_types import SenderConflictError
 from cuda_link.exporter import Exporter, sender_conflict
+from cuda_link.shm_protocol import MAGIC_OFFSET, SHMLayout, read_sender_pid, set_shutdown
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 
@@ -54,16 +56,19 @@ def ended_pid() -> Iterator[int]:
 
 
 @contextlib.contextmanager
-def _holders(name: str, segment: str | None, claim: str | None, running_pid: int, ended_pid: int) -> Iterator[None]:
+def _holders(
+    name: str, segment: str | None, claim: str | None, running_pid: int, ended_pid: int
+) -> Iterator[SharedMemory | None]:
+    shm = None
     with contextlib.ExitStack() as stack:
         if segment is not None:
             pid = {"crashed": ended_pid, "own": os.getpid()}.get(segment, running_pid)
-            stack.enter_context(segment_of(name, pid, closed=segment == "closed"))
+            shm = stack.enter_context(segment_of(name, pid, closed=segment == "closed"))
         if claim == "out-top":
             stack.enter_context(claim_of(name, os.getpid(), kind=SenderKind.CPP))
         elif claim is not None:
             stack.enter_context(claim_of(name, running_pid, age_ms=sd.CLAIM_FRESH_MS if claim == "old" else 0))
-        yield
+        yield shm
 
 
 @pytest.mark.parametrize(
@@ -95,15 +100,20 @@ def test_who_keeps_a_sender_off_a_name(
     }[held_by]
     cuda = FakeCUDAAdapter(device=0)
 
-    with _holders(name, segment, claim, running_pid, ended_pid):
+    with _holders(name, segment, claim, running_pid, ended_pid) as shm:
+        before = shm and bytes(shm.buf)
         assert sender_conflict(name) == refusal
+        assert shm is None or bytes(shm.buf) == before
         if refusal is None:
-            _open(name).close()
+            exporter = _open(name, cuda)
+            assert shm is None or read_sender_pid(shm.buf) == os.getpid()
+            exporter.close()
         else:
             with pytest.raises(SenderConflictError) as refused:
                 _open(name, cuda)
             assert str(refused.value) == refusal
             assert cuda.allocations == {}
+            assert shm is None or bytes(shm.buf) == before
 
     _open(name).close()  # the holder is gone, and the refused open() kept nothing
 
@@ -120,6 +130,44 @@ def test_a_segment_that_may_not_be_opened() -> None:
         assert cuda.allocations == {}
 
     _open(name).close()
+
+
+# ---------------------------------------------------------------------------
+# The segment check on a buffer
+# ---------------------------------------------------------------------------
+
+OWN, OTHER = 1000, 2000
+
+
+@pytest.mark.parametrize(
+    ("state", "running", "asked", "holder"),
+    [
+        ("publishes", True, [OTHER], OTHER),
+        ("publishes", False, [OTHER], None),
+        ("closed", True, [], None),
+        ("own", True, [], None),
+        ("no-pid", True, [], None),
+        ("other-protocol", True, [], None),
+        ("unreadable", True, [], None),
+    ],
+    ids=["publishes", "crashed", "closed", "own", "no-pid", "other-protocol", "unreadable"],
+)
+def test_who_publishes_on_a_segment(state: str, running: bool, asked: list[int], holder: int | None) -> None:
+    layout = SHMLayout(2)
+    buf = memoryview(layout.build_buffer(sender_pid={"own": OWN, "no-pid": 0}.get(state, OTHER)))
+    if state == "closed":
+        set_shutdown(buf, layout)
+    elif state == "other-protocol":
+        buf[MAGIC_OFFSET] ^= 0xFF
+    elif state == "unreadable":
+        buf.release()
+    questions: list[int] = []
+    judge = sd._Judge(
+        own_pid=OWN, now_ms=0, is_running=lambda pid: questions.append(pid) or running, is_live=lambda name, pid: False
+    )
+
+    assert sd._segment_holder(buf, judge) == holder
+    assert questions == asked
 
 
 # ---------------------------------------------------------------------------

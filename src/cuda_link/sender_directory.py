@@ -1,21 +1,27 @@
 # SPDX-FileCopyrightText: 2026 Alexander Korneev
 # SPDX-License-Identifier: MIT
 """
-Sender directory — the list of the live senders of this Windows session (ADR-0019).
+Sender directory: who holds a segment name, and the list of the live senders (ADR-0019).
 
 Public surface:
   list_senders() -> list[SenderInfo]      the names a receiver can connect to now
 
 For senders (Exporter uses these; an application does not need them):
-  claim(name, kind) -> Claim              take the name before the first GPU allocation
+  take_name(name, kind) -> Claim          take the name before the first GPU allocation, or raise
   claim.release()                         give it back
-  name_holder(name, kind) -> int | None   who holds the name, without taking it
+  name_conflict(name, kind) -> str | None why take_name() would refuse now; takes nothing
 
-The senders keep the list themselves in a named mapping, guarded by a named mutex. The mapping
+A name has at most one live sender. Three checks decide together who holds it:
+  1. the claims of this process (two sender COMPs in one TouchDesigner have one process id);
+  2. the segment: its header names a process that still runs, with the shutdown flag clear;
+  3. the directory: a claim on a segment that does not exist yet, and a C++ Out TOP of this process.
+
+The senders keep the directory themselves in a named mapping, guarded by a named mutex. The mapping
 lives while a process holds it, so a claim keeps its handle open. The segment of a sender decides
 if that sender is live; the directory adds the names, and the time before the segment exists.
 
-Windows only. Elsewhere list_senders() returns [] and claim() returns a claim that is not listed.
+The directory is on Windows only. Elsewhere list_senders() returns [], a claim is not listed, and
+the first two checks decide.
 
 The layout is also in cpp_top/src/core/sender_directory.h. tests/fixtures of the C++ TOPs hold
 the two together (scripts/gen_golden_shm.py, sender_directory.bin).
@@ -28,12 +34,14 @@ import ctypes
 import logging
 import os
 import struct
+import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from enum import IntEnum
 from multiprocessing.shared_memory import SharedMemory
 
 from ._doorbell import ProcessWatch
+from .cuda_runtime_types import SenderConflictError
 from .shm_protocol import DtypeCodec, Metadata, SHMLayout, read_num_slots, running_sender_pid
 
 logger = logging.getLogger(__name__)
@@ -133,7 +141,7 @@ class SenderInfo:
 
 
 class NameHeldError(Exception):
-    """claim(): another sender holds the name."""
+    """Another sender has the name in the directory."""
 
     def __init__(self, pid: int) -> None:
         super().__init__(f"process {pid} holds the name")
@@ -220,7 +228,7 @@ def _same_side(a: SenderKind, b: SenderKind) -> bool:
 
 @dataclass(frozen=True)
 class _Judge:
-    """What the claim rule asks about a record, so that the rule itself is pure."""
+    """What the rules ask about a holder, so that the rules themselves are pure."""
 
     own_pid: int
     now_ms: int
@@ -234,6 +242,19 @@ class _Judge:
         # abs(): _take() can write a claim that is a few ms ahead of the clock.
         fresh = abs(self.now_ms - record.claimed_at) < CLAIM_FRESH_MS
         return fresh or self.is_live(record.name, record.pid)
+
+
+def _segment_holder(segment: memoryview, judge: _Judge) -> int | None:
+    """The pid of the sender of another process that publishes on *segment*; None when it is free.
+
+    A sender that closed set the shutdown flag; one that crashed left a pid that no longer runs.
+    A segment that names this process does not say which sender: the other two checks do.
+    """
+    try:
+        pid = running_sender_pid(segment)
+    except (OSError, BufferError, IndexError, ValueError):
+        return None  # an unreadable header names no sender
+    return pid if pid not in (0, judge.own_pid) and judge.is_running(pid) else None
 
 
 def _holder(buf: memoryview, name: str, kind: SenderKind, judge: _Judge) -> int | None:
@@ -357,7 +378,7 @@ def _is_live(name: str, pid: int) -> bool:
 
 
 def _judge() -> _Judge:
-    return _Judge(os.getpid(), _k32.GetTickCount64(), _is_running, _is_live)
+    return _Judge(os.getpid(), _k32.GetTickCount64() if _k32 else 0, _is_running, _is_live)
 
 
 def _program() -> str:
@@ -373,15 +394,46 @@ def _program() -> str:
 
 
 class Claim:
-    """The record of one sender. Without a place in the directory (listed is False) it does nothing."""
+    """What one sender holds on its name: a record in this process, and one in the directory.
+
+    Without a place in the directory (listed is False) only the record of this process and the
+    segment protect the name.
+    """
 
     def __init__(self) -> None:
         self._directory: _Directory | None = None
         self._record: tuple[int, int, str] | None = None  # index, claimed_at, name
+        self._name: str | None = None  # the key in _OPEN_EXPORTERS
 
     @property
     def listed(self) -> bool:
         return self._record is not None
+
+    def _hold(self, name: str) -> bool:
+        """Record the name in this process, in one step. False when another claim has it."""
+        if _OPEN_EXPORTERS.setdefault(name, self) is not self:
+            return False
+        self._name = name
+        return True
+
+    def _list(self, name: str, kind: SenderKind) -> None:
+        """Record the name in the directory, for the other processes.
+
+        Raises NameHeldError when another sender publishes on the name, or claimed it a moment ago.
+        When the directory cannot be used (not Windows, busy, full, a name over 127 bytes) the
+        claim stays unlisted and the sender starts.
+        """
+        if _k32 is None:
+            return
+        directory = _Directory(create=True)
+        try:
+            if directory.buf is not None:
+                self._take(directory, name, kind)
+        finally:
+            if not self.listed:
+                directory.close()
+        if not self.listed:
+            logger.debug("Sender %r is not in the sender directory", name)
 
     def _take(self, directory: _Directory, name: str, kind: SenderKind) -> None:
         try:
@@ -411,7 +463,10 @@ class Claim:
             self._record = (index, claimed_at, name)
 
     def release(self) -> None:
-        """Remove the record. Safe to call more than once. Never raises."""
+        """Give the name back. Safe to call more than once. Never raises."""
+        held, self._name = self._name, None
+        if held is not None and _OPEN_EXPORTERS.get(held) is self:
+            del _OPEN_EXPORTERS[held]
         directory, self._directory = self._directory, None
         record, self._record = self._record, None
         if directory is None or record is None:
@@ -427,35 +482,80 @@ class Claim:
         directory.close()
 
 
-def claim(name: str, kind: SenderKind = SenderKind.PYTHON) -> Claim:
-    """Take *name* in the directory, before the sender allocates or writes anything.
+# The claim of each open Exporter of this process, by name. Weak: an Exporter that was dropped
+# without close() does not block its name.
+_OPEN_EXPORTERS: weakref.WeakValueDictionary[str, Claim] = weakref.WeakValueDictionary()
+
+
+def _held_in_this_process(name: str) -> str:
+    return f"SharedMemory {name!r} already has a sender in this process; close it or use a different shm_name"
+
+
+def _held_by(name: str, pid: int) -> str:
+    """The refusal for a name that process *pid* holds; this process for a C++ Out TOP in it."""
+    if pid == os.getpid():
+        return _held_in_this_process(name)
+    return (
+        f"SharedMemory {name!r} already has a running sender (process {pid}); "
+        "close that sender or use a different shm_name"
+    )
+
+
+def _conflict_before_the_directory(name: str) -> str | None:
+    """The first two checks: the claims of this process, then the segment."""
+    if _OPEN_EXPORTERS.get(name) is not None:
+        return _held_in_this_process(name)
+    try:
+        segment = SharedMemory(name=name)
+    except FileNotFoundError:
+        return None
+    try:
+        holder = _segment_holder(segment.buf, _judge())
+    finally:
+        segment.close()
+    return None if holder is None else _held_by(name, holder)
+
+
+def name_conflict(name: str, kind: SenderKind = SenderKind.PYTHON) -> str | None:
+    """Why take_name() would refuse *name* now, with the same text; None when the name is free.
+
+    Takes nothing and never waits, so a refused sender can ask on each cook. The caller must not
+    hold the name itself.
+    """
+    conflict = _conflict_before_the_directory(name)
+    if conflict is not None:
+        return conflict
+    holder = name_holder(name, kind)
+    return None if holder is None else _held_by(name, holder)
+
+
+def take_name(name: str, kind: SenderKind = SenderKind.PYTHON) -> Claim:
+    """Take *name* for a sender, before it allocates or writes anything.
 
     Raises:
-        NameHeldError: another sender publishes on the name, or claimed it a moment ago.
-
-    When the directory cannot be used (not Windows, busy, full, a name over 127 bytes) the claim
-    is not listed: the sender starts, and only the check of the segment protects the name.
+        SenderConflictError: a live sender holds the name. Nothing is taken then.
     """
+    conflict = _conflict_before_the_directory(name)
+    if conflict is not None:
+        raise SenderConflictError(conflict)
     taken = Claim()
-    if _k32 is None:
-        return taken
-    directory = _Directory(create=True)
+    # A thread of this process can have taken the name since the check.
+    if not taken._hold(name):
+        raise SenderConflictError(_held_in_this_process(name))
     try:
-        if directory.buf is not None:
-            taken._take(directory, name, kind)
-    finally:
-        if not taken.listed:
-            directory.close()
-    if not taken.listed:
-        logger.debug("Sender %r is not in the sender directory", name)
+        taken._list(name, kind)
+    except NameHeldError as e:
+        taken.release()
+        raise SenderConflictError(_held_by(name, e.pid)) from None
     return taken
 
 
 def name_holder(name: str, kind: SenderKind = SenderKind.PYTHON) -> int | None:
-    """The process whose record keeps a sender of *kind* off *name*; None when there is none.
+    """The process whose record in the directory keeps a sender of *kind* off *name*; None when
+    there is none. The third check of name_conflict().
 
     Never waits: a refused sender asks on each cook. None also when the directory is busy, so
-    claim() still decides.
+    take_name() still decides.
     """
     if _k32 is None:
         return None
@@ -504,7 +604,7 @@ def list_senders() -> list[SenderInfo]:
 
     A sender is in the list only while its own segment confirms it, so a sender that crashed is
     gone at the next call. Not listed: a sender older than cuda-link 2.5.0, and one that found no
-    place in the directory (see claim()).
+    place in the directory (see Claim).
     """
     if _k32 is None:
         return []
