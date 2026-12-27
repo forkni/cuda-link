@@ -2,7 +2,7 @@
 
 TDReceiverEngine.wait_for_new_frame() runs from onFrameStart after has_new_frame()
 returned False. It waits on the sender's doorbell in 1 ms slices and polls write_idx after
-each slice (same rules as the C++ In TOP's waitForFreshFrame()).
+each slice (same rules as the C++ In TOP).
 
 The Doorbell module of TDReceiver is a fake here, so no Win32 event and no real CUDA is needed.
 """

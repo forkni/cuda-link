@@ -85,8 +85,8 @@ _CONNECT_FAULT_TEXTS = {
 _QUIET_FAULTS = (ConnectFault.NO_SEGMENT, ConnectFault.SENDER_ENDED)
 
 # Framewaitms: on a frame start with no new frame, wait this long for the sender's doorbell
-# before the frame is a repeat. Same rules as the C++ In TOP (cpp_top/src/core/frame_wait.h,
-# CudaLinkInTOP::waitForFreshFrame): default 3 ms, range 0-8, 0 turns the wait off.
+# before the frame is a repeat. Same rules as the C++ In TOP (cpp_top/src/core/frame_wait.h):
+# default 3 ms, range 0-8, 0 turns the wait off.
 FRAME_WAIT_DEFAULT_MS = 3
 FRAME_WAIT_MAX_MS = 8
 # The doorbell is an auto-reset event that wakes ONE waiter, so a second consumer of the
@@ -497,8 +497,8 @@ class TDReceiverEngine:
         """Put the next frame of the sender on ImportBuffer (Script TOP).
 
         Can be called from:
-        - Inside ImportBuffer's onCook callback (TD 2023+ compatibility)
-        - Execute DAT onFrameStart with modoutsidecook enabled (TD 2025+)
+        - Inside the cook of ImportBuffer (TD 2023+ compatibility)
+        - A frame start, with modoutsidecook enabled (TD 2025+)
 
         Args:
             handle: TOPHandle wrapping the ImportBuffer Script TOP (wrapped by facade)
@@ -630,8 +630,8 @@ class TDReceiverEngine:
     def update_receiver_resolution(self, handle: object) -> bool:
         """Update ImportBuffer resolution from outside the cook cycle.
 
-        Safe to call from Execute DAT when modoutsidecook is enabled on the Script TOP (TD 2025+).
-        When modoutsidecook is NOT available, this is a no-op (resolution handled in onCook).
+        For a frame start, with modoutsidecook enabled on the Script TOP (TD 2025+). Without it, the
+        cook of ImportBuffer takes the update first (consume_pending_resolution), and this does nothing.
 
         Args:
             handle: TOPHandle wrapping the ImportBuffer Script TOP (wrapped by facade)
@@ -657,7 +657,7 @@ class TDReceiverEngine:
     def update_receiver_format(self, handle: object) -> bool:
         """Update ImportBuffer pixel format from outside the cook cycle.
 
-        Safe to call from Execute DAT (alongside update_receiver_resolution).
+        For a frame start, beside update_receiver_resolution().
         Sets par.format on the Script TOP so copyCUDAMemory allocates an output
         texture of the correct pixel depth — preventing partial writes when dtype
         changes (e.g. float32→uint16 would only fill half a float32-sized texture).
