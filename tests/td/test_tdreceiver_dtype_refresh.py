@@ -208,6 +208,7 @@ def test_a_float16_frame_without_buffers_is_logged_and_dropped(rig: ToxRig, monk
         (1, 16, 2, "rg16fixed"),
         (2, 32, 2, "rg32float"),
     ],
+    ids=lambda value: str(value),
 )
 def test_to_td_pixel_format(format_kind: int, bits: int, num_comps: int, expected: str) -> None:
     """td_format_string must produce the correct par.format string for every dtype/channel combo."""

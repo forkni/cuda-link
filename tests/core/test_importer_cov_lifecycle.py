@@ -381,7 +381,7 @@ def _make_unconnected_importer(shm_name: str) -> Importer:
     return Importer(spec, policy, FakeCUDAAdapter())
 
 
-@pytest.mark.parametrize("end", ["close", "shutdown", "crash", "restart"])
+@pytest.mark.parametrize("end", ["close", "shutdown", "crash", "restart"], ids=str)
 def test_a_copy_in_flight_ends_before_the_handles_close(
     monkeypatch: pytest.MonkeyPatch, processes: FakeProcesses, end: str
 ) -> None:

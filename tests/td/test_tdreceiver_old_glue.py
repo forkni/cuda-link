@@ -77,11 +77,16 @@ print("STEPS " + json.dumps(steps))
 """
 
 
-@pytest.mark.parametrize("snapshot", SNAPSHOTS, ids=[s.name for s in SNAPSHOTS])
+def _stamp(snapshot: Path) -> str:
+    return snapshot.name.removeprefix("glue_v")
+
+
+# The releases at or above the glue floor. The differential test checks that older ones are refused.
+_SUPPORTED = [s for s in SNAPSHOTS if _version_key(_stamp(s)) >= _version_key(_package_floor())]
+
+
+@pytest.mark.parametrize("snapshot", _SUPPORTED, ids=[s.name for s in _SUPPORTED])
 def test_the_frozen_receiver_receives_with_the_current_package(snapshot: Path) -> None:
-    stamp = snapshot.name.removeprefix("glue_v")
-    if _version_key(stamp) < _version_key(_package_floor()):
-        pytest.skip(f"glue {stamp} is below the glue floor")
     proc = subprocess.run(  # noqa: S603
         [
             sys.executable,
@@ -94,7 +99,7 @@ def test_the_frozen_receiver_receives_with_the_current_package(snapshot: Path) -
             str(REPO_ROOT / "src"),
             str(REPO_ROOT / "td_exporter" / "CUDALinkBootstrap.py"),
             str(REPO_ROOT / "td_exporter" / "_td_fakes.py"),
-            stamp,
+            _stamp(snapshot),
             f"test_old_glue_{uuid.uuid4().hex[:8]}",
         ],
         capture_output=True,

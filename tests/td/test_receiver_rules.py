@@ -214,7 +214,11 @@ def _dead_sender(rig: _Rig) -> None:
     rig.processes.dead.add(FIRST_PID)
 
 
-@pytest.mark.parametrize("spoil", [_foreign_magic, _no_slots, _too_many_slots, _shutdown_flag, _dead_sender])
+@pytest.mark.parametrize(
+    "spoil",
+    [_foreign_magic, _no_slots, _too_many_slots, _shutdown_flag, _dead_sender],
+    ids=["foreign magic", "no slots", "too many slots", "shutdown flag", "dead sender"],
+)
 def test_a_segment_that_cannot_be_used_is_refused_before_any_handle(rig: _Rig, spoil: object) -> None:
     rig.sender.start()
     spoil(rig)
@@ -233,8 +237,8 @@ def test_a_sender_in_this_process_is_refused(rig: _Rig) -> None:
     rig.assert_nothing_open()
 
 
-@pytest.mark.parametrize("which", ["fail_mem_open_at", "fail_event_open_at"])
-@pytest.mark.parametrize("slot", [1, 2])
+@pytest.mark.parametrize("which", ["fail_mem_open_at", "fail_event_open_at"], ids=["memory", "event"])
+@pytest.mark.parametrize("slot", [1, 2], ids=["first slot", "second slot"])
 def test_a_slot_that_does_not_open_rolls_the_connect_back(rig: _Rig, which: str, slot: int) -> None:
     rig.sender.start()
     setattr(rig.cuda, which, slot)
@@ -409,7 +413,7 @@ def test_a_crash_ends_the_connection(rig: _Rig) -> None:
     rig.assert_nothing_open()
 
 
-@pytest.mark.parametrize("before_the_exit", ["frame", "restart"])
+@pytest.mark.parametrize("before_the_exit", ["frame", "restart"], ids=str)
 def test_what_a_sender_writes_just_before_its_exit_is_read(rig: _Rig, before_the_exit: str) -> None:
     rig.sender.start()
     receiver = rig.open()
@@ -483,7 +487,7 @@ def test_a_restart_closes_the_old_ring_before_it_opens_the_new_one(rig: _Rig) ->
     assert rig.cuda.calls == [("close", 0)] * _SLOTS + [("open", 0x20), ("open", 0x21)]
 
 
-@pytest.mark.parametrize("which", ["fail_mem_open_at", "fail_event_open_at"])
+@pytest.mark.parametrize("which", ["fail_mem_open_at", "fail_event_open_at"], ids=["memory", "event"])
 def test_a_restart_that_does_not_open_leaves_nothing_open(rig: _Rig, which: str) -> None:
     rig.sender.start()
     receiver = rig.open()

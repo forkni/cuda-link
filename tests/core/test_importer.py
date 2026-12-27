@@ -145,7 +145,7 @@ def test_close_clears_initialized_flag() -> None:
     assert not imp._initialized
 
 
-@pytest.mark.parametrize("end", ["close", "shutdown"])
+@pytest.mark.parametrize("end", ["close", "shutdown"], ids=str)
 def test_the_end_of_a_connection_drops_the_buffers(end: str) -> None:
     imp = _make_connected_importer()
     assert imp._conn is not None
