@@ -46,7 +46,7 @@ constexpr static char FramewaitLabel[] = "Frame Wait (ms)";
 
 // Framewaitms bounds: 0 disables the doorbell wait entirely (the classic
 // return-a-repeat-frame path is untouched); 3 ms is the default (2026-11-17 sweep, see
-// CudaLinkInTOP::waitForFreshFrame()); 8 ms is roughly half a 60 fps frame, a hard
+// CudaLinkInTOP::waitDoorbell()); 8 ms is roughly half a 60 fps frame, a hard
 // ceiling on how long a NoFrame cook may block TD's cook thread waiting for the producer's
 // publish doorbell. Values are clamped at both the UI and eval level.
 constexpr static int kFramewaitMin = 0;

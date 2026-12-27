@@ -46,6 +46,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 add_library(cudalink_topcore STATIC
     src/core/ring_reader.cpp
     src/core/ring_writer.cpp
+    src/core/sender_connection.cpp
 )
 target_include_directories(cudalink_topcore PUBLIC src/core)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

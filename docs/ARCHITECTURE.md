@@ -981,8 +981,8 @@ eliminating the per-call `__dict__` allocation on the consumer hot path.
 
 ### Receiver Idle-Cook Skip (P11, v1.10.2)
 
-`TDReceiverEngine.has_new_frame()` reads the SHM `write_idx`, `version`, and `shutdown` fields
-before `import_buffer.cook(force=True)`.  When the producer has not written a new frame, the
+In `CUDAIPCExtension.on_frame_start()`, `TDReceiverEngine.has_new_frame()` reads the SHM
+`write_idx`, `version`, and `shutdown` fields before `import_buffer.cook(force=True)`.  When the producer has not written a new frame, the
 cook is skipped entirely — saving one Script-TOP cook and all its Python overhead per idle TD
 frame.  Effect is zero when producer ≥ TD frame rate; significant for slow producers (e.g. 30 FPS
 AI inference into a 60 FPS TD project).

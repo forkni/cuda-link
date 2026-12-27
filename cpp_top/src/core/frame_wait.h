@@ -1,5 +1,5 @@
 // frame_wait.h -- timeout math and the publish-cadence guard for the In TOP's Framewaitms
-// doorbell wait. Pure, so topcore_tests covers it; CudaLinkInTOP is the only caller. The
+// doorbell wait. Pure, so topcore_tests covers it; SenderConnection is the only caller. The
 // .tox Receiver has a Python port (td_exporter/TDReceiver.py) with the same rules.
 
 #pragma once

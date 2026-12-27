@@ -4,7 +4,6 @@
 - TDReceiver counts frame gaps / producer skips with the In TOP rules and exposes the
   slot_meta channels (producer_frame mod 2^24).
 - script_chop_callbacks writes one sample per channel and never raises.
-- script_top_callbacks force-cooks slot_meta after an import, when the CHOP exists.
 
 GPU-free: Exporter.open is patched via the shared ``fake_exporter_open`` fixture.
 """
@@ -231,41 +230,6 @@ def test_script_chop_without_extension_is_empty(monkeypatch: pytest.MonkeyPatch)
     assert chop.chans == {}
 
 
-def test_script_top_force_cooks_slot_meta_chop() -> None:
-    import script_top_callbacks as cb
-
-    cooked: list[bool] = []
-    chop = types.SimpleNamespace(cook=lambda force=False: cooked.append(force))
-    parent = types.SimpleNamespace(op=lambda name: chop if name == "slot_meta" else None)
-    cb._cook_slot_meta(types.SimpleNamespace(parent=lambda: parent))
-    assert cooked == [True]
-
-
-def test_execute_dat_cooks_slot_meta_after_export(monkeypatch: pytest.MonkeyPatch) -> None:
-    import callbacks_template as cb
-
-    calls: list[str] = []
-    published = [True]
-
-    def _export() -> bool:
-        calls.append("export")
-        return published[0]
-
-    ext = types.SimpleNamespace(mode="Sender", export_frame=_export)
-    chop = types.SimpleNamespace(cook=lambda force=False: calls.append(f"cook:{force}"))
-    owner = types.SimpleNamespace(op=lambda name: chop if name == "slot_meta" else None)
-    monkeypatch.setattr(cb, "_extension", lambda: ext)
-    monkeypatch.setattr(cb, "parent", lambda: owner, raising=False)
-    cb.onFrameEnd(1)
-    assert calls == ["export", "cook:True"]
-
-    # Nothing published (inactive, backpressure): the CHOP values did not change, no cook.
-    calls.clear()
-    published[0] = False
-    cb.onFrameEnd(2)
-    assert calls == ["export"]
-
-
 def test_receiver_dropped_frame_counts_as_gap_not_producer_skip() -> None:
     """A frame the copy drops never reaches the output: the next step is from the last shown frame."""
     rx = _receiver()
@@ -276,30 +240,3 @@ def test_receiver_dropped_frame_counts_as_gap_not_producer_skip() -> None:
     rx._record_slot_meta(rx._shown_write_idx, 3, _meta(102))
     assert rx.frame_gap_count == 1
     assert rx.producer_skip_count == 0
-
-
-def _raise_lookup(name: str) -> None:
-    raise RuntimeError("no such op")
-
-
-@pytest.mark.parametrize("op", [_raise_lookup, lambda name: None], ids=["op_lookup_raises", "no_slot_meta_chop"])
-def test_script_top_slot_meta_cook_without_chop_never_raises(op) -> None:  # smell: ignore[no-assert]
-    """The contract is "returns without raising": a cook callback must never raise, and with
-    no CHOP there is nothing else to observe."""
-    import script_top_callbacks as cb
-
-    cb._cook_slot_meta(types.SimpleNamespace(parent=lambda: types.SimpleNamespace(op=op)))
-
-
-def test_script_top_slot_meta_cook_swallows_a_failing_cook() -> None:
-    import script_top_callbacks as cb
-
-    cook_calls: list[bool] = []
-
-    def _cook(force: bool = False) -> None:
-        cook_calls.append(force)
-        raise RuntimeError("cook failed")
-
-    chop = types.SimpleNamespace(cook=_cook)
-    cb._cook_slot_meta(types.SimpleNamespace(parent=lambda: types.SimpleNamespace(op=lambda name: chop)))
-    assert cook_calls == [True]

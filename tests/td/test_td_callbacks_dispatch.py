@@ -1,7 +1,6 @@
 """
 Characterization tests: callback dispatch in script_top_callbacks.onCook (TDReceiver
-consumer, script_top_callbacks.py:25-68) and parexecute_callbacks.onValueChange
-(parexecute_callbacks.py:13-49).
+consumer) and parexecute_callbacks.onValueChange.
 
 Both files are textDAT scripts that only run inside TouchDesigner: they reference the
 TD-injected globals `parent()` / `op()`, which do not exist as real Python names when the
@@ -15,8 +14,9 @@ module attribute) to a lightweight stub exposing exactly `.ext.CUDAIPCExtension`
 script_top_callbacks.onCook dispatches by `scriptOp.name`:
   - "warning_emitter" -> re-emit the extension's stored status message via addWarning(),
     then return immediately (never touches the CUDAIPCExtension facade).
-  - anything else (the ImportBuffer Script TOP) -> fetch the extension via the global
-    parent(), apply any pending resolution/format update, then call ext.import_frame().
+  - anything else (the ImportBuffer Script TOP) -> forward the operator to
+    CUDAIPCExtension.on_import_buffer_cook, which decides what the cook does
+    (tests/td/test_frame_cycle.py).
 
 parexecute_callbacks.onValueChange forwards each change to
 CUDAIPCExtension.on_par_change, which decides what it does
@@ -67,11 +67,10 @@ class _StubOwnerComp:
 
 
 class _StubScriptOp:
-    def __init__(self, name: str, owner: _StubOwnerComp | None = None, par: object | None = None) -> None:
+    def __init__(self, name: str, owner: _StubOwnerComp | None = None) -> None:
         self.name = name
         self._owner = owner or _StubOwnerComp()
         self.warnings: list[str] = []
-        self.par = par if par is not None else types.SimpleNamespace()
 
     def parent(self) -> _StubOwnerComp:
         return self._owner
@@ -81,31 +80,11 @@ class _StubScriptOp:
 
 
 class _StubExt:
-    def __init__(
-        self,
-        pending_resolution: tuple[int, int] | None = None,
-        pending_format: str | None = None,
-    ) -> None:
-        self._pending_resolution = pending_resolution
-        self._pending_format = pending_format
-        self.log_calls: list[str] = []
-        self.import_frame_calls: list[object] = []
-        self.mono_alpha_fix_calls: list[tuple[object, str]] = []
+    def __init__(self) -> None:
+        self.import_buffer_cooks: list[object] = []
 
-    def sync_mono_alpha_fix(self, script_op: object, fmt: str) -> None:
-        self.mono_alpha_fix_calls.append((script_op, fmt))
-
-    def consume_pending_resolution(self) -> tuple[int, int] | None:
-        return self._pending_resolution
-
-    def consume_pending_format(self) -> str | None:
-        return self._pending_format
-
-    def import_frame(self, script_op: object) -> None:
-        self.import_frame_calls.append(script_op)
-
-    def _log(self, msg: str, force: bool = False) -> None:  # noqa: ARG002
-        self.log_calls.append(msg)
+    def on_import_buffer_cook(self, script_op: object) -> None:
+        self.import_buffer_cooks.append(script_op)
 
 
 def _patch_global_parent(monkeypatch: pytest.MonkeyPatch, ext: object | None) -> None:
@@ -153,84 +132,30 @@ def test_import_buffer_ext_raises_is_noop(monkeypatch: pytest.MonkeyPatch) -> No
     assert scriptOp.warnings == []
 
 
-def test_import_buffer_dispatches_to_import_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_import_buffer_forwards_the_cook_to_the_extension(monkeypatch: pytest.MonkeyPatch) -> None:
     ext = _StubExt()
     _patch_global_parent(monkeypatch, ext)
     scriptOp = _StubScriptOp("ImportBuffer")
 
     script_top_callbacks.onCook(scriptOp)
 
-    assert ext.import_frame_calls == [scriptOp]
+    assert ext.import_buffer_cooks == [scriptOp]
 
 
-def test_pending_resolution_is_applied_before_import(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(pending_resolution=(128, 64))
-    _patch_global_parent(monkeypatch, ext)
-    scriptOp = _StubScriptOp("ImportBuffer")
+def test_import_buffer_with_an_older_extension_prints_one_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The DAT was pasted into a component whose extension has no on_import_buffer_cook."""
+    monkeypatch.setattr(script_top_callbacks, "_old_extension_reported", False)
+    _patch_global_parent(monkeypatch, types.SimpleNamespace(ownerComp="/project1/CUDAIPCLink"))
 
-    script_top_callbacks.onCook(scriptOp)
+    for _ in range(3):
+        script_top_callbacks.onCook(_StubScriptOp("ImportBuffer"))
 
-    assert scriptOp.par.outputresolution == 9  # Custom Resolution
-    assert scriptOp.par.resolutionw == 128
-    assert scriptOp.par.resolutionh == 64
-    assert any("Set ImportBuffer resolution to 128x64" in m for m in ext.log_calls)
-    assert ext.import_frame_calls == [scriptOp]
-
-
-def test_pending_format_is_applied(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(pending_format="rgba16fixed")
-    _patch_global_parent(monkeypatch, ext)
-    scriptOp = _StubScriptOp("ImportBuffer")
-
-    script_top_callbacks.onCook(scriptOp)
-
-    assert scriptOp.par.format == "rgba16fixed"
-    assert ext.mono_alpha_fix_calls == [(scriptOp, "rgba16fixed")]
-    assert any("Set ImportBuffer pixel format to 'rgba16fixed'" in m for m in ext.log_calls)
-
-
-def test_pending_format_with_an_extension_without_the_fix_method(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An older extension has no sync_mono_alpha_fix: the format is set and no failure is logged."""
-
-    class _OldExt(_StubExt):
-        sync_mono_alpha_fix = None  # type: ignore[assignment]
-
-    ext = _OldExt(pending_format="rgba16fixed")
-    _patch_global_parent(monkeypatch, ext)
-    scriptOp = _StubScriptOp("ImportBuffer")
-
-    script_top_callbacks.onCook(scriptOp)
-
-    assert scriptOp.par.format == "rgba16fixed"
-    assert not any("Could not set ImportBuffer pixel format" in m for m in ext.log_calls)
-
-
-class _RaisingPar:
-    """par-like object whose attribute writes raise, to exercise onCook's except branches."""
-
-    def __setattr__(self, name: str, value: object) -> None:
-        raise AttributeError(f"cannot set {name}")
-
-
-def test_resolution_apply_failure_is_caught_and_logged(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(pending_resolution=(64, 64))
-    _patch_global_parent(monkeypatch, ext)
-    scriptOp = _StubScriptOp("ImportBuffer", par=_RaisingPar())
-
-    script_top_callbacks.onCook(scriptOp)  # must not propagate the AttributeError
-
-    assert any("Could not set ImportBuffer resolution" in m for m in ext.log_calls)
-    assert ext.import_frame_calls == [scriptOp], "import_frame must still run after a resolution-apply failure."
-
-
-def test_format_apply_failure_is_caught_and_logged(monkeypatch: pytest.MonkeyPatch) -> None:
-    ext = _StubExt(pending_format="rgba8fixed")
-    _patch_global_parent(monkeypatch, ext)
-    scriptOp = _StubScriptOp("ImportBuffer", par=_RaisingPar())
-
-    script_top_callbacks.onCook(scriptOp)  # must not propagate the AttributeError
-
-    assert any("Could not set ImportBuffer pixel format in onCook" in m for m in ext.log_calls)
+    assert capsys.readouterr().out == (
+        "[CUDA-Link] /project1/CUDAIPCLink: this script_top_callbacks DAT needs a newer CUDAIPCExtension "
+        "(it has no on_import_buffer_cook). No frame is imported. Update the component.\n"
+    )
 
 
 # ---------------------------------------------------------------------------

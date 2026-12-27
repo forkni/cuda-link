@@ -5,7 +5,7 @@ Shared Script TOP callbacks for CUDAIPCLink.
 
 ONE Callbacks DAT serves BOTH Script TOPs inside the .tox; onCook dispatches by
 operator name:
-  ImportBuffer    (Receiver mode) — import latest CUDA-IPC frame + pending resolution
+  ImportBuffer    (Receiver mode) — forward to CUDAIPCExtension.on_import_buffer_cook
   warning_emitter (status badge)  — re-emit RealTDHost's 'cuda_link_status_msg' as addWarning
 
 Wire both Script TOPs' Callbacks DAT parameter to this DAT:
@@ -16,13 +16,13 @@ The warning_emitter Script TOP must have Cook Type set to 'Off' (Pulse to Cook).
 RealTDHost force-cooks it on every status transition so the badge stays in sync
 without relying on continuous cooking.
 
-The ImportBuffer Script TOP handles receiver-mode frame import, driven from the Execute DAT
-force-cook on every frame. onCook calls import_frame() directly and applies any pending
-resolution or pixel-format updates.
+CUDAIPCExtension.on_frame_start force-cooks the ImportBuffer Script TOP when there is something to
+import. on_import_buffer_cook then imports the frame and sets the resolution and the pixel format
+of the Script TOP.
 """
 
 _STATUS_EMITTER_NAME = "warning_emitter"
-_SLOT_META_CHOP_NAME = "slot_meta"
+_old_extension_reported = False
 
 
 def _extension():
@@ -37,19 +37,25 @@ def _extension():
         return None
 
 
-def _cook_slot_meta(scriptOp: object) -> None:
-    """Force-cook the slot_meta Script CHOP after an import (never raises).
+def _forward(event: str, *args: object) -> None:
+    """Call the method *event* of the extension. Without an extension this does nothing.
 
-    It shows the slot meta of the frame just imported: cooking it here, in the same frame
-    and after the import, means CHOP readers never see the previous frame's values. A .tox
-    without the CHOP (1.x layout) skips this.
+    The extension of an older component does not have the method. Then nothing runs, and the
+    first call prints one line in the Textport.
     """
-    try:
-        meta_chop = scriptOp.parent().op(_SLOT_META_CHOP_NAME)
-        if meta_chop is not None:
-            meta_chop.cook(force=True)
-    except Exception:  # noqa: BLE001 -- a cook callback must never raise
+    global _old_extension_reported  # noqa: PLW0603 -- one line per DAT
+    ext = _extension()
+    if ext is None:
         return
+    method = getattr(ext, event, None)
+    if method is not None:
+        method(*args)
+    elif not _old_extension_reported:
+        _old_extension_reported = True
+        print(
+            f"[CUDA-Link] {getattr(ext, 'ownerComp', '')}: this script_top_callbacks DAT needs a newer "
+            f"CUDAIPCExtension (it has no {event}). No frame is imported. Update the component."
+        )
 
 
 def onCook(scriptOp: object) -> None:
@@ -62,46 +68,7 @@ def onCook(scriptOp: object) -> None:
         return
 
     # Receiver-mode frame import: ImportBuffer
-    ext = _extension()
-    if ext is None:
-        return
-
-    # Handle resolution update (one-time, after initialize_receiver)
-    pending = ext.consume_pending_resolution()
-    if pending is not None:
-        width, height = pending
-        try:
-            scriptOp.par.outputresolution = 9  # Custom Resolution
-            scriptOp.par.resolutionw = width
-            scriptOp.par.resolutionh = height
-            ext._log(
-                f"Set ImportBuffer resolution to {width}x{height}",
-                force=True,
-            )
-        except (AttributeError, RuntimeError) as e:
-            ext._log(f"Could not set ImportBuffer resolution: {e}", force=True)
-
-    # The CHOP values change only when a frame was imported.
-    if ext.import_frame(scriptOp):
-        _cook_slot_meta(scriptOp)
-
-    # Handle pixel-format update (mirrors the resolution block above).
-    # _refresh_on_version_change sets the pending format flag when dtype/channels change.
-    # consume_pending_format() clears the flag and returns the par.format string to apply.
-    # Setting par.format from inside onCook mirrors how resolution is handled above
-    # (scriptOp.par.outputresolution etc.) — it takes effect on the next cook, which is
-    # the NEW_FRAME tick where copy_cuda_memory writes into the correctly-sized texture.
-    fmt = ext.consume_pending_format()
-    if fmt is not None:
-        try:
-            scriptOp.par.format = fmt
-            # An older extension has no such method: the output then stays RG for Mono+Alpha.
-            sync_fix = getattr(ext, "sync_mono_alpha_fix", None)
-            if sync_fix is not None:
-                sync_fix(scriptOp, fmt)
-            ext._log(f"Set ImportBuffer pixel format to {fmt!r}", force=True)
-        except (AttributeError, RuntimeError) as e:
-            ext._log(f"Could not set ImportBuffer pixel format in onCook: {e}", force=True)
+    _forward("on_import_buffer_cook", scriptOp)
 
 
 def onSetupParameters(scriptOp: object, page: object) -> None:
