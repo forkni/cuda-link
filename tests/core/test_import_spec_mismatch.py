@@ -11,13 +11,16 @@ from collections.abc import Iterator
 from multiprocessing.shared_memory import SharedMemory
 
 import pytest
+from fakes import FakeProcesses
 
+import cuda_link._cuda_adapters as adapters_module
+import cuda_link._doorbell as doorbell_module
 import cuda_link.importer as importer_module
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link._importer_port import ImportOutcome, ImportPolicy, ImportSpec
 from cuda_link.cuda_runtime_types import FormatMismatchError, ProtocolError
 from cuda_link.importer import Importer
-from cuda_link.shm_protocol import DtypeCodec, Metadata, SHMLayout, publish_frame, set_version
+from cuda_link.shm_protocol import DtypeCodec, Metadata, SHMLayout, publish_frame, set_version, write_sender_pid
 
 pytest.importorskip("numpy")
 
@@ -75,6 +78,13 @@ def senders(temp_shm_name: str, shared_memory_cleanup: list) -> Iterator[list[_S
     yield created
     for sender in created:
         sender.shm.close()
+
+
+@pytest.fixture
+def processes(monkeypatch: pytest.MonkeyPatch) -> FakeProcesses:
+    fake = FakeProcesses()
+    monkeypatch.setattr(doorbell_module, "ProcessWatch", fake.watch)
+    return fake
 
 
 def _policy(*, reconnect: bool = True, backoff: tuple[int, ...] = (1,)) -> ImportPolicy:
@@ -213,3 +223,96 @@ def test_metadata_that_appears_late_is_checked_too(temp_shm_name: str, senders: 
         assert not imp.is_ready()
     finally:
         imp.close()
+
+
+def test_the_segment_of_a_crashed_sender_is_no_mismatch(
+    temp_shm_name: str, senders: list, processes: FakeProcesses
+) -> None:
+    """The format of a sender that is gone says nothing about the next one: wait for that one."""
+    sender = _Sender(temp_shm_name, SMALL)
+    senders.append(sender)
+    write_sender_pid(sender.shm.buf, 4711)
+    processes.dead.add(4711)
+
+    with pytest.raises(ProtocolError, match="Producer process 4711 has ended"):
+        _open(temp_shm_name, BIG, "uint8", reconnect=False)
+
+    imp = _open(temp_shm_name, BIG, "uint8")
+    try:
+        assert imp.get_frame_numpy().outcome is ImportOutcome.RECONNECTING
+
+        write_sender_pid(sender.shm.buf, 4712)  # the next sender takes the segment
+        sender.resize(BIG)
+        sender.publish()
+        assert imp.get_frame_numpy().outcome is ImportOutcome.NEW_FRAME
+    finally:
+        imp.close()
+    assert processes.watched == []
+
+
+def test_a_sender_that_crashed_after_a_resize_is_no_mismatch(
+    temp_shm_name: str, senders: list, processes: FakeProcesses
+) -> None:
+    sender = _Sender(temp_shm_name, BIG)
+    senders.append(sender)
+    write_sender_pid(sender.shm.buf, 4711)
+    imp = _open(temp_shm_name, BIG, "uint8")
+    try:
+        sender.resize(SMALL)
+        processes.dead.add(4711)
+        for _ in range(3):
+            assert imp.get_frame_numpy().outcome is ImportOutcome.RECONNECTING
+    finally:
+        imp.close()
+    assert processes.watched == []
+
+
+def test_a_sender_that_still_writes_its_first_header_is_no_mismatch(temp_shm_name: str, senders: list) -> None:
+    """Version 0: the metadata can be half written. Here the element type is still missing."""
+    sender = _Sender(temp_shm_name, BIG)
+    senders.append(sender)
+    set_version(sender.shm.buf, 0)
+    height, width, num_comps = BIG
+    Metadata(
+        width=width, height=height, num_comps=num_comps, format_kind=0, bits_per_comp=0, flags=0, data_size=0
+    ).pack_into(sender.shm.buf, sender.layout)
+
+    with pytest.raises(ProtocolError, match="not published yet") as excinfo:
+        _open(temp_shm_name, BIG, "uint8", reconnect=False)
+    assert not isinstance(excinfo.value, FormatMismatchError)
+
+    imp = _open(temp_shm_name, BIG, "uint8")
+    try:
+        assert imp.get_frame_numpy().outcome is ImportOutcome.RECONNECTING
+
+        sender.write_metadata(BIG)
+        set_version(sender.shm.buf, 1)
+        assert imp.get_frame_numpy().outcome is ImportOutcome.NEW_FRAME
+    finally:
+        imp.close()
+
+
+@pytest.mark.parametrize("fixed", [False, True], ids=["auto", "fixed"])
+def test_the_deprecated_wrapper_fixes_only_what_its_caller_gave(
+    temp_shm_name: str, senders: list, monkeypatch: pytest.MonkeyPatch, fixed: bool
+) -> None:
+    from cuda_link.cuda_ipc_importer import CUDAIPCImporter
+
+    monkeypatch.setattr(adapters_module.CTypesCUDAAdapter, "for_device", lambda device=0: FakeCUDAAdapter())
+    sender = _Sender(temp_shm_name, BIG)
+    senders.append(sender)
+    imp = CUDAIPCImporter(temp_shm_name, shape=BIG if fixed else None)
+    try:
+        imp.connect()
+        assert (imp.shape, imp.dtype) == (BIG, "uint8")
+        imp.cleanup()
+
+        sender.resize(SMALL, "float32")
+        if fixed:
+            with pytest.raises(FormatMismatchError):
+                imp.connect()
+        else:
+            imp.connect()
+            assert (imp.shape, imp.dtype) == (SMALL, "float32")
+    finally:
+        imp.cleanup()

@@ -1507,8 +1507,32 @@ class Importer:
             shm.close()
             raise ProtocolError("Producer shutdown flag set — SharedMemory is stale")
 
+        # Both before the metadata is used, as in CudaLinkInTOP.cpp: at version 0 the first
+        # sender still writes it, and the metadata of a crashed sender says nothing about the next.
+        try:
+            if ipc_version == 0:
+                raise ProtocolError("Producer has not published yet — SharedMemory is not ready")
+            self._require_running_sender(shm)
+        except ProtocolError:
+            shm.close()
+            raise
+
         logger.info("Ring buffer with %d slots (v%d)", num_slots, ipc_version)
         return shm, num_slots, ipc_version
+
+    @staticmethod
+    def _require_running_sender(shm: SharedMemory) -> None:
+        """Raise ProtocolError when the sender's process has ended.
+
+        A crash leaves the segment without a shutdown flag, and its handles lead nowhere.
+        """
+        sender_pid = read_sender_pid(shm.buf)
+        watch = _doorbell.ProcessWatch(sender_pid)
+        try:
+            if watch.exited():
+                raise ProtocolError(f"Producer process {sender_pid} has ended — SharedMemory is stale")
+        finally:
+            watch.close()
 
     def _resolve_format(self, shm: SharedMemory, num_slots: int) -> tuple[Format, bool]:
         """Determine frame geometry from the SHM metadata, checked against the spec.
@@ -2294,6 +2318,7 @@ class Importer:
         try:
             new_ipc_version = read_version(shm.buf)
             new_num_slots = read_num_slots(shm.buf)
+            self._require_running_sender(shm)
 
             # Route through _resolve_format — same resolution used at connect time, so a
             # fixed ImportSpec shape/dtype is checked against the new session. A provisional

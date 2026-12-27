@@ -93,6 +93,10 @@ class CUDAIPCImporter:
         self.shm_name = shm_name
         self.shape = shape
         self.dtype = dtype
+        # What the caller fixed. connect() overwrites shape and dtype with the sender's, and the
+        # next connect() must not take those for a fixed format.
+        self._fixed_shape = shape
+        self._fixed_dtype = dtype
         self.debug = debug
         self.timeout_ms = timeout_ms
         self.device = device
@@ -115,8 +119,8 @@ class CUDAIPCImporter:
         spec = ImportSpec(
             shm_name=self.shm_name,
             device=self.device,
-            shape=self.shape,
-            dtype=self.dtype,
+            shape=self._fixed_shape,
+            dtype=self._fixed_dtype,
             timeout_ms=self.timeout_ms,
         )
         self._importer = Importer.open(spec, policy=policy)

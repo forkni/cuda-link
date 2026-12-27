@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   end of the sender's memory: wrong pixels or a CUDA error. Now `Importer.open()` and the
   `get_frame*()` methods raise `FormatMismatchError` (a `ValueError`), which names both formats. When
   the sender goes back to the fixed format, a later `get_frame*()` call connects again. An
-  `ImportSpec` without `shape` and `dtype` follows the sender, as before.
+  `ImportSpec` without `shape` and `dtype` follows the sender, as before. The deprecated `CUDAIPCImporter`
+  now also follows it after `cleanup()` and a new `connect()`.
 
 ## [2.5.0] - 2026-12-26
 
