@@ -41,6 +41,7 @@ from ._profile import STATS_LOG_EVERY
 from .cuda_runtime_types import (
     IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
     CudaIpcError,
+    FormatMismatchError,
     IncompatiblePeerError,
     IPCEventOpenError,
     ProducerTimeoutError,
@@ -1319,6 +1320,9 @@ class Importer:
                     Defaults to ImportPolicy.from_env().
             cuda:   CUDA Port adapter. Defaults to CTypesCUDAAdapter (production).
                     Pass FakeCUDAAdapter() in tests to avoid requiring a GPU.
+
+        Raises:
+            FormatMismatchError: ``spec`` has a shape or dtype that is not the sender's.
         """
         if policy is None:
             policy = ImportPolicy.from_env()
@@ -1331,6 +1335,8 @@ class Importer:
         if policy.reconnect_enabled:
             try:
                 imp._connect()
+            except FormatMismatchError:
+                raise  # the caller's spec is wrong for this sender: waiting would hide it
             except (FileNotFoundError, RuntimeError, ValueError, OSError) as e:
                 imp._log_connect_failure(
                     e, logging.INFO, "Producer not yet available (%s) — will retry on get_frame*()"
@@ -1501,43 +1507,65 @@ class Importer:
             shm.close()
             raise ProtocolError("Producer shutdown flag set — SharedMemory is stale")
 
+        # Both before the metadata is used, as in CudaLinkInTOP.cpp: at version 0 the first
+        # sender still writes it, and the metadata of a crashed sender says nothing about the next.
+        try:
+            if ipc_version == 0:
+                raise ProtocolError("Producer has not published yet — SharedMemory is not ready")
+            self._require_running_sender(shm)
+        except ProtocolError:
+            shm.close()
+            raise
+
         logger.info("Ring buffer with %d slots (v%d)", num_slots, ipc_version)
         return shm, num_slots, ipc_version
 
+    @staticmethod
+    def _require_running_sender(shm: SharedMemory) -> None:
+        """Raise ProtocolError when the sender's process has ended.
+
+        A crash leaves the segment without a shutdown flag, and its handles lead nowhere.
+        """
+        sender_pid = read_sender_pid(shm.buf)
+        watch = _doorbell.ProcessWatch(sender_pid)
+        try:
+            if watch.exited():
+                raise ProtocolError(f"Producer process {sender_pid} has ended — SharedMemory is stale")
+        finally:
+            watch.close()
+
     def _resolve_format(self, shm: SharedMemory, num_slots: int) -> tuple[Format, bool]:
-        """Determine frame geometry from spec overrides + SHM metadata.
+        """Determine frame geometry from the SHM metadata, checked against the spec.
 
         Returns:
             (format, provisional). provisional=True means the sender hadn't written
             real metadata yet (SHM metadata block was all-zero) at connect time, so
-            a hard-coded (512, 512, 4)/float32 fallback was used (A1 fix — this used
-            to be indistinguishable from a genuine detection; _try_acquire()'s first
-            NEW_FRAME now re-resolves via this same method when provisional is True).
+            the spec, with (512, 512, 4)/float32 for what it leaves out, was used
+            unchecked. _try_acquire()'s first NEW_FRAME then resolves again.
+
+        Raises:
+            FormatMismatchError: the spec asks for a shape or dtype that is not the
+                sender's. A view with that geometry could read past the ring slot.
         """
         spec = self._spec
-        if spec.shape is None or spec.dtype is None:
-            fmt_from_shm = Format.from_shm(shm.buf, num_slots)
-            if fmt_from_shm is not None:
-                shape = spec.shape if spec.shape is not None else fmt_from_shm.shape
-                dtype_str = spec.dtype if spec.dtype is not None else fmt_from_shm.dtype_str
-                if shape != fmt_from_shm.shape or dtype_str != fmt_from_shm.dtype_str:
-                    fmt = Format.from_overrides(shape, dtype_str)
-                else:
-                    fmt = fmt_from_shm
-                if spec.shape is None:
-                    logger.info("Auto-detected shape: %s", fmt.shape)
-                if spec.dtype is None:
-                    logger.info("Auto-detected dtype: %s", fmt.dtype_str)
-                return fmt, False
-            else:
+        fmt = Format.from_shm(shm.buf, num_slots)
+        if fmt is None:
+            if spec.shape is None or spec.dtype is None:
                 logger.warning("Could not detect metadata — using fallback (512, 512, 4) / float32")
-                shape = spec.shape or (512, 512, 4)
-                dtype_str = spec.dtype or "float32"
-                fmt = Format.from_overrides(shape, dtype_str)
-                return fmt, True
-        else:
-            fmt = Format.from_overrides(spec.shape, spec.dtype)
-            return fmt, False
+            return Format.from_overrides(spec.shape or (512, 512, 4), spec.dtype or "float32"), True
+
+        shape = fmt.shape if spec.shape is None else tuple(spec.shape)
+        dtype_str = fmt.dtype_str if spec.dtype is None else spec.dtype
+        if shape != fmt.shape or dtype_str != fmt.dtype_str:
+            raise FormatMismatchError(
+                f"The sender on {spec.shm_name!r} publishes {fmt.shape} {fmt.dtype_str}, but ImportSpec asks for "
+                f"{shape} {dtype_str} (height, width, channels). Leave out shape and dtype to follow the sender."
+            )
+        if spec.shape is None:
+            logger.info("Auto-detected shape: %s", fmt.shape)
+        if spec.dtype is None:
+            logger.info("Auto-detected dtype: %s", fmt.dtype_str)
+        return fmt, False
 
     def _open_ipc_slots(
         self,
@@ -1695,11 +1723,14 @@ class Importer:
         """Attempt _connect(); return True on success, False on any connection failure.
 
         Runs _connect(quiet=True): while polling for a producer, "segment not found"
-        is the expected state and is logged at DEBUG, not ERROR.
+        is the expected state and is logged at DEBUG, not ERROR. A FormatMismatchError
+        goes to the caller, whose spec it is about.
         """
         try:
             self._connect(quiet=True)
             return True
+        except FormatMismatchError:
+            raise
         except (FileNotFoundError, RuntimeError, ValueError, OSError) as e:
             self._log_connect_failure(e, logging.DEBUG, "Connect attempt failed: %s")
             return False
@@ -1727,8 +1758,12 @@ class Importer:
         if not retry.tick():
             return False
 
-        if self._connect_silent():
-            return True
+        try:
+            if self._connect_silent():
+                return True
+        except FormatMismatchError:
+            retry.back_off()
+            raise
 
         notice = retry.back_off()
         if notice is BackoffNotice.WAITING:
@@ -1839,13 +1874,16 @@ class Importer:
         # now written real metadata under the SAME version — a case _reinitialize()
         # never sees, since it only fires on VERSION_CHANGED. Re-resolve once here;
         # no cost on subsequent frames once the flag is cleared.
-        if self._format_provisional:
-            resolved_fmt = Format.from_shm(self._conn.shm_handle.buf, self._conn.num_slots)
-            if resolved_fmt is not None:
-                self._apply_format_change(resolved_fmt)
-                self._format_provisional = False
-            # else: metadata still not visible (shouldn't happen once NEW_FRAME is
-            # reported) — keep the flag set and retry on the next NEW_FRAME.
+        # While the metadata is still not visible (shouldn't happen once NEW_FRAME is
+        # reported), the flag stays set and the next NEW_FRAME tries again.
+        if self._format_provisional and Format.from_shm(self._conn.shm_handle.buf, self._conn.num_slots) is not None:
+            try:
+                resolved_fmt, _ = self._resolve_format(self._conn.shm_handle, self._conn.num_slots)
+            except FormatMismatchError:
+                self._partial_cleanup_for_reconnect()
+                raise
+            self._apply_format_change(resolved_fmt)
+            self._format_provisional = False
 
         return result, ImportOutcome.NEW_FRAME
 
@@ -2118,6 +2156,9 @@ class Importer:
             RuntimeError: torch is not installed, or torch has no usable CUDA
                 (a CPU-only wheel, no CUDA device, or a failed CUDA probe).
                 Use get_frame_numpy() or get_frame_cupy() in those cases.
+            FormatMismatchError: the sender changed to a shape or dtype that is not the
+                fixed one of the ImportSpec. A later call connects again when the sender
+                is back at it.
 
         Frame lifetime:
             The tensor is a view of one slot of the producer's ring buffer, not a
@@ -2253,7 +2294,10 @@ class Importer:
         self._cupy = _build_cupy_views(self._conn, new_fmt)
 
     def _reinitialize(self) -> None:
-        """Reopen all IPC handles after producer restart. Internal; callers see RECONNECTING."""
+        """Reopen all IPC handles after producer restart. Internal; callers see RECONNECTING.
+
+        A FormatMismatchError goes to the caller, and the next get_frame*() calls try again.
+        """
         old_conn = self._conn
         shm = old_conn.shm_handle
 
@@ -2274,9 +2318,10 @@ class Importer:
         try:
             new_ipc_version = read_version(shm.buf)
             new_num_slots = read_num_slots(shm.buf)
+            self._require_running_sender(shm)
 
-            # Route through _resolve_format — same resolution used at connect time, so
-            # ImportSpec shape/dtype overrides survive a producer restart. A provisional
+            # Route through _resolve_format — same resolution used at connect time, so a
+            # fixed ImportSpec shape/dtype is checked against the new session. A provisional
             # result (SHM metadata absent or all-zeros) keeps the current format rather
             # than the hard-coded fallback.
             resolved_fmt, provisional = self._resolve_format(shm, new_num_slots)
@@ -2297,6 +2342,9 @@ class Importer:
             self._format_provisional = provisional
 
             logger.debug("Reopened %d IPC handles v%d", new_num_slots, new_ipc_version)
+        except FormatMismatchError:
+            self._partial_cleanup_for_reconnect()
+            raise
         except (FileNotFoundError, RuntimeError, ValueError, OSError) as e:
             self._log_connect_failure(e, logging.INFO, "Reinitialize failed (%s) — waiting for producer restart")
             self._partial_cleanup_for_reconnect()

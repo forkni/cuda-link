@@ -27,6 +27,7 @@ from multiprocessing.shared_memory import SharedMemory
 from unittest.mock import MagicMock
 
 import pytest
+from fakes import FakeProcesses
 
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link._importer_port import ImportPolicy, ImportSpec
@@ -207,7 +208,10 @@ def test_open_and_validate_shm_rejects_a_same_process_sender(temp_shm_name: str,
 
 
 @pytest.mark.same_process_check
-def test_open_and_validate_shm_accepts_another_process_sender(temp_shm_name: str, shared_memory_cleanup: list) -> None:
+def test_open_and_validate_shm_accepts_another_process_sender(
+    temp_shm_name: str, shared_memory_cleanup: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("cuda_link._doorbell.ProcessWatch", FakeProcesses().watch)  # every process runs
     writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=1)
     try:
         write_sender_pid(writer.buf, os.getpid() + 1)
@@ -323,38 +327,6 @@ def test_resolve_format_auto_detects_shape_and_dtype_from_shm(temp_shm_name: str
         shm.close()
 
 
-def test_resolve_format_overrides_shape_only_diverging_from_shm(
-    temp_shm_name: str, shared_memory_cleanup: list
-) -> None:
-    """spec.shape given (differs from SHM), spec.dtype=None -- exercises the
-    Format.from_overrides() branch (fmt != fmt_from_shm) plus the dtype-auto-detect log."""
-    md = _valid_metadata(shape=(8, 8, 4), dtype="uint8")
-    shm, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=1, metadata=md)
-    try:
-        imp = _make_importer(temp_shm_name, shape=(16, 16, 4), dtype=None)
-        fmt, provisional = imp._resolve_format(shm, 1)
-        assert provisional is False
-        assert fmt.shape == (16, 16, 4)
-        assert fmt.dtype_str == "uint8"
-    finally:
-        shm.close()
-
-
-def test_resolve_format_overrides_dtype_only_diverging_from_shm(
-    temp_shm_name: str, shared_memory_cleanup: list
-) -> None:
-    md = _valid_metadata(shape=(8, 8, 4), dtype="uint8")
-    shm, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=1, metadata=md)
-    try:
-        imp = _make_importer(temp_shm_name, shape=None, dtype="int16")
-        fmt, provisional = imp._resolve_format(shm, 1)
-        assert provisional is False
-        assert fmt.shape == (8, 8, 4)
-        assert fmt.dtype_str == "int16"
-    finally:
-        shm.close()
-
-
 def test_resolve_format_falls_back_when_no_metadata_present(temp_shm_name: str, shared_memory_cleanup: list) -> None:
     """SHM metadata block is all-zero -- Format.from_shm() returns None -> hard-coded fallback."""
     shm, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=1)
@@ -368,13 +340,15 @@ def test_resolve_format_falls_back_when_no_metadata_present(temp_shm_name: str, 
         shm.close()
 
 
-def test_resolve_format_explicit_overrides_skip_shm_entirely(temp_shm_name: str, shared_memory_cleanup: list) -> None:
-    """Both spec.shape and spec.dtype given -- SHM is never read for metadata."""
+def test_resolve_format_uses_a_fixed_spec_until_metadata_appears(
+    temp_shm_name: str, shared_memory_cleanup: list
+) -> None:
+    """No metadata to check spec.shape and spec.dtype against yet: use them, but provisionally."""
     shm, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=1)
     try:
         imp = _make_importer(temp_shm_name, shape=(4, 4, 4), dtype="int8")
         fmt, provisional = imp._resolve_format(shm, 1)
-        assert provisional is False
+        assert provisional is True
         assert fmt.shape == (4, 4, 4)
         assert fmt.dtype_str == "int8"
     finally:
