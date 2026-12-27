@@ -93,9 +93,12 @@ class _FakeIpcHandle:
       cudaIpcMemHandle_t   → .internal  (c_byte * 64)
       cudaIpcEventHandle_t → .reserved  (c_byte * 64)
     This fake satisfies both so a single class covers both call sites.
+
+    A receiver takes an all-zero memory handle as "not written yet" and waits, so ``internal`` is
+    not zero. An all-zero event handle means "no event", which is right for this fake.
     """
 
-    internal: bytes = bytes(64)
+    internal: bytes = b"\x01" * 64
     reserved: bytes = bytes(64)
 
     def __init__(self, tag: str) -> None:

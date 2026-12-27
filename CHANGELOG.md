@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The Python `Importer` and the `.tox` Receiver connect, follow and leave a sender by the same rules.**
+  Each had its own copy of these rules, and the copies were not equal. Now they share one:
+  - The `.tox` Receiver waits while a sender still writes its segment (version 0). Before, it could
+    connect to a segment that was not complete.
+  - The `Importer` waits when a segment has no metadata. Before, it guessed 512x512x4 `float32` until
+    the first frame. It also waits when the size in the metadata is not the size of one frame, and
+    when a memory handle is not written yet. With `reconnect_enabled=False`, `Importer.open()` raises
+    `ProtocolError` for each of them.
+  - When a sender restarts, the `.tox` Receiver closes the old GPU handles before it opens the new
+    ones. Before, it held both rings for a moment.
+
+### Fixed
+
+- **An `Importer` finds the next sender sooner.** It kept its count of failed connect attempts after it
+  connected. After a long first wait for a sender, it then looked for the next one only at each 120th
+  call. Now the count starts again after each connection, as in the `.tox` Receiver.
+- **A `.tox` Receiver follows a restarted sender that has another slot count.** Before, it kept the old
+  count and read the frame size from the wrong place, so it connected again from the start.
+- **A `.tox` Receiver no longer keeps GPU handles open after some failed connects.** When the open of a
+  later slot failed with an `OSError`, the slots before it stayed open.
+
 ## [2.6.0] - 2026-12-26
 
 ### Changed

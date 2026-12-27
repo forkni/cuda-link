@@ -66,7 +66,8 @@ def test_getattr_raises_attributeerror_for_missing_attribute_on_api():
 def test_fake_ipc_handle_direct_construction():
     handle = _FakeIpcHandle("my_tag")
     assert handle._tag == "my_tag"
-    assert handle.internal == bytes(64)
+    assert len(handle.internal) == 64
+    assert any(handle.internal)  # all zeros mean "not written yet" to a receiver
     assert handle.reserved == bytes(64)
     assert "my_tag" in repr(handle)
 
@@ -78,7 +79,7 @@ def test_fake_cuda_adapter_ipc_get_mem_handle_and_event_handle():
 
     assert isinstance(mem_handle, _FakeIpcHandle)
     assert isinstance(event_handle, _FakeIpcHandle)
-    assert mem_handle.internal == bytes(64)
+    assert mem_handle.internal == _FakeIpcHandle.internal
     assert event_handle.reserved == bytes(64)
 
 

@@ -1,6 +1,6 @@
 """Unit tests for the importer's cached CUDA device probes.
 
-The eager zero-copy view builds in Importer._connect() are gated on these probes,
+The eager zero-copy view builds of a connect are gated on these probes,
 so a torch or cupy that imports but has no usable CUDA does not stop connect().
 No GPU needed: the probed module is replaced by a fake for each test.
 """

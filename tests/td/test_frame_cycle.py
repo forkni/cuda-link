@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import callbacks_template
+import Importer
 import pytest
 import script_top_callbacks
 import TDReceiver
@@ -241,7 +242,7 @@ class _Rig:
 
         self.segment = _Segment()
         self.cuda = _Cuda()
-        monkeypatch.setattr(TDReceiver, "SharedMemory", lambda name: _Shm(self.segment.data))
+        monkeypatch.setattr(Importer, "SharedMemory", lambda name: _Shm(self.segment.data))
         monkeypatch.setattr(TDReceiver, "get_cuda_runtime", lambda device: None)
         monkeypatch.setattr(TDReceiver, "CTypesCUDAAdapter", lambda runtime: self.cuda)
         for engine_module in (TDReceiver, TDSender):

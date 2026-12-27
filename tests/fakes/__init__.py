@@ -259,8 +259,8 @@ def make_connected_importer(
     policy = ImportPolicy(
         wait_spin_us=spin_us, allow_pageable_fallback=allow_pageable_fallback, debug=debug, doorbell=False
     )
-    # Pass FakeCUDAAdapter explicitly so that _reinitialize (which calls _open_ipc_slots via
-    # self._cuda) uses a proper fake rather than the MagicMock stored on conn.cuda.
+    # Pass FakeCUDAAdapter explicitly so that a restart of the sender opens its handles with a
+    # proper fake rather than the MagicMock stored on conn.cuda.
     return Importer.from_connection(
         spec,
         policy,

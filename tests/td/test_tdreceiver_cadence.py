@@ -12,8 +12,7 @@ import time
 
 import pytest
 
-from tests.td.test_tdreceiver_frame_wait import _connected_engine, _FakeDoorbell
-from tests.td.test_tdreceiver_has_new_frame import shm_cleanup  # noqa: F401 -- pytest fixture
+from tests.td.test_tdreceiver_frame_wait import _connected_engine, _FakeDoorbell, rig  # noqa: F401 -- a fixture
 
 K60 = 1.0 / 60.0
 K30 = 1.0 / 30.0
@@ -114,10 +113,9 @@ class TestCadencePure:
 
 
 class TestEngineGuard:
-    def test_paused_sender_skips_the_wait(self, shm_cleanup, monkeypatch) -> None:  # noqa: F811
-        shm = shm_cleanup
+    def test_paused_sender_skips_the_wait(self, rig, monkeypatch) -> None:  # noqa: F811
         fake = _FakeDoorbell()
-        engine = _connected_engine(shm, monkeypatch, fake)
+        engine = _connected_engine(rig, monkeypatch, fake)
         # 60 fps cadence whose newest frame is 0.1 s old: paused.
         _feed(engine.publish_cadence, time.perf_counter() - 0.1 - 19 * K60, K60, 20)
         assert engine.wait_for_new_frame(3) is False
@@ -125,19 +123,17 @@ class TestEngineGuard:
         assert engine.frame_wait_skipped_count == 1
         assert engine.get_stats()["rx_frame_wait_skipped"] == 1
 
-    def test_due_publish_still_waits(self, shm_cleanup, monkeypatch) -> None:  # noqa: F811
-        shm = shm_cleanup
+    def test_due_publish_still_waits(self, rig, monkeypatch) -> None:  # noqa: F811
         fake = _FakeDoorbell()
-        engine = _connected_engine(shm, monkeypatch, fake)
+        engine = _connected_engine(rig, monkeypatch, fake)
         # Newest frame 15 ms old at 60 fps: the next publish is due within the budget.
         _feed(engine.publish_cadence, time.perf_counter() - 0.015 - 19 * K60, K60, 20)
         engine.wait_for_new_frame(3)
         assert fake.wait_calls, "the guard must not skip a wait that can get a frame"
         assert engine.frame_wait_skipped_count == 0
 
-    def test_close_resets_the_cadence(self, shm_cleanup, monkeypatch) -> None:  # noqa: F811
-        shm = shm_cleanup
-        engine = _connected_engine(shm, monkeypatch, _FakeDoorbell())
+    def test_close_resets_the_cadence(self, rig, monkeypatch) -> None:  # noqa: F811
+        engine = _connected_engine(rig, monkeypatch, _FakeDoorbell())
         _feed(engine.publish_cadence, 100.0, K60, 20)
-        engine._release_resources()
+        engine.cleanup()
         assert engine.publish_cadence.samples == 0
