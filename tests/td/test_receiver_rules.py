@@ -445,11 +445,12 @@ def test_no_metadata_is_not_ready(rig: _Rig) -> None:
     assert receiver.shape == (4, 8, 4)
 
 
-def test_a_data_size_that_is_not_the_size_of_the_frame(rig: _Rig) -> None:
+def test_a_data_size_that_is_not_the_size_of_the_frame_is_refused(rig: _Rig) -> None:
     rig.sender.start(data_size=127)
-    receiver = rig.open()
+    rig.open()
 
-    assert receiver.connected is {IMPORTER: True, TOX: False}[rig.kind]
+    assert rig.cuda.calls == []
+    rig.assert_nothing_open()
 
 
 def test_memory_handles_that_are_not_written(rig: _Rig) -> None:

@@ -835,6 +835,26 @@ def check_header(buf: Any, current_pid: int) -> HeaderCheck:
     return HeaderCheck(fault, magic=magic, num_slots=num_slots, ipc_version=ipc_version)
 
 
+def read_format(buf: Any, num_slots: int) -> Format:
+    """The frame format that the metadata of a segment names.
+
+    Raises ProtocolError for metadata that no sender publishes: a sender writes it before the
+    version, and its data_size is always the size of one frame.
+    """
+    try:
+        md = Metadata.read_from(buf, SHMLayout(num_slots))
+    except (struct.error, ValueError, IndexError) as e:
+        raise ProtocolError(f"Cannot read the frame metadata: {e}") from e
+    if 0 in (md.width, md.height, md.num_comps, md.bits_per_comp, md.data_size):
+        raise ProtocolError("Producer has not written the frame metadata yet — SharedMemory is not ready")
+    if md.data_size != md.expected_size:
+        raise ProtocolError(
+            f"Frame metadata does not agree: {md.width}x{md.height}x{md.num_comps} with {md.bits_per_comp} bits "
+            f"is {md.expected_size} bytes, but data_size is {md.data_size}"
+        )
+    return Format.from_metadata(md)
+
+
 @dataclass(frozen=True)
 class SlotHandleBytes:
     """The raw IPC handle bytes of one ring slot, copied out of the segment."""
@@ -1525,16 +1545,12 @@ class Importer:
         """Determine frame geometry from the SHM metadata, checked against the spec.
 
         Raises:
-            ProtocolError: the segment has no metadata. A sender writes it before the
-                version, so this is not a sender that is ready.
+            ProtocolError: the metadata cannot be used (read_format()).
             FormatMismatchError: the spec asks for a shape or dtype that is not the
                 sender's. A view with that geometry could read past the ring slot.
         """
         spec = self._spec
-        fmt = Format.from_shm(shm.buf, num_slots)
-        if fmt is None:
-            raise ProtocolError("Producer has not written the frame metadata yet — SharedMemory is not ready")
-
+        fmt = read_format(shm.buf, num_slots)
         shape = fmt.shape if spec.shape is None else tuple(spec.shape)
         dtype_str = fmt.dtype_str if spec.dtype is None else spec.dtype
         if shape != fmt.shape or dtype_str != fmt.dtype_str:

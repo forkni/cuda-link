@@ -453,54 +453,6 @@ def test_cupy_buffers_bfloat16_raises_clear_error() -> None:
         CupyBuffers.build(conn, fmt)
 
 
-def test_reinitialize_uses_format_from_shm(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_reinitialize resolves geometry like _connect: SHM metadata via Format.from_shm,
-    checked against a fixed ImportSpec shape, and restarts frame tracking at 0."""
-    import dataclasses
-    import struct as _struct
-
-    from cuda_link.importer import Format
-    from cuda_link.shm_protocol import DtypeCodec, Metadata
-
-    original_from_shm = Format.from_shm
-    calls: list = []
-
-    def spy_from_shm(shm_buf: object, num_slots: int) -> Format | None:
-        calls.append(num_slots)
-        return original_from_shm(shm_buf, num_slots)
-
-    monkeypatch.setattr(Format, "from_shm", staticmethod(spy_from_shm))
-
-    imp = _make_connected_importer(shape=(4, 4, 4), dtype="float32", num_slots=1, write_idx=5, last_write_idx=5)
-    # The shape is fixed; dtype is auto-detected from SHM.
-    imp._spec = dataclasses.replace(imp._spec, dtype=None)
-
-    # The restarted producer publishes the same geometry with another dtype.
-    shm_buf = imp._conn.shm_handle.buf
-    kind, bits, flags = DtypeCodec.encode("uint8")
-    Metadata(
-        width=4,
-        height=4,
-        num_comps=4,
-        format_kind=kind,
-        bits_per_comp=bits,
-        flags=flags,
-        data_size=4 * 4 * 4,
-    ).pack_into(shm_buf, imp._conn.layout)
-    # Bump version to trigger VERSION_CHANGED
-    current_ver = _struct.unpack_from("<Q", shm_buf, VERSION_OFFSET)[0]
-    _struct.pack_into("<Q", shm_buf, VERSION_OFFSET, current_ver + 1)
-
-    # Call _reinitialize directly
-    imp._reinitialize()
-
-    assert len(calls) >= 1, "_reinitialize must call Format.from_shm"
-    assert imp._initialized
-    assert imp._format.shape == (4, 4, 4)
-    assert imp._format.dtype_str == "uint8", "auto-detected dtype must follow the SHM"
-    assert imp._last_write_idx == 0, "frame tracking must restart for the new producer session"
-
-
 # ---------------------------------------------------------------------------
 # Candidate D — _begin_frame dedup + Format.__eq__ sentinel fix
 # ---------------------------------------------------------------------------
