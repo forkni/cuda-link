@@ -110,16 +110,40 @@ private:
 
 class FakeOutput : public TD::TOP_Output {
 public:
-    ~FakeOutput() override = default;
+    FakeOutput() = default;
+    ~FakeOutput() override {
+        if (myInfo.cudaArray != nullptr) {
+            cudaFreeArray(myInfo.cudaArray);
+        }
+    }
+    FakeOutput(const FakeOutput&) = delete;
+    FakeOutput& operator=(const FakeOutput&) = delete;
+
+    // From now on a cook gets a real RGBA8 texture of kWidth x kHeight and can finish its copy.
+    void give_array() {
+        const cudaChannelFormatDesc desc = cudaCreateChannelDesc<uchar4>();
+        cudaMallocArray(&myInfo.cudaArray, &desc, kWidth, kHeight);
+    }
+
     void uploadBuffer(TD::OP_SmartRef<TD::TOP_Buffer>*, const TD::TOP_UploadInfo&, void*) override {}
-    // No array: the display copy is optional for the TOP.
-    const TD::OP_CUDAArrayInfo* createCUDAArray(const TD::TOP_CUDAOutputInfo&, void*) override {
-        return nullptr;
+    // No array without give_array(): the display copy is optional for the Out TOP, and a cook of
+    // the In TOP ends here.
+    const TD::OP_CUDAArrayInfo* createCUDAArray(const TD::TOP_CUDAOutputInfo& info, void*) override {
+        asked = info.textureDesc.pixelFormat;
+        return myInfo.cudaArray != nullptr ? &myInfo : nullptr;
     }
     // Width 0: the TOP then uses the size of its input.
-    void getSuggestedOutputDesc(TD::OP_TextureDesc* desc, void*) override { *desc = TD::OP_TextureDesc(); }
+    void getSuggestedOutputDesc(TD::OP_TextureDesc* desc, void*) override {
+        *desc = TD::OP_TextureDesc();
+        desc->pixelFormat = suggested;
+    }
+
+    TD::OP_PixelFormat suggested = TD::OP_PixelFormat::Invalid; // the format of the Common page
+    TD::OP_PixelFormat asked = TD::OP_PixelFormat::Invalid;     // the last texture the TOP asked for
 
 private:
+    TD::OP_CUDAArrayInfo myInfo;
+
     void reserved1() override {}
     void reserved2() override {}
     void reserved3() override {}
@@ -139,17 +163,21 @@ public:
 
     std::string name;
     std::string sender = "-"; // the Sender menu of the In TOP
+    std::string format;       // Pixel Format of the Common page
     bool active = true;
     bool connected = true;
+    int32_t frame_wait_ms = 0;                   // Framewaitms of the In TOP
     mutable std::map<std::string, bool> enabled; // the last enablePar() of each parameter
 
     int32_t getNumInputs() const override { return 1; }
     int32_t getParInt(const char* par, int32_t) const override {
         const std::string p = par;
+        if (p == "Framewaitms") return frame_wait_ms;
         return p == "Active" ? (active ? 1 : 0) : (p == "Numslots" ? 1 : 0); // menu index 1: 3 slots
     }
     const char* getParString(const char* par) const override {
         const std::string p = par;
+        if (p == "format") return format.c_str();
         return p == "Ipcmemname" ? name.c_str() : (p == "Sender" ? sender.c_str() : "");
     }
     const TD::OP_TOPInput* getInputTOP(int32_t) const override { return connected ? myInput : nullptr; }

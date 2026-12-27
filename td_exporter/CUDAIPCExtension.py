@@ -4,9 +4,9 @@
 CUDA IPC Extension for TouchDesigner - Dual-Mode Sender/Receiver
 Supports both exporting (Sender) and importing (Receiver) GPU textures via CUDA IPC
 
-Usage in TouchDesigner:
-    Sender: ext.CUDAIPCExtension.export_frame(top_op)
-    Receiver: ext.CUDAIPCExtension.import_frame(import_buffer)
+Usage in TouchDesigner: the callback DATs forward each event to the extension.
+    Execute DAT:   ext.CUDAIPCExtension.on_frame_start() and on_frame_end()
+    ImportBuffer:  ext.CUDAIPCExtension.on_import_buffer_cook(scriptOp)
 
 Architecture:
     Sender: TD GPU -> cudaMemory() -> Persistent Buffer -> IPC Handle -> SharedMemory
@@ -277,17 +277,17 @@ _LOGGER = logging.getLogger("cuda_link.td.extension")
 #: Optional host-owned Table DAT next to this extension: ``key | text`` Status overrides.
 HOST_HINTS_DAT = "CUDALinkHostHints"
 
+#: Operators of the COMP that the frame cycle cooks: the Script TOP that shows the imported
+#: frame, and the Script CHOP with its slot meta (a 1.x COMP has no such CHOP).
+IMPORT_BUFFER_NAME = "ImportBuffer"
+SLOT_META_CHOP_NAME = "slot_meta"
+
 
 class _DefaultingFields(dict):
     """str.format_map mapping: an unknown {field} in host text becomes "" instead of raising."""
 
     def __missing__(self, key: str) -> str:
         return ""
-
-
-# CuPy deferred import flag (tests may patch this)
-CUPY_AVAILABLE: bool = False
-cp = None
 
 
 # ---------------------------------------------------------------------------
@@ -503,8 +503,14 @@ class CUDAIPCExtension:
     TDReceiverEngine.  Mode switches tear down the old engine and create a fresh
     one — guaranteeing zero cross-mode state leak.
 
-    Public API is unchanged from v1.x so existing .tox callback templates continue
-    to work without modification.
+    The callback DATs call one method per event: on_frame_start, on_frame_end,
+    on_import_buffer_cook and on_par_change. The order of one frame is in these methods.
+
+    The single steps of a frame are legacy verbs: export_frame, import_frame, has_new_frame,
+    wait_for_new_frame, consume_pending_resolution, consume_pending_format,
+    update_receiver_resolution, update_receiver_format, sync_mono_alpha_fix and
+    _check_deferred_cleanup. They stay because a COMP can hold a copy of an older callback
+    (1.x or 2.x), which must work without modification. New callbacks do not call them.
     """
 
     def __init__(
@@ -512,8 +518,11 @@ class CUDAIPCExtension:
         ownerComp: COMP,
         host: TDHost | None = None,
         config: TDSenderConfig | None = None,
+        cuda: object | None = None,
     ) -> None:
+        """cuda: the CUDA adapter of each engine. None, as in the .tox: the engines make their own."""
         self.ownerComp = ownerComp
+        self._cuda = cuda
         self._host: TDHost = host if host is not None else RealTDHost(ownerComp)
         self._config: TDSenderConfig = config if config is not None else TDSenderConfig.from_env()
         # Resolved once here, like the sender config: a mode switch does not read the environment again.
@@ -566,6 +575,8 @@ class CUDAIPCExtension:
         self._sender_menu_refresh_waits = False
         # TD absolute frame of the first resync_pars() call; None before it.
         self._resync_frame: int | None = None
+        # True when resync_pars() asked for no more calls (_resync_until_done).
+        self._resync_done = False
         _hide_val = self._host.param_value("Hidebuiltin")
         if _hide_val is not None:
             self._custom_only = bool(_hide_val)
@@ -783,7 +794,7 @@ class CUDAIPCExtension:
             return TDSenderEngine(  # type: ignore[not-callable]
                 host=self._host,
                 config=self._config,  # type: ignore[bad-argument-type]
-                cuda=None,
+                cuda=self._cuda,
                 log_fn=self._log,
                 num_slots=rs.num_slots,
                 device=self._device,
@@ -793,7 +804,7 @@ class CUDAIPCExtension:
         return TDReceiverEngine(  # type: ignore[not-callable]
             host=self._host,
             config=self._receiver_config,  # type: ignore[bad-argument-type]
-            cuda=None,
+            cuda=self._cuda,
             log_fn=self._log,
             num_slots=rs.num_slots,
             device=self._device,
@@ -809,6 +820,98 @@ class CUDAIPCExtension:
         prefix = f"[CUDAIPCExtension:{self._mode}]"
         if force or self._runtime_state.verbose:
             print(f"{prefix} {msg}")  # stdout: never marks the cooking operator (see _LOGGER)
+
+    # ------------------------------------------------------------------
+    # The frame cycle: one method per TouchDesigner event. The callback DATs forward to these.
+    # ------------------------------------------------------------------
+
+    def on_frame_start(self) -> None:
+        """Start of a TouchDesigner frame (callbacks_template.onFrameStart).
+
+        Both modes: apply the par writes that no callback reported, and free the GPU buffers
+        that a closed Sender left for its receivers.
+        Receiver: cook ImportBuffer when the sender has a new frame. Its onCook imports it.
+        """
+        self._resync_until_done()
+
+        # In both modes: the Mode can change before the last ring of the Sender is freed.
+        self._engine._check_deferred_cleanup()
+
+        if self._mode != "Receiver":
+            return
+        import_buffer = self._host.find_top(IMPORT_BUFFER_NAME)
+        if import_buffer is None:
+            return
+
+        # Skip the cook when the sender has no new frame. has_new_frame() is also True when
+        # import_frame has other work: connect or retry, a version change, a shutdown. Before
+        # this frame becomes a repeat, wait for the sender's doorbell (Framewaitms par).
+        if not self._engine.has_new_frame() and not self._engine.wait_for_new_frame():
+            return
+
+        import_buffer.cook(force=True)  # onCook of ImportBuffer: on_import_buffer_cook
+        # on_import_buffer_cook leaves no pending format. An older copy of the ImportBuffer
+        # callback can: then this sets it.
+        self._engine.update_receiver_format(import_buffer)
+
+    def on_frame_end(self) -> None:
+        """End of a TouchDesigner frame (callbacks_template.onFrameEnd).
+
+        Sender: export the frame. After the cook phase the texture is already rendered, so
+        cudaMemory() returns at once; at the frame start it waits 8.8 ms for the GPU.
+        Receiver: nothing, ImportBuffer has imported the frame.
+        """
+        # A loadTox() in mid-frame reaches Frame End before Frame Start: resync before export.
+        self._resync_until_done()
+
+        # The CHOP values change only when a frame was published. Nothing else makes the CHOP
+        # cook: it reads plain extension state, which TD does not track as a dependency.
+        if self._mode == "Sender" and self._engine.export_frame():
+            self._host.cook_op(SLOT_META_CHOP_NAME)
+
+    def on_import_buffer_cook(self, script_top: TOP) -> None:
+        """Cook of the ImportBuffer Script TOP (script_top_callbacks.onCook): import the frame.
+
+        The resolution comes before the import and the format after it. Both parameters take
+        effect on the next cook, so the copy of that cook writes into a texture of the right
+        size. In Sender mode the engine has nothing pending and imports nothing.
+        """
+        import_buffer = self._host.wrap_top(script_top)
+
+        resolution = self._engine.consume_pending_resolution()
+        if resolution is not None:
+            width, height = resolution
+            self._set_import_buffer(
+                "resolution", f"{width}x{height}", lambda: import_buffer.set_resolution(width, height)
+            )
+
+        # Cook the CHOP here, after the import: its readers never see the values of the
+        # previous frame. They change only when a frame was imported.
+        if self._engine.import_frame(import_buffer):
+            self._host.cook_op(SLOT_META_CHOP_NAME)
+
+        fmt = self._engine.consume_pending_format()
+        if fmt is not None:
+            self._set_import_buffer("pixel format", repr(fmt), lambda: import_buffer.set_format(fmt))
+
+    def _set_import_buffer(self, what: str, value: str, write: Callable[[], bool]) -> None:
+        """Do one parameter write on ImportBuffer and log its result. A failed write does not raise."""
+        try:
+            done = write()
+        except RuntimeError:
+            done = False
+        self._log(f"Set ImportBuffer {what} to {value}" if done else f"Could not set ImportBuffer {what}", force=True)
+
+    def _resync_until_done(self) -> None:
+        """Run resync_pars() on each frame callback, start or end, while it returns True. Never raises.
+
+        A resync that raises gets no second call.
+        """
+        if self._resync_done:
+            return
+        self._resync_done = True
+        with contextlib.suppress(Exception):
+            self._resync_done = not self.resync_pars()
 
     # ------------------------------------------------------------------
     # Public API — all delegate to engine
@@ -828,34 +931,35 @@ class CUDAIPCExtension:
         return self._engine.initialize(width, height, channels, buffer_size)
 
     def export_frame(self, top_op: TOP | None = None) -> bool:
+        """Legacy verb: on_frame_end does this step."""
         return self._engine.export_frame(top_op)
 
     def _handle(self, import_buffer: TOP | None) -> object:
         return self._host.wrap_top(import_buffer) if import_buffer is not None else None
 
     def import_frame(self, import_buffer: TOP) -> bool:
+        """Legacy verb: on_import_buffer_cook does this step."""
         return self._engine.import_frame(self._handle(import_buffer))
 
     def _check_deferred_cleanup(self) -> None:
+        """Legacy verb: on_frame_start does this step."""
         self._engine._check_deferred_cleanup()
 
     def update_receiver_resolution(self, import_buffer: TOP) -> None:
+        """Legacy verb: on_import_buffer_cook sets the resolution."""
         self._engine.update_receiver_resolution(self._handle(import_buffer))
 
     def update_receiver_format(self, import_buffer: TOP) -> None:
-        """Update ImportBuffer Script TOP pixel format after a dtype change.
+        """Legacy verb: set the pixel format of ImportBuffer after a dtype change.
 
-        Call from the same Execute DAT location as update_receiver_resolution so
-        par.format is updated before the next copyCUDAMemory cook. Changing par.format
-        causes TD to reallocate the output texture at the correct bit depth.
+        Changing par.format causes TD to reallocate the output texture at the correct bit depth.
         """
         self._engine.update_receiver_format(self._handle(import_buffer))
 
     def sync_mono_alpha_fix(self, import_buffer: TOP, fmt: str) -> None:
-        """Set the MonoAlphaFix Reorder TOP for the pixel format ``fmt`` of ImportBuffer.
+        """Legacy verb: set the MonoAlphaFix Reorder TOP for the pixel format ``fmt`` of ImportBuffer.
 
-        script_top_callbacks calls this after it sets par.format in onCook. The path through
-        update_receiver_format does the same step in TOPHandle.set_format.
+        For a callback that sets par.format itself. TOPHandle.set_format does both.
         """
         if import_buffer is not None:
             self._host.wrap_top(import_buffer).sync_mono_alpha_fix(fmt)
@@ -872,7 +976,7 @@ class CUDAIPCExtension:
         self._host.clear_status()
 
     def has_new_frame(self) -> bool:
-        """Return True when the receiver engine has new data or needs to run.
+        """Legacy verb: return True when the receiver engine has new data or needs to run.
 
         Delegates to TDReceiverEngine.has_new_frame() in Receiver mode.
         Always returns True in Sender mode (unused code path there).
@@ -880,7 +984,7 @@ class CUDAIPCExtension:
         return self._engine.has_new_frame()
 
     def wait_for_new_frame(self) -> bool:
-        """Receiver: wait up to the Framewaitms par for the sender's doorbell.
+        """Legacy verb. Receiver: wait up to the Framewaitms par for the sender's doorbell.
 
         Call after has_new_frame() returned False. True means a frame (or a version
         change / shutdown) came within the budget and ImportBuffer must cook.
@@ -1002,9 +1106,9 @@ class CUDAIPCExtension:
     def resync_pars(self) -> bool:
         """Apply the par writes that this extension missed. Return True to be called again.
 
-        The Execute DAT calls this on each frame callback until it returns False. It returns
-        True during the frame of the first call, and False on the first call in a later
-        frame. TouchDesigner runs Frame Start inside loadTox(), before the script that
+        _resync_until_done calls this on each frame callback until it returns False. An older
+        Execute DAT calls it directly. It returns True during the frame of the first call, and
+        False on the first call in a later frame. TouchDesigner runs Frame Start inside loadTox(), before the script that
         called loadTox() writes its pars (seen in TD 2025.33230, 2026-11-23), so one call
         on the first callback finds nothing to apply. All the writes of that script are
         visible on the next frame. A host that cannot tell the frame gets one call.
@@ -1173,23 +1277,15 @@ class CUDAIPCExtension:
         self.request_immediate_reconnect()  # a no-op in Sender mode
 
     def consume_pending_resolution(self) -> tuple | None:
-        """Return (width, height) if resolution update is pending, else None.
-
-        Called from script_top_callbacks.onCook to drive ImportBuffer Script TOP par updates.
-        """
+        """Legacy verb: return (width, height) and clear the flag if a resolution is pending, else None."""
         return self._engine.consume_pending_resolution()
 
     def consume_pending_format(self) -> str | None:
-        """Return the TD par.format string if a pixel-format update is pending, else None.
-
-        Called from script_top_callbacks.onCook (fallback path) to apply par.format changes
-        that were triggered mid-stream by _refresh_on_version_change.  Mirrors
-        consume_pending_resolution — same consume-and-clear semantics.
-        """
+        """Legacy verb: return the par.format string and clear the flag if a format is pending, else None."""
         return self._engine.consume_pending_format()
 
 
-_MODE_DISPLAY_BUFFER = {"Sender": "ExportBuffer", "Receiver": "ImportBuffer"}
+_MODE_DISPLAY_BUFFER = {"Sender": "ExportBuffer", "Receiver": IMPORT_BUFFER_NAME}
 
 
 @dataclass(frozen=True)

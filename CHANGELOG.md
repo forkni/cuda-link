@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-27
+
+### Changed
+
+- **A 16-bit float TOP arrives as 16-bit float.** TouchDesigner does not share a 16-bit float texture
+  with CUDA, so the `.tox` Sender sends it as float32, and both receivers showed a 32-bit texture. The
+  Sender now marks such a stream, and the C++ In TOP (Pixel Format at Use Input) and the `.tox` Receiver
+  make a 16-bit texture from it, with equal pixels. The `.tox` Receiver does the same for a stream that
+  is float16, for example from the C++ Out TOP. The data sent stays float32, and a Python receiver still
+  gets `float32`. Both sides need this version; with an older one the output stays 32-bit. A switch of
+  the source between 16-bit and 32-bit float now opens the stream again. See ADR-0020.
+- **The Python `Importer` and the `.tox` Receiver connect, follow and leave a sender by the same rules.**
+  Each had its own copy of these rules, and the copies were not equal. Now they share one:
+  - The `.tox` Receiver waits while a sender still writes its segment (version 0). Before, it could
+    connect to a segment that was not complete.
+  - The `Importer` waits when a segment has no metadata. Before, it guessed 512x512x4 `float32` until
+    the first frame. It also waits when the size in the metadata is not the size of one frame, and
+    when a memory handle is not written yet. With `reconnect_enabled=False`, `Importer.open()` raises
+    `ProtocolError` for each of them.
+  - When a sender restarts, the `.tox` Receiver closes the old GPU handles before it opens the new
+    ones. Before, it held both rings for a moment.
+
+### Fixed
+
+- **A Python receiver with a fixed `shape` or `dtype` checks it against the sender.** Before, an
+  `ImportSpec` with another size than the sender's gave frames of the requested size. With a larger
+  one, for example after the sender changed to a smaller resolution, a read of the frame went past the
+  end of the sender's memory: wrong pixels or a CUDA error. Now `Importer.open()` and the
+  `get_frame*()` methods raise `FormatMismatchError` (a `ValueError`), which names both formats. When
+  the sender goes back to the fixed format, a later `get_frame*()` call connects again. An
+  `ImportSpec` without `shape` and `dtype` follows the sender, as before. The deprecated `CUDAIPCImporter`
+  now also follows it after `cleanup()` and a new `connect()`.
+- **The `.tox` Receiver converts a float16 stream on the GPU, also without CuPy.** TouchDesigner takes
+  no float16 from CUDA, so the Receiver makes float32 from it, for example for a stream of the C++ Out
+  TOP. Only CuPy did that on the GPU, and TouchDesigner does not ship CuPy: without it, each frame went
+  through the CPU. In a Python test on an RTX 4090 that took 6.5 ms of the main thread per 1080p RGBA
+  frame and 26 ms per 4K frame; now it is 0.02 ms for both. The Receiver uses a small CUDA kernel that
+  the NVIDIA driver compiles, and it no longer uses CuPy. When the GPU has no memory left for the
+  conversion, the Receiver does not connect, writes the error to the Textport and tries again. Before,
+  it went to the CPU.
+- **An `Importer` finds the next sender sooner.** It kept its count of failed connect attempts after it
+  connected. After a long first wait for a sender, it then looked for the next one only at each 120th
+  call. Now the count starts again after each connection, as in the `.tox` Receiver.
+- **A `.tox` Receiver follows a restarted sender that has another slot count.** Before, it kept the old
+  count and read the frame size from the wrong place, so it connected again from the start.
+- **A `.tox` Receiver no longer keeps GPU handles open after some failed connects.** When the open of a
+  later slot failed with an `OSError`, the slots before it stayed open.
+- **A Python or `.tox` Sender uses one check for "does the other sender still run".** The check of the
+  segment and the check of the list of running senders asked Windows in two ways, and the answers could
+  differ. Now a killed sender keeps its name until Windows has fully ended its process, a sender keeps
+  its name when Windows cannot say if it runs, and a sender that exited with code 259 no longer blocks
+  its name.
+- **`Exporter.open()` raises `SenderConflictError` for a name that it may not open.** The sender on that
+  name can run as administrator, for example. Before, it raised a bare `PermissionError`, and only the
+  `.tox` Sender knew that this means a held name. A program that catches `PermissionError` or `OSError`
+  for this case must now catch `SenderConflictError` (a `RuntimeError`). `sender_conflict()` returns the
+  same text and no longer raises for such a name.
+
 ## [2.5.0] - 2026-12-26
 
 ### Added

@@ -33,10 +33,8 @@ import contextlib
 import logging
 import operator
 import os
-import sys
 import threading
 import time
-import weakref
 from collections import deque
 from ctypes import c_void_p
 from multiprocessing.shared_memory import SharedMemory
@@ -62,9 +60,12 @@ from CUDARuntimeTypes import (
     CUDAGraphNode_t,
     CudaIpcError,
     CUDAStream_t,
-    SenderConflictError,
+    SenderConflictError,  # noqa: F401 -- part of this module: the .tox glue imports it from here
 )
-from SenderDirectory import SenderKind
+from SenderDirectory import (
+    _OPEN_EXPORTERS,  # noqa: F401 -- tests/integration/test_cpu_roundtrip.py imports it from here
+    SenderKind,
+)
 from SHMProtocol import (
     EMPTY_SLOT_META,
     IPC_HANDLE_SIZE,
@@ -78,7 +79,6 @@ from SHMProtocol import (
     clear_slot,
     is_valid_num_slots,
     publish_frame,
-    running_sender_pid,
     set_shutdown,
     write_header,
 )
@@ -88,85 +88,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The Exporter of each shm_name in this process, from its name check on. The sender pid in the
-# segment cannot tell two senders of one process apart (two sender COMPs in one TouchDesigner),
-# so this is the check for that case. Weak: an Exporter dropped without close() does not block the name.
-_OPEN_EXPORTERS: weakref.WeakValueDictionary[str, Exporter] = weakref.WeakValueDictionary()
-
 # Seconds that the GPU buffers and the IPC events of a closed Exporter stay valid. A consumer
 # closes its handles when it sees the shutdown flag, at its next poll. A use of a handle after
 # the exporting process freed the memory or destroyed the event is undefined behavior (CUDA IPC
 # docs). The C++ Out TOP has the same margin (cpp_top/src/core/retire_queue.h).
 _IPC_CLOSE_GRACE_S = 0.1
-
-_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-_ERROR_ACCESS_DENIED = 5
-_STILL_ACTIVE = 259
-
-
-def _process_is_running(pid: int) -> bool:
-    """True when a process with this id exists and has not exited.
-
-    The id can belong to a new, unrelated process when the system reused it. A process
-    that this one may not query counts as running.
-    """
-    if pid <= 0:
-        return False
-    if sys.platform == "win32":
-        import ctypes  # noqa: PLC0415 -- Windows only
-        from ctypes import wintypes  # noqa: PLC0415
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
-        try:
-            exit_code = wintypes.DWORD()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return True
-            return exit_code.value == _STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, OverflowError):
-        # OverflowError: the header field is 32 bits unsigned; a value above the system's
-        # pid type is no process id.
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _segment_conflict(shm_name: str, buf: memoryview) -> str | None:
-    """Why the running sender of another process keeps us off this open segment; None when free."""
-    try:
-        sender_pid = running_sender_pid(buf)
-    except (OSError, BufferError, IndexError, ValueError):
-        return None  # an unreadable header names no sender
-    if sender_pid not in (0, os.getpid() & 0xFFFFFFFF) and _process_is_running(sender_pid):
-        return _process_conflict(shm_name, sender_pid)
-    return None
-
-
-def _process_conflict(shm_name: str, pid: int) -> str:
-    """The refusal for a name that process *pid* holds; this process for a C++ Out TOP in it."""
-    if pid == os.getpid():
-        return _in_process_conflict(shm_name)
-    return (
-        f"SharedMemory {shm_name!r} already has a running sender (process {pid}); "
-        "close that sender or use a different shm_name"
-    )
-
-
-def _in_process_conflict(shm_name: str) -> str:
-    return f"SharedMemory {shm_name!r} already has a sender in this process; close it or use a different shm_name"
 
 
 class _RetiredRing:
@@ -238,21 +164,7 @@ def sender_conflict(shm_name: str, kind: SenderKind = SenderKind.PYTHON) -> str 
     text is the one of the ``SenderConflictError`` that ``open()`` raises. The caller must
     not hold the name itself.
     """
-    if _OPEN_EXPORTERS.get(shm_name) is not None:
-        return _in_process_conflict(shm_name)
-    try:
-        existing = SharedMemory(name=shm_name)
-    except FileNotFoundError:
-        pass
-    else:
-        try:
-            conflict = _segment_conflict(shm_name, existing.buf)
-        finally:
-            existing.close()
-        if conflict is not None:
-            return conflict
-    holder = sender_directory.name_holder(shm_name, kind)
-    return None if holder is None else _process_conflict(shm_name, holder)
+    return sender_directory.name_conflict(shm_name, kind)
 
 
 _NVTX_EXPORTER_SLOT_NAMES: tuple[str, ...] = _nvtx.slot_names("cudalink.exporter.slot")
@@ -421,8 +333,8 @@ class Exporter:
         Raises:
             ValueError: dtype or num_slots invalid, or device mismatch.
             RuntimeError: CUDA or SHM allocation failed.
-            SenderConflictError: a running sender holds spec.shm_name (a RuntimeError;
-                raised before any GPU allocation).
+            SenderConflictError: a running sender holds spec.shm_name, or this process may
+                not open that segment (a RuntimeError; raised before any GPU allocation).
             OSError: SHM create/open failed.
         """
         if policy is None:
@@ -472,58 +384,37 @@ class Exporter:
     # Initialization (called only from open())
     # ------------------------------------------------------------------
 
-    def _check_existing_shm(self) -> None:
-        """Reject a name that a running sender holds, or a live segment too small for this
-        layout, before any GPU allocation. Then take the name (_give_name_back() undoes it).
+    def _take_name(self) -> None:
+        """Take the name before any GPU allocation; _give_name_back() undoes it.
 
-        A second sender would write its IPC handles over the first one's (the open below
-        attaches to an existing segment and then writes the header). Three cases:
-        - an Exporter of this process on the same name (_OPEN_EXPORTERS);
-        - a segment whose header names another process as its sender, with the shutdown
-          flag clear, while that process still runs. A sender that closed set the flag; a
-          sender that crashed left a pid that no longer runs. Both leave the name free;
-        - a claim in the sender directory (ADR-0019). It also sees a sender that has no segment
-          yet, and a C++ Out TOP of this process, whose segment names this process.
-
-        The segment is not ours to unlink: another process may still hold it. (On POSIX
-        with Python < 3.13 any attach registers the name with ``resource_tracker``, which
-        unlinks it when this process exits; that applies to every attach in the package.)
+        A second sender would write its IPC handles over the first one's: _initialize() attaches
+        to an existing segment and then writes the header. sender_directory has the rule.
         """
-        name = self._spec.shm_name
-        other = _OPEN_EXPORTERS.get(name)
-        if other is not None and other is not self:
-            raise SenderConflictError(_in_process_conflict(name))
+        self._name_claim = sender_directory.take_name(self._spec.shm_name, self._sender_kind)
+
+    def _check_segment_size(self) -> None:
+        """Reject a free segment that is too small for this layout, before any GPU allocation.
+
+        It is not ours to unlink: another process may still hold it. (On POSIX with
+        Python < 3.13 any attach registers the name with ``resource_tracker``, which unlinks
+        it when this process exits; that applies to every attach in the package.)
+        """
         try:
-            existing = SharedMemory(name=name)
+            existing = SharedMemory(name=self._spec.shm_name)
         except FileNotFoundError:
-            pass
-        else:
-            try:
-                existing_size = existing.size
-                conflict = _segment_conflict(name, existing.buf)
-            finally:
-                existing.close()
-            if conflict is not None:
-                raise SenderConflictError(conflict)
-            required = self._layout.total_size
-            if existing_size < required:
-                raise RuntimeError(
-                    f"Existing SharedMemory {self._spec.shm_name!r} is {existing_size} bytes but "
-                    f"{required} are required for {self._spec.num_slots} slots; "
-                    "close the other producer or use a different shm_name"
-                )
-        # Again, and in one step: a thread of this process can have opened the name since the top.
-        if _OPEN_EXPORTERS.setdefault(name, self) is not self:
-            raise SenderConflictError(_in_process_conflict(name))
-        try:
-            self._name_claim = sender_directory.claim(name, self._sender_kind)
-        except sender_directory.NameHeldError as e:
-            raise SenderConflictError(_process_conflict(name, e.pid)) from None
+            return
+        existing_size = existing.size
+        existing.close()
+        required = self._layout.total_size
+        if existing_size < required:
+            raise RuntimeError(
+                f"Existing SharedMemory {self._spec.shm_name!r} is {existing_size} bytes but "
+                f"{required} are required for {self._spec.num_slots} slots; "
+                "close the other producer or use a different shm_name"
+            )
 
     def _give_name_back(self) -> None:
-        """Undo _check_existing_shm(). Call it after the shutdown flag is set, not before."""
-        if _OPEN_EXPORTERS.get(self._spec.shm_name) is self:
-            del _OPEN_EXPORTERS[self._spec.shm_name]
+        """Undo _take_name(). Call it after the shutdown flag is set, not before."""
         claim, self._name_claim = self._name_claim, None
         if claim is not None:
             claim.release()
@@ -537,7 +428,8 @@ class Exporter:
                 "cudaSetDevice() with a different index before Exporter.open()."
             )
         logger.info("Loaded CUDA runtime on device %d", actual_device)
-        self._check_existing_shm()
+        self._take_name()
+        self._check_segment_size()
 
         # Raises only when the driver reports CUDA IPC as flatly unsupported on this
         # device; Windows WDDM (this project's normal, undocumented-but-validated

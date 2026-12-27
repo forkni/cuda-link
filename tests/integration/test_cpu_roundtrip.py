@@ -91,7 +91,7 @@ def _open_exporter(
     return exp, fake
 
 
-def _restart_producer(shm_name: str) -> tuple[Exporter, FakeCUDAAdapter]:
+def _restart_producer(shm_name: str, **frame: object) -> tuple[Exporter, FakeCUDAAdapter]:
     """Open a new Exporter on a segment whose first producer never closed it.
 
     Stands for a producer that died without close() and was started again: the segment is
@@ -100,7 +100,7 @@ def _restart_producer(shm_name: str) -> tuple[Exporter, FakeCUDAAdapter]:
     with it there, the second open is a SenderConflictError (tests/core/test_second_sender.py).
     """
     _OPEN_EXPORTERS.pop(shm_name, None)
-    return _open_exporter(shm_name)
+    return _open_exporter(shm_name, **frame)
 
 
 def _open_importer(
@@ -122,6 +122,15 @@ def _open_importer(
     spec = ImportSpec(shm_name=shm_name)
     imp = Importer.open(spec, policy=policy, cuda=fake)
     return imp, fake
+
+
+def _restart_with_another_shape(shm_name: str, imp: Importer) -> Exporter:
+    """The producer starts again with (4, 4, 4) frames, and the Importer follows it."""
+    exp, _ = _restart_producer(shm_name, h=4, w=4)
+    assert imp.get_frame_numpy().outcome is ImportOutcome.RECONNECTING
+    assert imp.is_ready()
+    assert imp._format.shape == (4, 4, 4)
+    return exp
 
 
 def _export_frame(exp: Exporter) -> None:
@@ -356,10 +365,9 @@ def test_cpu_only_torch_does_not_block_connect(
                 imp.get_frame()
             assert imp._torch_backend is None
 
-            new_fmt = dataclasses.replace(imp._format, shape=(4, 4, 4))
-            imp._apply_format_change(new_fmt)
+            exp_b = _restart_with_another_shape(temp_shm_name, imp)
             assert imp._torch is None
-            assert imp._format.shape == (4, 4, 4)
+            exp_b.close()
         finally:
             imp.close()
     finally:
@@ -417,9 +425,9 @@ def test_cupy_without_device_does_not_block_connect(
                 imp.get_frame_cupy()
             assert imp._cupy_backend is None
 
-            new_fmt = dataclasses.replace(imp._format, shape=(4, 4, 4))
-            imp._apply_format_change(new_fmt)
+            exp_b = _restart_with_another_shape(temp_shm_name, imp)
             assert imp._cupy is None
+            exp_b.close()
         finally:
             imp.close()
     finally:
@@ -429,7 +437,7 @@ def test_cupy_without_device_does_not_block_connect(
 def test_torch_views_are_built_on_the_spec_device(
     temp_shm_name: str, shared_memory_cleanup: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """_connect() and a format change must build the torch views on ImportSpec.device,
+    """A connect and a format change must build the torch views on ImportSpec.device,
     not on torch's current device (a hidden per-frame copy on a multi-GPU host)."""
     devices: list[int] = []
 
@@ -453,8 +461,9 @@ def test_torch_views_are_built_on_the_spec_device(
         imp = Importer.open(spec, policy=ImportPolicy.for_testing(), cuda=FakeCUDAAdapter(device=1))
         try:
             assert devices == [1]
-            imp._apply_format_change(dataclasses.replace(imp._format, shape=(4, 4, 4)))
+            exp_b = _restart_with_another_shape(temp_shm_name, imp)
             assert devices == [1, 1]
+            exp_b.close()
         finally:
             imp.close()
     finally:
@@ -502,10 +511,10 @@ def test_version_changed_when_producer_reopens_live_segment(
 
 def test_importer_reconnecting_on_version_change(temp_shm_name: str, shared_memory_cleanup: list[str]) -> None:
     """When the producer re-initializes (version bump), the importer returns RECONNECTING
-    and then _reinitialize() picks up the new version.
+    and has opened the new ring.
 
     Pins the reset of _last_write_idx on reconnect:
-    - _reinitialize resets _last_write_idx to 0, since the new producer restarts write_idx at 0.
+    - The reopen resets _last_write_idx to 0, since the new producer restarts write_idx at 0.
     - After version change and one reconnect, the first export from the new producer
       yields NEW_FRAME instead of being dropped as NO_FRAME (write_idx=1 == stale 1).
     """
@@ -523,12 +532,12 @@ def test_importer_reconnecting_on_version_change(temp_shm_name: str, shared_memo
             # Restart the producer on the same SHM → version bumps to 2, write_idx reset to 0.
             exp_b, _ = _restart_producer(temp_shm_name)
             try:
-                # Next call sees VERSION_CHANGED and triggers _reinitialize → RECONNECTING.
+                # Next call sees VERSION_CHANGED and opens the new ring → RECONNECTING.
                 r2 = imp.get_frame_numpy()
                 assert r2.outcome is ImportOutcome.RECONNECTING
                 assert imp._conn.ipc_version == 2
 
-                # _reinitialize resets _last_write_idx for the new producer.
+                # The new producer starts at write_idx 0 again.
                 assert imp._last_write_idx == 0
 
                 # First B export: write_idx=1 != _last_write_idx=0 → NEW_FRAME, not dropped.
@@ -553,7 +562,7 @@ def test_pipelined_drains_and_reprimes_on_reconnect(temp_shm_name: str, shared_m
     """d2h_pipelined=True across a producer restart: drain before handle close, then re-prime.
 
     Pipelined mode leaves one async D2H copy in flight after every get_frame_numpy().
-    On version change _reinitialize() must:
+    On version change the Importer must:
     - synchronize the D2H stream BEFORE cudaIpcCloseMemHandle releases the copy's
       source mapping (CUDA 719-class source-lifetime race otherwise), and
     - reset priming so the first frame of the new session is a priming call

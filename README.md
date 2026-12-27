@@ -129,8 +129,9 @@ from cuda_link import Importer, ImportSpec, ImportOutcome
 importer = Importer.open(
     ImportSpec(
         shm_name="my_texture_ipc",
-        shape=(1080, 1920, 4),  # height, width, channels (RGBA) — or None for auto-detect
-        dtype="float32",  # "float32", "float16", "uint8" — or None for auto-detect
+        # shape and dtype follow the sender. Fix them, for example shape=(1080, 1920, 4)
+        # (height, width, channels) and dtype="uint8", only to refuse any other format:
+        # open() and get_frame*() then raise FormatMismatchError.
         timeout_ms=5000.0,  # Wait up to 5s for producer to appear (default)
     )
 )
@@ -190,8 +191,9 @@ shows the zero-copy rule in a real loop.
 **What a TD source arrives as.** 8-bit RGBA TOPs arrive in **B, G, R, A** channel order
 (that is how TD's `cudaMemory()` returns them; the Sender sets `FLAGS_BGRA` in the SHM
 header). 16-bit and 32-bit RGBA arrive as R, G, B, A. **Float16 TOPs arrive as `float32`**:
-TD converts them on the GPU, losslessly. 10-bit and 11-bit packed formats can't be shared,
-and the COMP tints yellow until you change the source TOP's pixel format. Full matrix:
+TD converts them on the GPU, losslessly, and a TouchDesigner receiver makes them 16-bit again.
+10-bit and 11-bit packed formats can't be shared, and the COMP tints yellow until you change the
+source TOP's pixel format. Full matrix:
 [ARCHITECTURE.md → pixel format compatibility](docs/ARCHITECTURE.md).
 
 ### 3. Python → TouchDesigner (AI Output)

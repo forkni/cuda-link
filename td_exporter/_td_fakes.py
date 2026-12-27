@@ -91,7 +91,6 @@ class FakeTOPHandle(TOPHandle):
         self._cuda_data_type = cuda_data_type
         self.format_set: list[str] = []
         self.copy_cuda_calls: list[tuple] = []
-        self.copy_numpy_calls: list[Any] = []
         self.resolution_set: list[tuple[int, int]] = []
         self.cook_calls: list[bool] = []
         self.cuda_memory_calls: list[tuple[Any, str | None]] = []  # (stream, pixel_format)
@@ -123,8 +122,9 @@ class FakeTOPHandle(TOPHandle):
     def cook(self, force: bool = False) -> None:
         self.cook_calls.append(force)
 
-    def set_format(self, fmt: str) -> None:
+    def set_format(self, fmt: str) -> bool:
         self.format_set.append(fmt)
+        return True
 
     def sync_mono_alpha_fix(self, fmt: str) -> None:
         """No sibling TOPs in the fake: set_format records the format, nothing else to do."""
@@ -132,11 +132,9 @@ class FakeTOPHandle(TOPHandle):
     def copy_cuda_memory(self, ptr: int, size: int, shape: Any, *, stream: int) -> None:
         self.copy_cuda_calls.append((ptr, size, shape, stream))
 
-    def copy_numpy_array(self, arr: Any) -> None:
-        self.copy_numpy_calls.append(arr)
-
-    def set_resolution(self, width: int, height: int) -> None:
+    def set_resolution(self, width: int, height: int) -> bool:
         self.resolution_set.append((width, height))
+        return True
 
     def is_valid(self) -> bool:
         return True
@@ -162,6 +160,7 @@ class FakeTDHost(TDHost):
         self.display_buffers: list[str] = []  # set_display_buffer() targets, in call order
         self.has_display_buffer = True  # False: a COMP with no `bg` Select TOP
         self.wrapped_tops: list[Any] = []
+        self.cooked_ops: list[str] = []  # cook_op() names, in call order
         self.cuda_shapes: list[FakeCUDAMemoryShape] = []
         # Records every status/tint side-effect call as (kind, msg); kind is one of
         # "warning" / "error" / "info" / "clear" (msg None), or "clear_condition" (msg = the key).
@@ -203,6 +202,9 @@ class FakeTDHost(TDHost):
 
     def find_top(self, name: str) -> FakeTOPHandle | None:
         return self._tops.get(name)
+
+    def cook_op(self, name: str) -> None:
+        self.cooked_ops.append(name)
 
     def wrap_top(self, top: Any) -> FakeTOPHandle:
         """Return a FakeTOPHandle wrapping *top* (or a new default one for tests)."""

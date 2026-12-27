@@ -94,7 +94,7 @@ void Parameters::setup(TD::OP_ParameterManager* manager) {
         // published yet, block up to this many ms on the producer's publish doorbell
         // instead of instantly re-displaying the previous texture. Converts phase-aliasing
         // repeat frames (publish landing just after the read moment) into slightly-later
-        // fresh frames. See CudaLinkInTOP::waitForFreshFrame() for the caveats.
+        // fresh frames. See CudaLinkInTOP::waitDoorbell() for the caveats.
         TD::OP_NumericParameter p;
         p.name = FramewaitName;
         p.label = FramewaitLabel;

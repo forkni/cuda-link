@@ -83,6 +83,7 @@ FORMAT_KIND_FLOAT: int = 2  # cudaChannelFormatKindFloat
 FLAGS_BFLOAT16: int = 0x0001  # bit0: bfloat16 (kind=Float, bits=16)
 FLAGS_MONO_ALPHA: int = 0x0002  # bit1: 2-channel source is mono+alpha, not RG
 FLAGS_BGRA: int = 0x0004  # bit2: 4-channel uint8 source is BGRA-ordered, not RGBA
+FLAGS_FLOAT16_SOURCE: int = 0x0008  # bit3: float32 data, converted from a float16 source (ADR-0020)
 
 
 class _DtypeEntry(NamedTuple):

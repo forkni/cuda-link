@@ -78,12 +78,14 @@ class TOPHandle(Protocol):
         Updates immediately on format change; use for dtype detection, not pixelFormat."""
         ...
 
-    def set_format(self, fmt: str) -> None:
-        """Write top.par.format = fmt, then call sync_mono_alpha_fix(fmt)."""
+    def set_format(self, fmt: str) -> bool:
+        """Write top.par.format = fmt, then call sync_mono_alpha_fix(fmt). False: the par was not set."""
         ...
 
     def sync_mono_alpha_fix(self, fmt: str) -> None:
-        """Enable the sibling MonoAlphaFix Reorder TOP for a monoalpha ``fmt``, else bypass it.
+        """Enable the sibling MonoAlphaFix Reorder TOP for a monoalpha or 16-bit float ``fmt``.
+
+        It is bypassed for every other format.
 
         The 'bg' Select TOP (node viewer image) reads MonoAlphaFix while it is enabled.
         """
@@ -93,12 +95,11 @@ class TOPHandle(Protocol):
         """Call script_top.copyCUDAMemory(ptr, size, shape, stream=stream)."""
         ...
 
-    def copy_numpy_array(self, arr: Any) -> None:
-        """Call script_top.copyNumpyArray(arr)."""
-        ...
+    def set_resolution(self, width: int, height: int) -> bool:
+        """Set Script TOP to custom resolution: outputresolution=9, resolutionw, resolutionh.
 
-    def set_resolution(self, width: int, height: int) -> None:
-        """Set Script TOP to custom resolution: outputresolution=9, resolutionw, resolutionh."""
+        False: the TOP has no such par. A RuntimeError of the write goes to the caller.
+        """
         ...
 
     def cook(self, force: bool = False) -> None:
@@ -161,6 +162,13 @@ class TDHost(Protocol):
 
     def find_top(self, name: str) -> TOPHandle | None:
         """Return ownerComp.op(name) wrapped as a TOPHandle, or None."""
+        ...
+
+    def cook_op(self, name: str) -> None:
+        """Force-cook ownerComp.op(name), an operator of any family.
+
+        Never raises. A COMP without the operator is left as it is.
+        """
         ...
 
     def wrap_top(self, top: Any) -> TOPHandle:
@@ -229,8 +237,14 @@ class TDHost(Protocol):
 
 # Reorder TOP between ImportBuffer and out1. copyCUDAMemory makes an RG texture from every
 # 2-channel CUDAMemoryShape (the shape has no Mono+Alpha layout), so for a Mono+Alpha stream
-# this TOP moves G to alpha and copies R to RGB, on the GPU. For all other formats it is bypassed.
+# this TOP moves G to alpha and copies R to RGB, on the GPU. copyCUDAMemory also makes a 32-bit
+# texture from float32 data, whatever par.format of ImportBuffer says, and a Null or Out TOP
+# passes it on (tested in TD 2025.33550), so for a 16-bit float format this TOP makes the 16-bit
+# texture. For all other formats it is bypassed.
 MONO_ALPHA_FIX_NAME = "MonoAlphaFix"
+_REORDER_CHANNEL_PARS = ("outputredchan", "outputgreenchan", "outputbluechan", "outputalphachan")
+_MONO_ALPHA_CHANNELS = ("red", "red", "red", "green")
+_SAME_CHANNELS = ("red", "green", "blue", "alpha")
 # Select TOP that the COMP uses as its node viewer image (ExportBuffer or ImportBuffer).
 VIEWER_SELECT_NAME = "bg"
 
@@ -274,10 +288,13 @@ class RealTOPHandle(TOPHandle):
             else:
                 self._top.cook()
 
-    def set_format(self, fmt: str) -> None:
+    def set_format(self, fmt: str) -> bool:
+        done = False
         with contextlib.suppress(AttributeError, RuntimeError):
             self._top.par.format = fmt
+            done = True
         self.sync_mono_alpha_fix(fmt)
+        return done
 
     def sync_mono_alpha_fix(self, fmt: str) -> None:
         # Exception, not (AttributeError, RuntimeError): td.tdError derives from Exception only,
@@ -287,13 +304,16 @@ class RealTOPHandle(TOPHandle):
             fix = self._top.parent().op(MONO_ALPHA_FIX_NAME)
             if fix is None:
                 return  # a COMP built before 2.0: the output stays RG
-            wanted = fmt.startswith("monoalpha")
+            mono_alpha = fmt.startswith("monoalpha")
+            wanted = mono_alpha or fmt.endswith("16float")
             if wanted:
                 fix.par.format = fmt
+                channels = _MONO_ALPHA_CHANNELS if mono_alpha else _SAME_CHANNELS
+                for par, channel in zip(_REORDER_CHANNEL_PARS, channels):
+                    setattr(fix.par, par, channel)
             fix.bypass = not wanted
-            # The node viewer image ('bg' Select TOP) follows: MonoAlphaFix for a Mono+Alpha
-            # stream, ImportBuffer for all others. In Sender mode it shows ExportBuffer and
-            # is left alone.
+            # The node viewer image ('bg' Select TOP) follows: MonoAlphaFix while it is in use,
+            # else ImportBuffer. In Sender mode it shows ExportBuffer and is left alone.
             bg = self._top.parent().op(VIEWER_SELECT_NAME)
             if bg is not None and bg.par.top.eval() in (self._top, fix):
                 bg.par.top = MONO_ALPHA_FIX_NAME if wanted else self._top.name
@@ -301,14 +321,14 @@ class RealTOPHandle(TOPHandle):
     def copy_cuda_memory(self, ptr: int, size: int, shape: Any, *, stream: int) -> None:
         self._top.copyCUDAMemory(ptr, size, shape, stream=stream)
 
-    def copy_numpy_array(self, arr: Any) -> None:
-        self._top.copyNumpyArray(arr)
-
-    def set_resolution(self, width: int, height: int) -> None:
-        with contextlib.suppress(AttributeError):
+    def set_resolution(self, width: int, height: int) -> bool:
+        try:
             self._top.par.outputresolution = 9  # Custom Resolution mode
             self._top.par.resolutionw = width
             self._top.par.resolutionh = height
+        except AttributeError:
+            return False
+        return True
 
     def is_valid(self) -> bool:
         try:
@@ -427,6 +447,13 @@ class RealTDHost(TDHost):
             return RealTOPHandle(top) if top is not None else None
         except (AttributeError, RuntimeError):
             return None
+
+    def cook_op(self, name: str) -> None:
+        # Exception: td.tdError derives from Exception only, and a frame callback must never raise.
+        with contextlib.suppress(Exception):
+            target = self._comp.op(name)
+            if target is not None:
+                target.cook(force=True)
 
     def wrap_top(self, top: Any) -> RealTOPHandle:
         """Wrap a raw TD TOP operator as a RealTOPHandle."""

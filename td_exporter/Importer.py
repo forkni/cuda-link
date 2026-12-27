@@ -7,6 +7,9 @@ Importer.open() is the single entry point. It returns a fully-initialized
 Importer ready for get_frame*() calls. Each method returns an ImportResult
 typed to the backend (torch.Tensor, np.ndarray, cp.ndarray).
 
+ReceiverSession is the receiver side of the wire protocol: connect, new frame, restart, shutdown,
+crash, teardown. The Importer and the .tox Receiver (td_exporter/TDReceiver.py) each have one.
+
 Value objects (moved from cuda_ipc_importer.py, interface unchanged):
     Format          — parsed frame geometry + dtype; from_shm / from_overrides.
     IPCConnection   — live CUDA IPC connection (SHM handle, per-slot ptrs + events).
@@ -28,7 +31,7 @@ import sys
 import time
 from dataclasses import dataclass
 from multiprocessing.shared_memory import SharedMemory
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Protocol, TypeVar
 
 import Doorbell as _doorbell
 import NVTXShim as _nvtx
@@ -42,6 +45,7 @@ from FrameProfile import STATS_LOG_EVERY
 from CUDARuntimeTypes import (
     IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
     CudaIpcError,
+    FormatMismatchError,
     IncompatiblePeerError,
     IPCEventOpenError,
     ProducerTimeoutError,
@@ -343,7 +347,7 @@ class Format:
         zeros participate in the auto-generated ``__eq__``, so do NOT use
         ``fmt_a == fmt_b`` to detect layout changes between an override-derived
         and an SHM-derived Format — use ``fmt_a.layout_differs_from(fmt_b)``
-        instead (see ``_reinitialize`` for the established precedent).
+        instead (see ``Importer._build_views``).
         """
         height, width, num_comps = shape
         try:
@@ -379,8 +383,8 @@ class Format:
 class IPCConnection:
     """Live CUDA IPC connection — runtime, SHM handle, per-slot GPU resources, layout.
 
-    Mutable: dev_ptrs/ipc_events/ipc_handles are populated slot-by-slot during
-    _open_ipc_slots(), then nulled in-place by close_ipc_handles() / close().
+    Mutable: ReceiverSession populates dev_ptrs/ipc_events/ipc_handles slot by slot,
+    then close_ipc_handles() / close() null them in place.
     """
 
     cuda: ImporterCudaPort
@@ -425,6 +429,10 @@ class IPCConnection:
         if self.sender_watch is not None:
             self.sender_watch.close()
             self.sender_watch = None
+
+    def sender_exited(self) -> bool:
+        """True when the watched process of the sender has ended."""
+        return self.sender_watch is not None and self.sender_watch.exited()
 
     def close(self) -> None:
         """Close IPC handles and SharedMemory. Idempotent."""
@@ -719,7 +727,7 @@ class NumpyBuffers:
 
         Pipelined mode leaves one async copy in flight after each materialize();
         callers must drain before freeing the pinned destination (close) or
-        closing the IPC source mapping (Importer._reinitialize) — otherwise the
+        closing the IPC source mapping (Importer._leave_ring) — otherwise the
         copy can still be running when its endpoint is released (CUDA 719-class
         source-lifetime race).
         """
@@ -788,10 +796,44 @@ class NumpyBuffers:
 
 
 # ---------------------------------------------------------------------------
-# Connect helpers — shared by the Importer and the .tox Receiver (TDReceiver.py)
+# Connect helpers
 # ---------------------------------------------------------------------------
-# Plain functions with typed results and no logging: each caller keeps its own log
-# text, its own exceptions and its own rollback.
+# Plain functions with typed results and no logging. ReceiverSession uses them, and so does the
+# .tox Receiver of each older component down to the glue floor (ADR-0018): it imports
+# BackoffNotice, Format, HeaderFault, SlotEventOpenError, _RetryState, check_header, open_slot and
+# read_slot_handle_bytes. Keep their names, arguments and results until the floor rises.
+
+
+class ConnectFault(enum.Enum):
+    """What a receiver could not connect to: ``fault`` of the exception of ReceiverSession.connect().
+
+    For a receiver with its own words for the user. An exception without a fault did not come from
+    the segment (the CUDA runtime, the consumer of the session).
+    """
+
+    NO_SEGMENT = "no_segment"
+    UNREADABLE_HEADER = "unreadable_header"
+    INCOMPATIBLE = "incompatible"  # another protocol version, or a sender in this process
+    BAD_NUM_SLOTS = "bad_num_slots"
+    UNREADABLE_SHUTDOWN_FLAG = "unreadable_shutdown_flag"
+    SHUT_DOWN = "shut_down"
+    NOT_PUBLISHED = "not_published"  # version 0
+    SENDER_ENDED = "sender_ended"
+    NO_METADATA = "no_metadata"
+    EMPTY_METADATA = "empty_metadata"
+    WRONG_SIZE = "wrong_size"
+    NO_MEM_HANDLE = "no_mem_handle"
+    MEM_HANDLE_OPEN = "mem_handle_open"
+    EVENT_HANDLE_OPEN = "event_handle_open"
+
+
+_AnyError = TypeVar("_AnyError", bound=Exception)
+
+
+def _with_fault(error: _AnyError, fault: ConnectFault, **detail: object) -> _AnyError:
+    """Put ``fault`` on the error of a connect, and the values that a text about it needs."""
+    error.__dict__.update(fault=fault, detail=detail)
+    return error
 
 
 class HeaderFault(enum.Enum):
@@ -832,6 +874,34 @@ def check_header(buf: Any, current_pid: int) -> HeaderCheck:
     num_slots = read_num_slots(buf)
     fault = None if is_valid_num_slots(num_slots) else HeaderFault.BAD_NUM_SLOTS
     return HeaderCheck(fault, magic=magic, num_slots=num_slots, ipc_version=ipc_version)
+
+
+def read_format(buf: Any, num_slots: int) -> Format:
+    """The frame format that the metadata of a segment names.
+
+    Raises ProtocolError for metadata that no sender publishes: a sender writes it before the
+    version, and its data_size is always the size of one frame.
+    """
+    try:
+        md = Metadata.read_from(buf, SHMLayout(num_slots))
+    except (struct.error, ValueError, IndexError) as e:
+        raise _with_fault(ProtocolError(f"Cannot read the frame metadata: {e}"), ConnectFault.NO_METADATA) from e
+    if 0 in (md.width, md.height, md.num_comps, md.bits_per_comp, md.data_size):
+        raise _with_fault(
+            ProtocolError("Producer has not written the frame metadata yet — SharedMemory is not ready"),
+            ConnectFault.EMPTY_METADATA,
+        )
+    if md.data_size != md.expected_size:
+        raise _with_fault(
+            ProtocolError(
+                f"Frame metadata does not agree: {md.width}x{md.height}x{md.num_comps} with {md.bits_per_comp} bits "
+                f"is {md.expected_size} bytes, but data_size is {md.data_size}"
+            ),
+            ConnectFault.WRONG_SIZE,
+            expected_size=md.expected_size,
+            data_size=md.data_size,
+        )
+    return Format.from_metadata(md)
 
 
 @dataclass(frozen=True)
@@ -912,10 +982,7 @@ class BackoffNotice(enum.Enum):
 
 @dataclass
 class _RetryState:
-    """Retry policy and transient counters for the connection-attempt loop.
-
-    The .tox Receiver uses this class too (RetryState in td_exporter/TDReceiver.py is an alias).
-    """
+    """Retry policy and transient counters for the connection-attempt loop."""
 
     connect_attempts: int = 0
     max_connect_attempts: int = 20
@@ -951,6 +1018,370 @@ class _RetryState:
         self.connect_attempts = 0
         self.frames_since_last_retry = 0
         self.retry_interval_frames = 1
+
+
+# ---------------------------------------------------------------------------
+# Receiver session
+# ---------------------------------------------------------------------------
+
+
+class SessionState(enum.Enum):
+    """What ReceiverSession.poll() found."""
+
+    NEW_FRAME = "new_frame"
+    NO_FRAME = "no_frame"
+    WAITING = "waiting"  # not connected: no attempt was due, or the attempt failed (``error``)
+    RESTARTED = "restarted"  # the sender started again. With an ``error``, its new ring did not open
+    SHUTDOWN = "shutdown"  # the sender closed
+    CRASHED = "crashed"  # the sender's process ended without a shutdown flag
+
+
+class SessionStep(NamedTuple):
+    """Result of ReceiverSession.poll(). ``slot``, ``write_idx`` and ``meta`` belong to NEW_FRAME."""
+
+    state: SessionState
+    slot: int = -1
+    write_idx: int = 0
+    meta: SlotMeta = EMPTY_SLOT_META
+    error: Exception | None = None  # why a connect or a restart failed
+    notice: BackoffNotice | None = None  # what to log about the wait after a failed connect
+
+
+_WAITING = SessionStep(SessionState.WAITING)
+_NO_FRAME = SessionStep(SessionState.NO_FRAME)
+_RESTARTED = SessionStep(SessionState.RESTARTED)
+_SHUTDOWN = SessionStep(SessionState.SHUTDOWN)
+_CRASHED = SessionStep(SessionState.CRASHED)
+
+# A connect that fails with one of these is tried again. Other exceptions are bugs and go to the caller.
+_CONNECT_ERRORS = (RuntimeError, ValueError, OSError)
+
+
+@dataclass(frozen=True)
+class SessionConsumer:
+    """The part of a receiver in its ReceiverSession: what it does with each ring of the sender.
+
+    ``accept(fmt)`` looks at the sender's format before any GPU handle opens. ``attach(conn, fmt)``
+    gets the open handles and builds what the frames need. An exception from one of them fails the
+    connect, and the session closes everything again.
+
+    ``detach()`` lets go of everything that reads through the handles, which close just after it.
+    It is also called after a connect that failed, so attach() may not have run to its end.
+    """
+
+    accept: Callable[[Format], None]
+    attach: Callable[[IPCConnection, Format], None]
+    detach: Callable[[], None]
+
+
+class ReceiverSession:
+    """A receiver's link to one segment name, from its first connect attempt until close().
+
+    poll() is the receiver side of the wire protocol: it connects to the live sender with a
+    growing wait between the attempts, follows it through a restart, and lets go of it after a
+    shutdown or a crash. Then it looks for the next sender.
+    """
+
+    def __init__(
+        self,
+        shm_name: str,
+        get_cuda: Callable[[], ImporterCudaPort],
+        consumer: SessionConsumer,
+        retry: _RetryState,
+        *,
+        reconnects: bool = True,
+    ) -> None:
+        self._shm_name = shm_name
+        self._get_cuda = get_cuda
+        self._consumer = consumer
+        self.retry = retry
+        # False: poll() makes no connect attempt, until a restart that fails turns it on.
+        self.reconnects = reconnects
+        self.conn: IPCConnection | None = None
+        self.fmt: Format | None = None
+        self.last_write_idx = 0
+        self._prev_write_idx = 0  # last_write_idx before the latest new frame
+        self._undelivered_idx: int | None = None  # the frame of give_back()
+
+    def connect(self) -> None:
+        """Connect to the live sender now. Does nothing when connected.
+
+        A failure raises, and everything that this call opened is closed again. ``fault`` of the
+        exception says what was wrong with the segment (ConnectFault).
+        """
+        if self.conn is not None:
+            return
+        cuda = self._get_cuda()
+        try:
+            shm = SharedMemory(name=self._shm_name)
+        except FileNotFoundError as e:
+            logger.debug("SharedMemory %r not found", self._shm_name)
+            _with_fault(e, ConnectFault.NO_SEGMENT)
+            raise
+        logger.info("Opened SharedMemory: %s", self._shm_name)
+        try:
+            self._open_ring(shm, cuda)
+        except BaseException:
+            with contextlib.suppress(OSError, BufferError):
+                shm.close()
+            raise
+
+    def adopt(self, conn: IPCConnection, fmt: Format, last_write_idx: int = 0) -> None:
+        """Take over a connection that the caller opened. The consumer is not called."""
+        self.conn = conn
+        self.fmt = fmt
+        self.last_write_idx = last_write_idx
+
+    def needs_poll(self) -> bool:
+        """False when poll() would find nothing: connected, no new frame, and a live sender.
+
+        A few reads of the segment, for a receiver that can skip its work then. Takes nothing.
+        """
+        conn = self.conn
+        if conn is None:
+            return True
+        try:
+            buf = conn.shm_handle.buf
+            return (
+                read_write_idx(buf) != self.last_write_idx
+                or read_version(buf) != conn.ipc_version
+                or buf[conn.shutdown_offset] != 0
+                or conn.sender_exited()
+            )
+        except (AttributeError, struct.error, ValueError, IndexError, OSError):
+            return True  # the segment cannot be read: poll() decides
+
+    def poll(self) -> SessionStep:
+        """One frame of the receiver: connect when that is due, then look for a new frame."""
+        if self.conn is None:
+            if not self.reconnects or not self.retry.tick():
+                return _WAITING
+            try:
+                self.connect()
+            except _CONNECT_ERRORS as e:
+                return SessionStep(SessionState.WAITING, error=e, notice=self.retry.back_off())
+
+        try:
+            found = self._acquire()
+            sender_exited = self._nothing_new(found) and self.conn.sender_exited()
+            if sender_exited:
+                # The sender may have written between the read above and its exit (a frame,
+                # the shutdown flag), or a new sender may have started. Read once more.
+                found = self._acquire()
+        except (OSError, BufferError) as e:
+            logger.debug("SHM buffer inaccessible: %s", e)
+            return _NO_FRAME
+
+        if sender_exited and self._nothing_new(found):
+            self.close()
+            return _CRASHED
+        if found.state is SlotState.NEW_FRAME:
+            self._prev_write_idx = self.last_write_idx
+            self.last_write_idx = found.write_idx
+            return SessionStep(SessionState.NEW_FRAME, found.slot, found.write_idx, found.slot_meta)
+        if found.state is SlotState.SHUTDOWN:
+            self.close()
+            return _SHUTDOWN
+        if found.state is SlotState.VERSION_CHANGED:
+            return self._follow_restart(found.new_version)
+        return _NO_FRAME
+
+    def give_back(self) -> None:
+        """The frame of the last poll() was not delivered: the next poll() gives it again."""
+        self._undelivered_idx = self.last_write_idx
+        self.last_write_idx = self._prev_write_idx
+
+    def give_back_unsignaled(self) -> SessionState:
+        """The event of the last poll()'s frame did not signal in time. Give the frame back.
+
+        A sender that died after it announced the frame never signals the event, and the pending
+        frame keeps poll() from asking for the process. So this asks:
+
+        NEW_FRAME: the event can still signal, and the next poll() gives the frame again.
+        CRASHED: the sender ended and left the frame behind.
+        NO_FRAME: before its end the sender closed or wrote a newer frame, or a new sender
+        started. The next poll() reads that.
+        """
+        unsignaled = self.last_write_idx
+        self.last_write_idx = self._prev_write_idx
+        if not self.conn.sender_exited():
+            return SessionState.NEW_FRAME
+        found = self._acquire()
+        if found.state is SlotState.NEW_FRAME and found.write_idx == unsignaled:
+            self.close()
+            return SessionState.CRASHED
+        return SessionState.NO_FRAME
+
+    def close(self) -> None:
+        """Let go of the sender. A later poll() looks for a sender again, at once. Idempotent."""
+        conn, self.conn, self.fmt = self.conn, None, None
+        if conn is not None:
+            self._close_ring(conn)
+            conn.close()
+        # The attempts before this connection say nothing about the next sender.
+        self.retry.reset()
+
+    # ------------------------------------------------------------------
+    # The ring of the sender
+    # ------------------------------------------------------------------
+
+    def _open_ring(self, shm: SharedMemory, cuda: ImporterCudaPort) -> None:
+        """Check what the sender published, then open its ring: at a connect and after a restart."""
+        ipc_version, num_slots = self._read_header(shm.buf)
+        layout = SHMLayout(num_slots)
+        sender_pid = read_sender_pid(shm.buf)
+        conn = IPCConnection(
+            cuda=cuda,
+            shm_handle=shm,
+            ipc_version=ipc_version,
+            num_slots=num_slots,
+            ipc_handles=[None] * num_slots,
+            dev_ptrs=[None] * num_slots,
+            ipc_events=[None] * num_slots,
+            layout=layout,
+            shutdown_offset=layout.shutdown_offset,
+            # Open from this first check until the connection closes, so that the system cannot
+            # give the process id to another process.
+            sender_watch=_doorbell.ProcessWatch(sender_pid),
+        )
+        try:
+            # A crash leaves the segment without a shutdown flag, and its handles lead nowhere.
+            if conn.sender_exited():
+                raise _with_fault(
+                    ProtocolError(f"Producer process {sender_pid} has ended — SharedMemory is stale"),
+                    ConnectFault.SENDER_ENDED,
+                    pid=sender_pid,
+                )
+            self._check_shutdown_flag(shm.buf, layout)
+            fmt = read_format(shm.buf, num_slots)
+            self._consumer.accept(fmt)
+            self._open_slots(conn)
+            self._consumer.attach(conn, fmt)
+        except BaseException:
+            self._close_ring(conn)
+            raise
+        self.conn, self.fmt = conn, fmt
+        # A sender counts write_idx from scratch at each start: with the index of the ring before
+        # it, the first frame would read as already consumed.
+        self.last_write_idx = self._prev_write_idx = 0
+        self._undelivered_idx = None
+
+    @staticmethod
+    def _read_header(buf: Any) -> tuple[int, int]:
+        """Validate the header. Returns (ipc_version, num_slots)."""
+        header = check_header(buf, _current_pid())
+        if header.fault is HeaderFault.UNREADABLE:
+            # ProtocolError is a ValueError, so poll() takes it as one more failed attempt.
+            # A bare struct.error went through it.
+            raise _with_fault(
+                ProtocolError(f"Cannot read the SHM header: {header.error}"), ConnectFault.UNREADABLE_HEADER
+            ) from header.error
+        if header.fault is HeaderFault.BAD_MAGIC:
+            raise _with_fault(IncompatiblePeerError(protocol_mismatch_message(header.magic)), ConnectFault.INCOMPATIBLE)
+        if header.fault is HeaderFault.SAME_PROCESS:
+            raise _with_fault(IncompatiblePeerError(SAME_PROCESS_MESSAGE), ConnectFault.INCOMPATIBLE)
+        if header.fault is HeaderFault.BAD_NUM_SLOTS:
+            raise _with_fault(
+                ProtocolError(f"Invalid num_slots={header.num_slots} in SHM (expected 1–{MAX_SLOTS})"),
+                ConnectFault.BAD_NUM_SLOTS,
+                num_slots=header.num_slots,
+            )
+        # The version is the last write of a sender's start: at 0 the rest is not complete.
+        if header.ipc_version == 0:
+            raise _with_fault(
+                ProtocolError("Producer has not published yet — SharedMemory is not ready"), ConnectFault.NOT_PUBLISHED
+            )
+        logger.info("Ring buffer with %d slots (v%d)", header.num_slots, header.ipc_version)
+        return header.ipc_version, header.num_slots
+
+    @staticmethod
+    def _check_shutdown_flag(buf: Any, layout: SHMLayout) -> None:
+        """Refuse a sender that closed. Its process can still run, and open the segment again."""
+        try:
+            shutdown_flag = buf[layout.shutdown_offset]
+        except (OSError, BufferError, IndexError) as e:
+            raise _with_fault(
+                CudaIpcError(f"Could not read shutdown flag: {e}"), ConnectFault.UNREADABLE_SHUTDOWN_FLAG
+            ) from e
+        if shutdown_flag == 1:
+            raise _with_fault(
+                ProtocolError("Producer shutdown flag set — SharedMemory is stale"), ConnectFault.SHUT_DOWN
+            )
+
+    @staticmethod
+    def _open_slots(conn: IPCConnection) -> None:
+        """Open the memory handle and the event handle of each slot into ``conn``."""
+        for slot in range(conn.num_slots):
+            raw = read_slot_handle_bytes(conn.shm_handle.buf, conn.layout, slot)
+            if not raw.has_mem:
+                raise _with_fault(
+                    ProtocolError(f"Producer has not written the memory handle of slot {slot} yet"),
+                    ConnectFault.NO_MEM_HANDLE,
+                    slot=slot,
+                )
+            logger.debug("Slot %d IPC read handle prefix: %s...", slot, raw.mem[:16].hex())
+            try:
+                conn.ipc_handles[slot], conn.dev_ptrs[slot], conn.ipc_events[slot] = open_slot(conn.cuda, raw)
+            except SlotEventOpenError as e:
+                # A published event that won't open leaves the wait with nothing to
+                # order against the producer, so every frame would be read unsynced.
+                # Fail the connect instead of degrading silently.
+                conn.ipc_handles[slot], conn.dev_ptrs[slot] = e.ipc_handle, e.dev_ptr
+                raise _with_fault(
+                    IPCEventOpenError(
+                        f"Failed to open IPC event for slot {slot}: {e.cause}", code=getattr(e.cause, "code", None)
+                    ),
+                    ConnectFault.EVENT_HANDLE_OPEN,
+                    slot=slot,
+                    cause=str(e.cause),
+                ) from e.cause
+            except (RuntimeError, OSError) as e:
+                _with_fault(e, ConnectFault.MEM_HANDLE_OPEN, slot=slot, cause=str(e))
+                raise
+            logger.info(
+                "Slot %d: GPU ptr=0x%016x, event=%s",
+                slot,
+                conn.dev_ptrs[slot].value,
+                "YES" if conn.ipc_events[slot] else "NO",
+            )
+        logger.info("Opened %d IPC buffer slots", conn.num_slots)
+
+    def _close_ring(self, conn: IPCConnection) -> None:
+        """Close the GPU handles of ``conn``. The segment stays open."""
+        try:
+            self._consumer.detach()
+        finally:
+            conn.close_ipc_handles()
+
+    def _follow_restart(self, new_version: int) -> SessionStep:
+        """Each start of a sender allocates a new ring: close the old one first, then open that one."""
+        conn = self.conn
+        logger.debug("Producer re-initialized (v%d → v%d), reopening IPC handles", conn.ipc_version, new_version)
+        self._close_ring(conn)
+        try:
+            self._open_ring(conn.shm_handle, self._get_cuda())
+        except BaseException as e:
+            self.close()
+            self.reconnects = True  # the segment is live, so its sender can still finish the start
+            if isinstance(e, _CONNECT_ERRORS):
+                return SessionStep(SessionState.RESTARTED, error=e)
+            raise
+        return _RESTARTED
+
+    # ------------------------------------------------------------------
+    # Slot acquisition
+    # ------------------------------------------------------------------
+
+    def _acquire(self) -> AcquireResult:
+        """Read the state of the segment for this connection."""
+        conn = self.conn
+        return acquire_slot(conn.shm_handle.buf, conn.layout, self.last_write_idx, conn.ipc_version)
+
+    def _nothing_new(self, found: AcquireResult) -> bool:
+        """True for no frame, and for the frame that already could not be delivered."""
+        return found.state is SlotState.NO_FRAME or (
+            found.state is SlotState.NEW_FRAME and found.write_idx == self._undelivered_idx
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1077,12 +1508,13 @@ class _NumpyBackend:
         self._imp = importer
 
     def prepare(self, importer: Importer) -> None:
-        fmt = importer._format
+        session = importer._session
+        fmt = session.fmt
         if importer._numpy is None or importer._numpy.needs_rebuild(fmt):
             if importer._numpy is not None:
                 importer._numpy.close()
             importer._numpy = NumpyBuffers.build(
-                importer._conn,
+                session.conn,
                 fmt,
                 num_streams=importer._policy.d2h_num_streams,
                 high_priority=importer._policy.d2h_stream_high_priority,
@@ -1095,8 +1527,7 @@ class _NumpyBackend:
 
     def materialize(self, conn: IPCConnection, read_slot: int) -> Any:
         nb = self._imp._numpy
-        fmt = self._imp._format
-        nbytes = fmt.frame_nbytes
+        nbytes = self._imp._session.fmt.frame_nbytes
         with _nvtx.verbose_range("cudalink.importer.d2h_copy", self.nvtx_color):
             if nb.pipelined:
                 if nb.priming:
@@ -1225,20 +1656,20 @@ class Importer:
         self._policy = policy
         self._cuda = cuda
 
-        # Connected state (populated by _connect; None until then)
-        self._conn: IPCConnection | None = None
-        self._format: Format | None = None
+        # The connection to the sender; it calls the three methods below for each ring.
+        self._session = ReceiverSession(
+            spec.shm_name,
+            lambda: self._cuda,
+            SessionConsumer(accept=self._check_spec, attach=self._build_views, detach=self._leave_ring),
+            _RetryState(
+                max_connect_attempts=policy.reconnect_max_attempts,
+                backoff_intervals=policy.reconnect_backoff_frames,
+            ),
+            reconnects=policy.reconnect_enabled,
+        )
         self._torch: TorchBuffers | None = None
         self._cupy: CupyBuffers | None = None
         self._numpy: NumpyBuffers | None = None
-        self._initialized = False
-
-        # A1 fix (metadata-race): True when self._format came from _resolve_format()'s
-        # hard-coded (512, 512, 4)/float32 fallback because SHM metadata wasn't written
-        # yet at connect time. The first NEW_FRAME after connect guarantees real
-        # metadata is present (see _try_acquire), so that's when we re-resolve and
-        # clear this flag -- never per-frame once resolved.
-        self._format_provisional = False
 
         # Cached backend instances — each holds only a back-ref to this Importer
         # plus (for torch/cupy) the per-call stream, refreshed in-place rather than
@@ -1249,31 +1680,14 @@ class Importer:
 
         # R5: resolved native wait backend (compiled _native_waiter extension,
         # built into this wheel on Windows; see _native_loader.py).
-        # None until/unless _open_ipc_slots resolves one; re-resolved on every
-        # (re)connect, including from _reinitialize(), so a producer restart
-        # never leaves a stale backend/address behind. See _wait_for_slot().
+        # None until/unless _open_waits resolves one; re-resolved on every
+        # connect and every producer restart, so none of them leaves a stale
+        # backend/address behind. See _wait_for_slot().
         self._wait_backend: WaitBackend | None = None
 
-        # Reconnect state machine (None when reconnect_enabled=False)
-        self._retry: _RetryState | None = (
-            _RetryState(
-                max_connect_attempts=policy.reconnect_max_attempts,
-                backoff_intervals=policy.reconnect_backoff_frames,
-            )
-            if policy.reconnect_enabled
-            else None
-        )
-
-        # Frame tracking
-        self._last_write_idx = 0
-        # _last_write_idx before the latest acquire; restored if that frame's wait times out
-        self._prev_write_idx = 0
         # write_idx whose wait already timed out in full; while it is still the pending
         # frame, later calls only re-check the event once instead of blocking again
         self._timed_out_write_idx: int | None = None
-        # write_idx of the frame that could not be delivered because of an error; each later
-        # call tries it again
-        self._failed_write_idx: int | None = None
         # True once an event-open connect failure was logged at WARNING this streak
         self._event_open_warned = False
         self.frame_count = 0
@@ -1320,6 +1734,9 @@ class Importer:
                     Defaults to ImportPolicy.from_env().
             cuda:   CUDA Port adapter. Defaults to CTypesCUDAAdapter (production).
                     Pass FakeCUDAAdapter() in tests to avoid requiring a GPU.
+
+        Raises:
+            FormatMismatchError: ``spec`` has a shape or dtype that is not the sender's.
         """
         if policy is None:
             policy = ImportPolicy.from_env()
@@ -1329,15 +1746,15 @@ class Importer:
             cuda = CTypesCUDAAdapter.for_device(device=spec.device)
 
         imp = cls(spec, policy, cuda)
-        if policy.reconnect_enabled:
-            try:
-                imp._connect()
-            except (FileNotFoundError, RuntimeError, ValueError, OSError) as e:
-                imp._log_connect_failure(
-                    e, logging.INFO, "Producer not yet available (%s) — will retry on get_frame*()"
-                )
-        else:
-            imp._connect()
+        try:
+            imp._session.connect()
+        except _CONNECT_ERRORS as e:
+            if isinstance(e, FileNotFoundError):
+                logger.error("SharedMemory %r not found — producer must be running first", spec.shm_name)
+            # With a FormatMismatchError the caller's spec is wrong for this sender: waiting would hide it.
+            if not policy.reconnect_enabled or isinstance(e, FormatMismatchError):
+                raise
+            imp._log_connect_failure(e, logging.INFO, "Producer not yet available (%s) — will retry on get_frame*()")
         return imp
 
     @classmethod
@@ -1368,10 +1785,10 @@ class Importer:
                             ``Importer.close()``.
             fmt:            Format describing the frame geometry and dtype.
             cuda:           CUDA adapter used for operations *after* the connection (e.g.
-                            ``_reinitialize``). Defaults to ``conn.cuda`` if not given,
+                            after a sender restart). Defaults to ``conn.cuda`` if not given,
                             which is always correct in production. Tests may pass
-                            ``FakeCUDAAdapter()`` explicitly so that ``_reinitialize``
-                            uses a proper fake rather than the MagicMock stored on the
+                            ``FakeCUDAAdapter()`` explicitly so that a restart uses a
+                            proper fake rather than the MagicMock stored on the
                             connection.
             torch:          Pre-built TorchBuffers, or None (skips torch frame returns).
             cupy:           Pre-built CupyBuffers, or None (skips cupy frame returns).
@@ -1384,270 +1801,126 @@ class Importer:
                             attribute injection.
         """
         imp = cls(spec, policy, conn.cuda if cuda is None else cuda)
-        imp._adopt_connection(conn, fmt, torch=torch, cupy=cupy, numpy=numpy, last_write_idx=last_write_idx)
+        imp._session.adopt(conn, fmt, last_write_idx)
+        imp._torch = torch
+        imp._cupy = cupy
+        imp._numpy = numpy
         return imp
 
     # ------------------------------------------------------------------
-    # Connection internals
+    # Connection state, owned by the session
+    #
+    # These properties are for the code that runs at a connect, a restart or a status read.
+    # The code that runs for each frame reads self._session: a property read is a Python call.
     # ------------------------------------------------------------------
 
-    def _adopt_connection(
-        self,
-        conn: IPCConnection,
-        fmt: Format,
-        *,
-        torch: Any | None = None,
-        cupy: Any | None = None,
-        numpy: Any | None = None,
-        last_write_idx: int = 0,
-        format_provisional: bool = False,
-    ) -> None:
-        """Wire an already-open IPCConnection into this Importer's connected state.
+    @property
+    def _conn(self) -> IPCConnection | None:
+        return self._session.conn
 
-        Single authoritative definition of 'entered connected state'. Called by
-        ``_connect()`` (normal production path) and ``from_connection()`` (advanced /
-        test path). Callers build TorchBuffers / CupyBuffers and pass them in; numpy
-        stays None by default and is built lazily on the first ``get_frame_numpy()``
-        call.
+    @property
+    def _format(self) -> Format | None:
+        return self._session.fmt
 
-        Args:
-            last_write_idx: Initial value of ``_last_write_idx`` (default 0, meaning
-                            "no frames consumed yet"). The production path always uses 0;
-                            ``from_connection`` forwards this to support tests that need
-                            an importer that has already consumed some frames.
-            format_provisional: Forwarded from ``_resolve_format()`` (A1 fix) — True
-                            when ``fmt`` is the hard-coded fallback, not SHM-derived.
-                            ``from_connection`` (test path) never sets this — a
-                            test-supplied fmt is always treated as resolved.
+    @property
+    def _initialized(self) -> bool:
+        return self._session.conn is not None
+
+    @property
+    def _last_write_idx(self) -> int:
+        return self._session.last_write_idx
+
+    @property
+    def _retry(self) -> _RetryState | None:
+        """The reconnect state. None while a lost sender is not looked for (reconnect_enabled=False)."""
+        return self._session.retry if self._session.reconnects else None
+
+    # ------------------------------------------------------------------
+    # What the session calls for each ring of the sender (SessionConsumer)
+    # ------------------------------------------------------------------
+
+    def _check_spec(self, fmt: Format) -> None:
+        """Refuse a sender that is not the one the ImportSpec asks for.
+
+        Raises:
+            FormatMismatchError: the spec asks for a shape or dtype that is not the
+                sender's. A view with that geometry could read past the ring slot.
         """
-        self._conn = conn
-        self._format = fmt
-        self._torch = torch
-        self._cupy = cupy
-        self._numpy = numpy
-        self._last_write_idx = last_write_idx
-        self._format_provisional = format_provisional
-        self._initialized = True
+        spec = self._spec
+        shape = fmt.shape if spec.shape is None else tuple(spec.shape)
+        dtype_str = fmt.dtype_str if spec.dtype is None else spec.dtype
+        if shape != fmt.shape or dtype_str != fmt.dtype_str:
+            raise FormatMismatchError(
+                f"The sender on {spec.shm_name!r} publishes {fmt.shape} {fmt.dtype_str}, but ImportSpec asks for "
+                f"{shape} {dtype_str} (height, width, channels). Leave out shape and dtype to follow the sender."
+            )
+        if spec.shape is None:
+            logger.info("Auto-detected shape: %s", fmt.shape)
+        if spec.dtype is None:
+            logger.info("Auto-detected dtype: %s", fmt.dtype_str)
 
-    def _connect(self, *, quiet: bool = False) -> None:
-        """Open SHM, read IPC handles, build buffer views. Called once by open().
+    def _build_views(self, conn: IPCConnection, fmt: Format) -> None:
+        """Open the waits and build the torch and CuPy views of this ring. numpy follows with its first frame."""
+        self._open_waits(conn)
 
-        ``quiet=True`` is used by the reconnect driver, where a missing segment is
-        the expected state for a few frames and must not be logged as an error.
-        """
-        shm, num_slots, ipc_version = self._open_and_validate_shm(quiet=quiet)
-        conn = None
-        try:
-            fmt, provisional = self._resolve_format(shm, num_slots)
-            conn = self._open_ipc_slots(shm, num_slots, ipc_version, fmt)
-            # CPU-only torch: skip the views; get_frame() raises, numpy/CuPy still work.
-            torch_bufs = TorchBuffers.build(conn, fmt, self._spec.device) if _torch_cuda_usable() else None
-            cupy_bufs = _build_cupy_views(conn, fmt)
-        except BaseException:
-            # shm is still ours here — _open_ipc_slots only rolls back the
-            # per-slot resources it opened, not the SharedMemory it was handed.
-            # A buffer-build failure after a successful open must also release
-            # the slots, or every reconnect retry leaks a full IPCConnection.
-            if conn is not None:
-                conn.close_ipc_handles()
-            shm.close()
-            raise
-        self._adopt_connection(
-            conn,
-            fmt,
-            torch=torch_bufs,
-            cupy=cupy_bufs,
-            format_provisional=provisional,
-        )
+        # Compares via layout_differs_from(), not Format.__eq__ — __eq__ would
+        # false-positive when self._format is override-derived (kind=bits=flags=0
+        # sentinels) against an SHM-derived fmt with real non-zero values.
+        old_fmt = self._format  # None at a connect, the format before it at a restart
+        if old_fmt is not None and fmt.layout_differs_from(old_fmt):
+            logger.info("Format changed: %s %s → %s %s", old_fmt.shape, old_fmt.dtype_str, fmt.shape, fmt.dtype_str)
+            self._close_numpy()
+
+        # CPU-only torch: skip the views; get_frame() raises, numpy/CuPy still work.
+        self._torch = TorchBuffers.build(conn, fmt, self._spec.device) if _torch_cuda_usable() else None
+        # None for a dtype that CuPy does not have. The next supported dtype gets views again.
+        self._cupy = _build_cupy_views(conn, fmt)
+        self._timed_out_write_idx = None
         self._event_open_warned = False
         logger.info("Importer ready — device %d, shm=%r", self._spec.device, self._spec.shm_name)
 
-    def _open_and_validate_shm(self, *, quiet: bool = False) -> tuple[SharedMemory, int, int]:
-        """Open SharedMemory and validate protocol magic, version, num_slots, shutdown.
+    def _leave_ring(self) -> None:
+        """Let go of the views, and of a D2H copy in flight, before the handles close."""
+        self._torch = None
+        self._cupy = None
+        if self._numpy is not None:
+            # An async D2H copy can be in flight, whose source is an IPC mapping that closes
+            # now — drain before releasing it. Pipelined mode always leaves one. The other mode
+            # leaves one when an exception (Ctrl+C) came between the copy and the wait for it.
+            self._numpy.drain()
+            # Re-prime so the first pipelined call of the new session returns NO_FRAME instead
+            # of surfacing the dead session's last frame as NEW_FRAME.
+            self._numpy.priming = self._numpy.pipelined
 
-        A missing segment is logged at ERROR on a first explicit open, but only at
-        DEBUG when ``quiet`` is set (reconnect polling — see _connect_silent()).
-        """
-        try:
-            shm = SharedMemory(name=self._spec.shm_name)
-        except FileNotFoundError:
-            log = logger.debug if quiet else logger.error
-            log("SharedMemory %r not found — producer must be running first", self._spec.shm_name)
-            raise
+    def _open_waits(self, conn: IPCConnection) -> None:
+        """Open the doorbell of the sender and resolve the native wait backend, as the policy asks."""
+        # R5: the native wait backend needs the doorbell to reach its <10us target
+        # (its block phase has nothing faster to wait on otherwise) — so wanting
+        # native forces the doorbell open even if policy.doorbell is False.
+        want_native = self._policy.wait_backend in ("auto", "native") and os.name == "nt"
 
-        logger.info("Opened SharedMemory: %s", self._spec.shm_name)
-
-        header = check_header(shm.buf, _current_pid())
-        if header.fault is not None:
-            shm.close()
-            if header.fault is HeaderFault.UNREADABLE:
-                # ProtocolError is a ValueError, so the reconnect driver (_connect_silent)
-                # takes it as one more failed attempt. A bare struct.error went through it.
-                raise ProtocolError(f"Cannot read the SHM header: {header.error}") from header.error
-            if header.fault is HeaderFault.BAD_MAGIC:
-                raise IncompatiblePeerError(protocol_mismatch_message(header.magic))
-            if header.fault is HeaderFault.SAME_PROCESS:
-                raise IncompatiblePeerError(SAME_PROCESS_MESSAGE)
-            raise ProtocolError(f"Invalid num_slots={header.num_slots} in SHM (expected 1–{MAX_SLOTS})")
-        ipc_version, num_slots = header.ipc_version, header.num_slots
-
-        shutdown_offset = SHMLayout(num_slots).shutdown_offset
-        try:
-            shutdown_flag = shm.buf[shutdown_offset]
-        except (OSError, BufferError, IndexError) as e:
-            shm.close()
-            raise CudaIpcError(f"Could not read shutdown flag: {e}") from e
-
-        if shutdown_flag == 1:
-            shm.close()
-            raise ProtocolError("Producer shutdown flag set — SharedMemory is stale")
-
-        logger.info("Ring buffer with %d slots (v%d)", num_slots, ipc_version)
-        return shm, num_slots, ipc_version
-
-    def _resolve_format(self, shm: SharedMemory, num_slots: int) -> tuple[Format, bool]:
-        """Determine frame geometry from spec overrides + SHM metadata.
-
-        Returns:
-            (format, provisional). provisional=True means the sender hadn't written
-            real metadata yet (SHM metadata block was all-zero) at connect time, so
-            a hard-coded (512, 512, 4)/float32 fallback was used (A1 fix — this used
-            to be indistinguishable from a genuine detection; _try_acquire()'s first
-            NEW_FRAME now re-resolves via this same method when provisional is True).
-        """
-        spec = self._spec
-        if spec.shape is None or spec.dtype is None:
-            fmt_from_shm = Format.from_shm(shm.buf, num_slots)
-            if fmt_from_shm is not None:
-                shape = spec.shape if spec.shape is not None else fmt_from_shm.shape
-                dtype_str = spec.dtype if spec.dtype is not None else fmt_from_shm.dtype_str
-                if shape != fmt_from_shm.shape or dtype_str != fmt_from_shm.dtype_str:
-                    fmt = Format.from_overrides(shape, dtype_str)
-                else:
-                    fmt = fmt_from_shm
-                if spec.shape is None:
-                    logger.info("Auto-detected shape: %s", fmt.shape)
-                if spec.dtype is None:
-                    logger.info("Auto-detected dtype: %s", fmt.dtype_str)
-                return fmt, False
-            else:
-                logger.warning("Could not detect metadata — using fallback (512, 512, 4) / float32")
-                shape = spec.shape or (512, 512, 4)
-                dtype_str = spec.dtype or "float32"
-                fmt = Format.from_overrides(shape, dtype_str)
-                return fmt, True
-        else:
-            fmt = Format.from_overrides(spec.shape, spec.dtype)
-            return fmt, False
-
-    def _open_ipc_slots(
-        self,
-        shm: SharedMemory,
-        num_slots: int,
-        ipc_version: int,
-        fmt: Format,
-    ) -> IPCConnection:
-        """Open all IPC mem + event handles; return a live IPCConnection.
-
-        Caller (``_connect`` / ``_reinitialize``) owns ``shm`` — on failure this
-        method rolls back only the resources it opened itself (dev_ptrs, ipc_events,
-        doorbell, sender watch), so a partial slot-open never leaks a GPU IPC mapping.
-
-        Raises ProtocolError when the sender's process has ended: a crash leaves the
-        segment without a shutdown flag, and its handles lead nowhere.
-        """
-        cuda = self._cuda
-        ipc_handles: list = [None] * num_slots
-        dev_ptrs: list = [None] * num_slots
-        ipc_events: list = [None] * num_slots
-        layout = SHMLayout(num_slots)
-        db_handle = None
-        sender_pid = read_sender_pid(shm.buf)
-        sender_watch = _doorbell.ProcessWatch(sender_pid)
-
-        try:
-            if sender_watch.exited():
-                raise ProtocolError(f"Producer process {sender_pid} has ended — SharedMemory is stale")
-
-            for slot in range(num_slots):
-                raw = read_slot_handle_bytes(shm.buf, layout, slot)
-                logger.debug("Slot %d IPC read handle prefix: %s...", slot, raw.mem[:16].hex())
-                try:
-                    ipc_handles[slot], dev_ptrs[slot], ipc_events[slot] = open_slot(cuda, raw)
-                except SlotEventOpenError as e:
-                    # A published event that won't open leaves the wait with nothing to
-                    # order against the producer, so every frame would be read unsynced.
-                    # Fail the connect (rolled back below) instead of degrading silently.
-                    ipc_handles[slot], dev_ptrs[slot] = e.ipc_handle, e.dev_ptr
-                    raise IPCEventOpenError(
-                        f"Failed to open IPC event for slot {slot}: {e.cause}", code=getattr(e.cause, "code", None)
-                    ) from e.cause
-
-                logger.info(
-                    "Slot %d: GPU ptr=0x%016x, event=%s",
-                    slot,
-                    dev_ptrs[slot].value,
-                    "YES" if ipc_events[slot] else "NO",
+        # R2: open the doorbell event if the policy (or R5 above) requests it
+        if self._policy.doorbell or want_native:
+            name = _doorbell.doorbell_event_name(self._spec.shm_name)
+            conn.doorbell_handle = _doorbell.open_doorbell(name)
+            if conn.doorbell_handle is not None:
+                logger.info("Doorbell opened: %r", name)
+            elif self._policy.doorbell:
+                logger.warning(
+                    "Doorbell event not found (producer not ready or not Windows); falling back to poll-sleep"
                 )
 
-            logger.info("Opened %d IPC buffer slots", num_slots)
-
-            # R5: the native wait backend needs the doorbell to reach its <10us target
-            # (its block phase has nothing faster to wait on otherwise) — so wanting
-            # native forces the doorbell open even if policy.doorbell is False.
-            want_native = self._policy.wait_backend in ("auto", "native") and os.name == "nt"
-
-            # R2: open the doorbell event if the policy (or R5 above) requests it
-            if self._policy.doorbell or want_native:
-                db_handle = _doorbell.open_doorbell(_doorbell.doorbell_event_name(self._spec.shm_name))
-                if db_handle is not None:
-                    logger.info("Doorbell opened: %r", _doorbell.doorbell_event_name(self._spec.shm_name))
-                elif self._policy.doorbell:
-                    logger.warning(
-                        "Doorbell event not found (producer not ready or not Windows); falling back to poll-sleep"
-                    )
-
-            # R5: resolve the native wait backend now, while db_handle is known — a
-            # backend without a doorbell can't beat the Python fallback, so only
-            # resolve when one was actually opened above.
-            self._wait_backend = self._resolve_wait_backend() if (want_native and db_handle is not None) else None
-            if self._wait_backend is None and want_native and not self._policy.doorbell and db_handle is not None:
-                # Doorbell was opened speculatively for native only (policy.doorbell
-                # was False) and native failed to resolve — don't leave a doorbell
-                # handle open that nothing will wait on.
-                _doorbell.close(db_handle)
-                db_handle = None
-        except BaseException:
-            # Roll back whatever this call opened so far — shm itself is not ours
-            # to close (the caller owns it and may retry against the same mapping).
-            IPCConnection(
-                cuda=cuda,
-                shm_handle=None,
-                ipc_version=ipc_version,
-                num_slots=num_slots,
-                ipc_handles=ipc_handles,
-                dev_ptrs=dev_ptrs,
-                ipc_events=ipc_events,
-                layout=layout,
-                shutdown_offset=layout.shutdown_offset,
-                doorbell_handle=db_handle,
-                sender_watch=sender_watch,
-            ).close_ipc_handles()
-            raise
-
-        return IPCConnection(
-            cuda=cuda,
-            shm_handle=shm,
-            ipc_version=ipc_version,
-            num_slots=num_slots,
-            ipc_handles=ipc_handles,
-            dev_ptrs=dev_ptrs,
-            ipc_events=ipc_events,
-            layout=layout,
-            shutdown_offset=layout.shutdown_offset,
-            doorbell_handle=db_handle,
-            sender_watch=sender_watch,
-        )
+        # R5: resolve the native wait backend now, while the doorbell is known — a
+        # backend without a doorbell can't beat the Python fallback, so only
+        # resolve when one was actually opened above.
+        has_doorbell = conn.doorbell_handle is not None
+        self._wait_backend = self._resolve_wait_backend() if (want_native and has_doorbell) else None
+        if self._wait_backend is None and want_native and not self._policy.doorbell and has_doorbell:
+            # Doorbell was opened speculatively for native only (policy.doorbell
+            # was False) and native failed to resolve — don't leave a doorbell
+            # handle open that nothing will wait on.
+            _doorbell.close(conn.doorbell_handle)
+            conn.doorbell_handle = None
 
     def _resolve_wait_backend(self) -> WaitBackend | None:
         """Best-effort resolve the native wait backend (cuda_link._native_waiter).
@@ -1692,26 +1965,13 @@ class Importer:
     # Reconnect helpers
     # ------------------------------------------------------------------
 
-    def _connect_silent(self) -> bool:
-        """Attempt _connect(); return True on success, False on any connection failure.
-
-        Runs _connect(quiet=True): while polling for a producer, "segment not found"
-        is the expected state and is logged at DEBUG, not ERROR.
-        """
-        try:
-            self._connect(quiet=True)
-            return True
-        except (FileNotFoundError, RuntimeError, ValueError, OSError) as e:
-            self._log_connect_failure(e, logging.DEBUG, "Connect attempt failed: %s")
-            return False
-
     def _log_connect_failure(self, exc: Exception, level: int, msg: str) -> None:
         """Log a failed connect at ``level``, except a failed IPC event open or an
         incompatible peer (other protocol version, same process).
 
         Those mean the producer is up but this consumer cannot use it, which retrying
         quietly would hide: warn on the first failure of a streak, then drop to DEBUG
-        until a connect succeeds (``_connect`` clears the flag).
+        until a connect succeeds (``_build_views`` clears the flag).
         """
         persistent = isinstance(exc, (IPCEventOpenError, IncompatiblePeerError))
         if persistent and not self._event_open_warned:
@@ -1722,133 +1982,60 @@ class Importer:
         else:
             logger.log(level, msg, exc)
 
-    def _drive_retry(self) -> bool:
-        """Advance the reconnect state machine by one frame. Returns True if just connected."""
-        retry = self._retry
-        if not retry.tick():
-            return False
-
-        if self._connect_silent():
-            return True
-
-        notice = retry.back_off()
-        if notice is BackoffNotice.WAITING:
-            logger.info(
-                "Waiting for producer... (attempt %d, next retry in %d frames)",
-                retry.connect_attempts,
-                retry.retry_interval_frames,
-            )
-        elif notice is BackoffNotice.NOW_SILENT:
-            logger.warning("Producer not found. Will keep retrying silently.")
-        return False
-
-    def _partial_cleanup_for_reconnect(self) -> None:
-        """Release IPC handles and reset connection state; keep Importer alive for retry."""
-        self._release_connection_state()
-        if self._retry is None:
-            self._retry = _RetryState(
-                max_connect_attempts=self._policy.reconnect_max_attempts,
-                backoff_intervals=self._policy.reconnect_backoff_frames,
-            )
-        self._retry.request_immediate_reconnect()
-        logger.info("Partial cleanup done — waiting for producer restart")
-
     def request_immediate_reconnect(self) -> None:
         """Force the next get_frame*() call to attempt reconnection without waiting."""
         if self._retry is not None:
             self._retry.request_immediate_reconnect()
 
-    # ------------------------------------------------------------------
-    # Slot acquisition
-    # ------------------------------------------------------------------
+    def _on_no_frame(self, step: SessionStep) -> ImportOutcome:
+        """Log what the session found in place of a new frame, and name it for the caller.
 
-    def _acquire_slot(self) -> AcquireResult:
-        """Read the state of the segment for this connection."""
-        return acquire_slot(
-            self._conn.shm_handle.buf,
-            self._conn.layout,
-            self._last_write_idx,
-            self._conn.ipc_version,
-        )
+        Raises the FormatMismatchError of a connect or a restart: it is about the caller's spec.
+        """
+        if step.state is SessionState.NO_FRAME:
+            return ImportOutcome.NO_FRAME
+        if step.state in (SessionState.SHUTDOWN, SessionState.CRASHED):
+            return self._on_sender_end(step.state)
+        if step.error is not None:
+            self._on_connect_failure(step)
+        return ImportOutcome.RECONNECTING
 
-    def _nothing_new(self, result: AcquireResult) -> bool:
-        """True for no frame, and for the frame that already could not be delivered."""
-        return result.state is SlotState.NO_FRAME or (
-            result.state is SlotState.NEW_FRAME and result.write_idx == self._failed_write_idx
-        )
-
-    def _sender_exited(self) -> bool:
-        """True when the watched process of the sender has ended."""
-        watch = self._conn.sender_watch
-        return watch is not None and watch.exited()
-
-    def _on_sender_crash(self) -> ImportOutcome:
-        """End the session of a sender whose process ended without a shutdown flag."""
-        logger.warning("Producer process ended without a clean close (crash or forced end)")
-        return self._end_session()
-
-    def _end_session(self) -> ImportOutcome:
-        """Release the connection of a sender that is gone. Wait for the next one, or close."""
-        if self._policy.reconnect_enabled:
-            self._partial_cleanup_for_reconnect()
+    def _on_sender_end(self, state: SessionState) -> ImportOutcome:
+        """The session let go of a sender that closed or crashed. Wait for the next one, or close."""
+        if state is SessionState.CRASHED:
+            logger.warning("Producer process ended without a clean close (crash or forced end)")
+        else:
+            logger.info("Producer shutdown detected")
+        if self._session.reconnects:
+            self._close_numpy()
+            logger.info("Waiting for producer restart")
         else:
             self.close()
         return ImportOutcome.SHUTDOWN
 
-    def _try_acquire(self) -> tuple[AcquireResult | None, ImportOutcome]:
-        """Try to acquire the next updated ring slot.
-
-        Returns:
-            (AcquireResult, NEW_FRAME) when a new slot is ready.
-            (None, outcome)            for all other states.
-        """
-        try:
-            result = self._acquire_slot()
-            sender_exited = self._nothing_new(result) and self._sender_exited()
-            if sender_exited:
-                # The sender may have written between the read above and its exit (a frame,
-                # the shutdown flag), or a new sender may have started. Read once more.
-                result = self._acquire_slot()
-        except (OSError, BufferError) as e:
-            logger.debug("SHM buffer inaccessible: %s", e)
-            return None, ImportOutcome.NO_FRAME
-
-        if sender_exited and self._nothing_new(result):
-            return None, self._on_sender_crash()
-
-        if result.state is SlotState.SHUTDOWN:
-            logger.info("Producer shutdown detected")
-            return None, self._end_session()
-
-        if result.state is SlotState.VERSION_CHANGED:
-            logger.debug(
-                "Producer re-initialized (v%d → v%d), reopening IPC handles",
-                self._conn.ipc_version,
-                result.new_version,
+    def _on_connect_failure(self, step: SessionStep) -> None:
+        """Log a failed connect or restart, or raise it when only the caller can change it."""
+        self._close_numpy()
+        if isinstance(step.error, FormatMismatchError):
+            raise step.error
+        if step.state is SessionState.RESTARTED:
+            self._log_connect_failure(
+                step.error, logging.INFO, "Reinitialize failed (%s) — waiting for producer restart"
             )
-            self._reinitialize()
-            return None, ImportOutcome.RECONNECTING
+            return
+        self._log_connect_failure(step.error, logging.DEBUG, "Connect attempt failed: %s")
+        if step.notice is BackoffNotice.WAITING:
+            logger.info(
+                "Waiting for producer... (attempt %d, next retry in %d frames)",
+                self._session.retry.connect_attempts,
+                self._session.retry.retry_interval_frames,
+            )
+        elif step.notice is BackoffNotice.NOW_SILENT:
+            logger.warning("Producer not found. Will keep retrying silently.")
 
-        if result.state is SlotState.NO_FRAME:
-            return None, ImportOutcome.NO_FRAME
-
-        self._prev_write_idx = self._last_write_idx
-        self._last_write_idx = result.write_idx
-
-        # A1 fix: the first NEW_FRAME after a connect that had to guess geometry
-        # (_format_provisional, see _resolve_format) guarantees the producer has by
-        # now written real metadata under the SAME version — a case _reinitialize()
-        # never sees, since it only fires on VERSION_CHANGED. Re-resolve once here;
-        # no cost on subsequent frames once the flag is cleared.
-        if self._format_provisional:
-            resolved_fmt = Format.from_shm(self._conn.shm_handle.buf, self._conn.num_slots)
-            if resolved_fmt is not None:
-                self._apply_format_change(resolved_fmt)
-                self._format_provisional = False
-            # else: metadata still not visible (shouldn't happen once NEW_FRAME is
-            # reported) — keep the flag set and retry on the next NEW_FRAME.
-
-        return result, ImportOutcome.NEW_FRAME
+    # ------------------------------------------------------------------
+    # Slot wait
+    # ------------------------------------------------------------------
 
     def _adaptive_observe_wait(self, slept: bool) -> None:
         """Record one cpu-spin/sleep outcome and latch gpu-wait when the sleep rate crosses the threshold.
@@ -1874,14 +2061,16 @@ class Importer:
 
         Returns wait time in microseconds. Raises TimeoutError on timeout.
         """
-        conn = self._conn
+        session = self._session
+        conn = session.conn
+        last_write_idx = session.last_write_idx
         policy = self._policy
         wait_start = time.perf_counter()
         deadline = wait_start + self._spec.timeout_ms / 1000
 
         # This frame already burned a full timeout_ms: look at the event once instead of
         # blocking again, so polling a stuck producer stays cheap.
-        if self._timed_out_write_idx == self._last_write_idx and conn.ipc_events[slot]:
+        if self._timed_out_write_idx == last_write_idx and conn.ipc_events[slot]:
             if conn.cuda.query_event(conn.ipc_events[slot]):
                 return (time.perf_counter() - wait_start) * 1_000_000
             raise ProducerTimeoutError(f"IPC event still not signaled (slot={slot})")
@@ -1902,7 +2091,7 @@ class Importer:
                 int(evt.value),
                 int(conn.doorbell_handle),
                 0,
-                self._last_write_idx,
+                last_write_idx,
                 policy.wait_spin_us,
                 int(self._spec.timeout_ms),
             )
@@ -1954,7 +2143,8 @@ class Importer:
               or when the producer made no event (1.x, doorbell off) — the caller
               falls back to its poll-sleep path without any guards.
         """
-        conn = self._conn
+        session = self._session
+        conn = session.conn
         h = conn.doorbell_handle if conn is not None else None
         if h is None or not self._policy.doorbell:
             # Disabled / not opened / non-Windows → caller polls.  The handle is
@@ -1963,8 +2153,9 @@ class Importer:
             return False
 
         # Early return: frame already arrived since last get_frame() call.
+        last_write_idx = session.last_write_idx  # only get_frame*() moves it, not this wait
         cur = read_write_idx(conn.shm_handle.buf)
-        if cur != 0 and cur != self._last_write_idx:
+        if cur != 0 and cur != last_write_idx:
             return True
 
         if timeout_ms <= 0:
@@ -1980,7 +2171,7 @@ class Importer:
             if _doorbell.wait(h, max(1, min(_DOORBELL_SLICE_MS, int(remaining_ms + 0.999)))):
                 return True
             cur = read_write_idx(conn.shm_handle.buf)
-            if cur != 0 and cur != self._last_write_idx:
+            if cur != 0 and cur != last_write_idx:
                 return True
         return False
 
@@ -2000,7 +2191,7 @@ class Importer:
         if early is not None:
             return early
         self.last_latency = latency_ms
-        conn = self._conn
+        conn = self._session.conn
 
         pushed = False
         try:
@@ -2019,7 +2210,6 @@ class Importer:
             frame = backend.materialize(conn, read_slot)
 
             self._timed_out_write_idx = None
-            self._failed_write_idx = None
             self.frame_count += 1
             if debug:
                 frame_time = (time.perf_counter() - frame_start) * 1_000_000
@@ -2028,36 +2218,24 @@ class Importer:
 
             return ImportResult(outcome=ImportOutcome.NEW_FRAME, frame=frame)
         except Exception:
-            # The frame was never delivered: un-consume it so the next call re-evaluates.
-            self._failed_write_idx = self._last_write_idx
-            self._last_write_idx = self._prev_write_idx
+            self._session.give_back()  # never delivered, so the next call gets it again
             raise
         finally:
             if pushed:
                 _nvtx.pop_range()
 
     def _on_wait_timeout(self, read_slot: int) -> ImportResult:
-        """Un-consume a frame whose wait timed out and pick the outcome.
+        """Give back a frame whose wait timed out and pick the outcome.
 
         The first timeout for a given write_idx reports TIMEOUT (and logs). While that
         same frame stays pending, ``_wait_for_slot`` only re-checks the event, so a
         repeat reports NO_FRAME without blocking or logging again.
-
-        A sender that died after it announced the frame never signals its event, and the
-        pending frame keeps ``_try_acquire`` from asking for the process. So ask here.
         """
         timed_out_idx = self._last_write_idx
-        # Restore the pre-acquire cursor: next call re-evaluates write_idx (newest
-        # frame, or this slot again).
-        self._last_write_idx = self._prev_write_idx
-        if self._sender_exited():
-            current = self._acquire_slot()
-            if current.state is SlotState.NEW_FRAME and current.write_idx == timed_out_idx:
-                return ImportResult(outcome=self._on_sender_crash())
-            # During the wait the sender closed or wrote a newer frame, or a new sender
-            # started. The next call reads that from the segment.
-            return ImportResult(outcome=ImportOutcome.NO_FRAME)
-        if self._timed_out_write_idx == timed_out_idx:
+        state = self._session.give_back_unsignaled()
+        if state is SessionState.CRASHED:
+            return ImportResult(outcome=self._on_sender_end(state))
+        if state is SessionState.NO_FRAME or self._timed_out_write_idx == timed_out_idx:
             return ImportResult(outcome=ImportOutcome.NO_FRAME)
         logger.error("Producer timeout — slot %d", read_slot)
         self._timed_out_write_idx = timed_out_idx
@@ -2075,21 +2253,17 @@ class Importer:
                 return early
             self.last_latency = latency_ms
         """
-        if not self._initialized and (self._retry is None or not self._drive_retry()):
-            return ImportResult(outcome=ImportOutcome.RECONNECTING), -1, 0.0, False, 0.0
-
         debug = self._policy.debug
         frame_start = time.perf_counter() if debug else 0.0
 
-        slot_result, outcome = self._try_acquire()
-        if outcome is not ImportOutcome.NEW_FRAME:
-            return ImportResult(outcome=outcome), -1, 0.0, debug, frame_start
+        step = self._session.poll()
+        if step.state is not SessionState.NEW_FRAME:
+            return ImportResult(outcome=self._on_no_frame(step)), -1, 0.0, debug, frame_start
 
-        read_slot = slot_result.slot
-        self.last_slot_meta = slot_result.slot_meta
-        producer_timestamp = slot_result.slot_meta.host_timestamp
+        self.last_slot_meta = step.meta
+        producer_timestamp = step.meta.host_timestamp
         latency_ms = (time.perf_counter() - producer_timestamp) * 1000 if producer_timestamp > 0 else 0.0
-        return None, read_slot, latency_ms, debug, frame_start
+        return None, step.slot, latency_ms, debug, frame_start
 
     def get_frame(self, stream: object | None = None) -> ImportResult:
         """Get current frame as a zero-copy torch.Tensor on GPU.
@@ -2119,6 +2293,9 @@ class Importer:
             RuntimeError: torch is not installed, or torch has no usable CUDA
                 (a CPU-only wheel, no CUDA device, or a failed CUDA probe).
                 Use get_frame_numpy() or get_frame_cupy() in those cases.
+            FormatMismatchError: the sender changed to a shape or dtype that is not the
+                fixed one of the ImportSpec. A later call connects again when the sender
+                is back at it.
 
         Frame lifetime:
             The tensor is a view of one slot of the producer's ring buffer, not a
@@ -2214,121 +2391,24 @@ class Importer:
         return self._consume_frame(self._cupy_backend)
 
     # ------------------------------------------------------------------
-    # Re-initialization (producer restarted with new IPC handles)
-    # ------------------------------------------------------------------
-
-    def _apply_format_change(self, new_fmt: Format) -> None:
-        """Update self._format and rebuild any already-materialized buffer views for it.
-
-        Shared tail for the two places a resolved geometry can supersede
-        self._format: ``_reinitialize()`` (after a full IPC handle reopen, producer
-        restart) and ``_try_acquire()``'s first-NEW_FRAME provisional re-resolve (A1
-        fix — same IPC memory, only the metadata was unavailable at connect time).
-        Callers differ in whether IPC handles were reopened; rebuilding torch/numpy
-        views for the new geometry is identical either way, so it lives here once.
-
-        Compares via layout_differs_from(), not Format.__eq__ — __eq__ would
-        false-positive when self._format is override-derived (kind=bits=flags=0
-        sentinels) against an SHM-derived new_fmt with real non-zero values.
-        """
-        if new_fmt.layout_differs_from(self._format):
-            logger.info(
-                "Format changed: %s %s → %s %s",
-                self._format.shape,
-                self._format.dtype_str,
-                new_fmt.shape,
-                new_fmt.dtype_str,
-            )
-            if self._numpy is not None:
-                self._numpy.close()
-                self._numpy = None
-
-        self._format = new_fmt
-        # Gated on the views _connect() built: None for a CPU-only torch build.
-        if self._torch is not None:
-            self._torch = TorchBuffers.build(self._conn, new_fmt, self._spec.device)
-        # The old arrays wrap the previous dev_ptrs (unmapped after a reinitialize)
-        # and the previous geometry — rebuild them like the torch views above. Gated
-        # on CuPy, not on self._cupy, so views dropped for an unsupported dtype come
-        # back once the producer switches to a supported one.
-        self._cupy = _build_cupy_views(self._conn, new_fmt)
-
-    def _reinitialize(self) -> None:
-        """Reopen all IPC handles after producer restart. Internal; callers see RECONNECTING."""
-        old_conn = self._conn
-        shm = old_conn.shm_handle
-
-        if self._numpy is not None and self._numpy.pipelined:
-            # The previous get_frame_numpy() left an async D2H copy in flight whose
-            # source is an IPC mapping closed just below — drain before releasing it.
-            self._numpy.drain()
-            # Re-prime so the first call of the new session returns NO_FRAME instead
-            # of surfacing the dead session's last frame as NEW_FRAME.
-            self._numpy.priming = True
-
-        old_conn.close_ipc_handles()
-
-        # self._conn still points at old_conn here (handles closed, shm still open)
-        # until _open_ipc_slots succeeds below — on failure, fall through to the
-        # same partial-cleanup path used for producer shutdown rather than leaving
-        # self._conn referencing a connection whose dev_ptrs/events are all None.
-        try:
-            new_ipc_version = read_version(shm.buf)
-            new_num_slots = read_num_slots(shm.buf)
-
-            # Route through _resolve_format — same resolution used at connect time, so
-            # ImportSpec shape/dtype overrides survive a producer restart. A provisional
-            # result (SHM metadata absent or all-zeros) keeps the current format rather
-            # than the hard-coded fallback.
-            resolved_fmt, provisional = self._resolve_format(shm, new_num_slots)
-            new_fmt = self._format if provisional else resolved_fmt
-
-            new_conn = self._open_ipc_slots(shm, new_num_slots, new_ipc_version, new_fmt)
-            self._conn = new_conn
-            # The restarted producer counts write_idx from scratch; a stale index from
-            # the old session would make its first frame read as already consumed.
-            self._last_write_idx = 0
-            self._timed_out_write_idx = None
-            self._failed_write_idx = None
-
-            self._apply_format_change(new_fmt)
-            # A1: a genuine SHM read makes geometry authoritative, so _try_acquire() stops
-            # re-resolving; a provisional one (metadata not yet written by the restarted
-            # producer) must re-arm it, or the kept old format is never corrected.
-            self._format_provisional = provisional
-
-            logger.debug("Reopened %d IPC handles v%d", new_num_slots, new_ipc_version)
-        except (FileNotFoundError, RuntimeError, ValueError, OSError) as e:
-            self._log_connect_failure(e, logging.INFO, "Reinitialize failed (%s) — waiting for producer restart")
-            self._partial_cleanup_for_reconnect()
-
-    # ------------------------------------------------------------------
     # Teardown
     # ------------------------------------------------------------------
 
-    def _release_connection_state(self) -> None:
-        """Release IPC/numpy resources and reset per-connection state. Idempotent."""
-        if getattr(self, "_numpy", None) is not None:
+    def _close_numpy(self) -> None:
+        """Free the host buffer and the D2H streams of get_frame_numpy(). Idempotent."""
+        if self._numpy is not None:
             self._numpy.close()
             self._numpy = None
-        if getattr(self, "_conn", None) is not None:
-            self._conn.close()
-            self._conn = None
-        self._torch = None
-        self._cupy = None
-        self._format = None
-        # The next session counts write_idx from scratch.
-        self._timed_out_write_idx = None
-        self._failed_write_idx = None
-        self._initialized = False
 
     def close(self) -> None:
         """Release all CUDA and SHM resources. Idempotent."""
-        self._release_connection_state()
+        self._session.close()
+        self._close_numpy()
         logger.info("Importer closed")
 
     def __del__(self) -> None:
-        if getattr(self, "_initialized", False):
+        # The numpy buffer can outlive the connection: after an exception that ended poll().
+        if getattr(self, "_initialized", False) or getattr(self, "_numpy", None) is not None:
             self.close()
 
     def __enter__(self) -> Importer:
@@ -2388,7 +2468,7 @@ class Importer:
         """Which wait path ``_wait_for_slot`` uses: ``"native"`` or ``"python"``.
 
         Resolved per-connection (re-resolved on every reconnect, see
-        ``_open_ipc_slots``); reads ``"python"`` before the first successful
+        ``_open_waits``); reads ``"python"`` before the first successful
         connect and whenever the native sidecar failed to resolve.
         """
         return "native" if self._wait_backend is not None else "python"

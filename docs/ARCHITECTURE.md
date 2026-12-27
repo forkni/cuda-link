@@ -106,12 +106,22 @@ CUDAIPCExtension  (facade)
 └── _engine: TDSenderEngine | TDReceiverEngine
       ├── TDSenderEngine (thin adapter) ← TD pixel-format bridging + GpuFrame bridge;
       │     delegates GPU alloc / SHM write / IPC export to Exporter (CUDA graphs off in the .tox)
-      └── TDReceiverEngine ← owns SHM attach, IPC open, copyCUDAMemory calls
+      └── TDReceiverEngine ← copyCUDAMemory, float16 conversion, Script TOP updates, Status text;
+            delegates the link to the sender to ReceiverSession
 ```
 
 **Mode switching** tears down the current engine and constructs a fresh one — guaranteeing zero cross-mode state leak. The old engine's `cleanup()` is called first, which frees all CUDA resources before the new engine is constructed.
 
 **TDHost seam**: all `ownerComp.par.*`, `ownerComp.op("ExportBuffer")`, `top.cudaMemory()`, and `scriptTOP.copyCUDAMemory()` calls go through `TDHost`/`TOPHandle` protocols. Tests inject `FakeTDHost`/`FakeTOPHandle` — no TD runtime required.
+
+**Receiver session**: `ReceiverSession` in `src/cuda_link/importer.py` is the receiver side of the
+wire protocol, for the Python `Importer` and for the `.tox` Receiver. It connects with a growing wait
+between the attempts, says on each `poll()` what the segment holds (a new frame, no frame, a restart,
+a shutdown, a crash), opens the new ring after a restart, and closes everything at the end. Each
+receiver gives it a `SessionConsumer` with three functions: `accept` looks at the format before any
+GPU handle opens, `attach` builds what the frames need, and `detach` lets go of it before the handles
+close. The C++ In TOP has its own copy of these rules. `tests/td/test_receiver_rules.py` runs each rule on
+both Python receivers.
 
 **textDAT binding**: every `.py` file in `td_exporter/` corresponds to a Text DAT inside the `CUDAIPCLink` Base COMP. Imports between them resolve within the COMP namespace (e.g., `from TDSender import TDSenderEngine` finds the `TDSender` sibling DAT). See `docs/TOX_BUILD_GUIDE.md` for the full assembly sequence.
 
@@ -196,7 +206,8 @@ The canonical definition is the module docstring and the constants in
 │                         bit 0: bfloat16 (kind=Float,bits=16)│
 │                         bit 1: mono+alpha (2ch, not RG)     │
 │                         bit 2: BGRA order (4ch uint8)       │
-│                         bits 3-15: reserved=0               │
+│                         bit 3: float16 source (float32 data)│
+│                         bits 4-15: reserved=0               │
 │             [521-524]   data_size (uint32)                  │
 │                         Actual buffer size in bytes         │
 │ [525-527]   pad (3 bytes; total is a multiple of 8)         │
@@ -582,12 +593,13 @@ the function returns immediately — preventing a stall of up to `timeout_ms`.
 
 1. Open SharedMemory (retry with backoff if not ready)
 2. Read magic, num_slots, sender_pid and version from the header; refuse a v0.5 magic or a `sender_pid` equal to its own process id
-3. For each slot:
+3. Wait for the next attempt when the segment is not ready or is stale: the version is 0, the shutdown flag is set, the sender's process has ended, the metadata is missing or its `data_size` is not one frame, or a memory handle is all zeros
+4. For each slot:
    - Read IPC memory handle (64 bytes)
    - Open handle with `cuda.ipc_open_mem_handle()` → GPU pointer
    - Read IPC event handle (64 bytes)
    - Open event with `cuda.ipc_open_event_handle()` → event
-4. Create zero-copy tensor views (if torch available)
+5. Create zero-copy tensor views (if torch available)
 
 **Note on pixel format compatibility.** These results come from a full matrix probe on TD 2025.33230 (2026-10-19). Each of the 22 Noise TOP `format` menu entries was a source, at 1280×720 with values roughly −0.24 to 1.24. Each source was tried with default `cudaMemory()` and with `cudaMemory(pixelFormat=<each of the 22 names>)`, 506 calls in all. Every buffer that came back was copied D2H and compared with `numpyArray()`.
 
@@ -617,7 +629,9 @@ The Sender extension (`_is_unsupported_format`) detects all seven problematic fo
 
 The frame is skipped, and `clear_status()` is called as soon as the upstream format is corrected (restoring the original COMP color). Engine-fatal errors (init failure, IPC handle failure, GPU alloc failure) instead call `set_error_status(msg)`, which tints the COMP red and emits a red `addScriptError` badge. Supported formats: `uint8`, `uint16` (fixed), `float32` in R/RG/RGBA/A channel configurations.
 
-**Float16 sources are converted, not rejected.** When `pixelFormatName` is one of the five float16 names (`rgba16float`, `rg16float`, `mono16float`, `a16float`, `monoalpha16float`), the Sender calls `cudaMemory(pixelFormat=<matching *32float name>)` on every frame. TD converts the texture on the GPU before sharing it, and the result matches `numpyArray()` bit-exactly with the full range kept (pixel-format matrix probe, TD 2025.33230). The published spec is `float32`, so receivers see an ordinary float32 stream, and switching the upstream TOP between float16 and float32 does not reopen the Exporter. Measured cost (1280×720 RGBA, TD 2025.33230, 55 forced-cook samples each): `cudaMemory()` takes a median 0.89 ms with conversion against 0.86 ms for a native `rgba32float` source, while a `numpyArray()` CPU readback of the same TOP takes 3.4 ms. The conversion therefore stays on the GPU and adds no measurable CPU-side time; the remaining cost is twice the bytes of a float16 frame (14.7 MB vs 7.4 MB at 720p) in the D2D copy and on the receiver. These are CPU wall-clock timings of the call, so GPU-side work queued asynchronously is not included. A float16 source with an unmapped name (e.g. `useinput`) still takes the skip + yellow-tint path above.
+**Float16 sources are converted, not rejected.** When `pixelFormatName` is one of the five float16 names (`rgba16float`, `rg16float`, `mono16float`, `a16float`, `monoalpha16float`), the Sender calls `cudaMemory(pixelFormat=<matching *32float name>)` on every frame. TD converts the texture on the GPU before sharing it, and the result matches `numpyArray()` bit-exactly with the full range kept (pixel-format matrix probe, TD 2025.33230). The published spec is `float32` with `FLAGS_FLOAT16_SOURCE` set. A Python receiver sees an ordinary float32 stream. The C++ In TOP and the `.tox` Receiver make a 16-bit float texture again ([ADR-0020](adr/0020-float16-source-flag.md)). Switching the upstream TOP between float16 and float32 changes the flag, so it reopens the Exporter. Measured cost (1280×720 RGBA, TD 2025.33230, 55 forced-cook samples each): `cudaMemory()` takes a median 0.89 ms with conversion against 0.86 ms for a native `rgba32float` source, while a `numpyArray()` CPU readback of the same TOP takes 3.4 ms. The conversion therefore stays on the GPU and adds no measurable CPU-side time; the remaining cost is twice the bytes of a float16 frame (14.7 MB vs 7.4 MB at 720p) in the D2D copy and on the receiver. These are CPU wall-clock timings of the call, so GPU-side work queued asynchronously is not included. A float16 source with an unmapped name (e.g. `useinput`) still takes the skip + yellow-tint path above.
+
+**Float16 streams into the `.tox` Receiver are converted too.** `copyCUDAMemory()` takes `uint8`, `uint16` and `float32` only (2025.32820 and 2025.33550), and the C++ Out TOP and Python senders can send float16. The Receiver converts each such frame to float32 on the GPU with `CUDARuntimeAPI.float16_to_float32()`. The kernel is PTX text in `cuda_ipc_wrapper.py` that the NVIDIA driver compiles at the connect, so it needs no CUDA Toolkit and no CuPy. There is no CPU path: without GPU memory for it, the connect fails and is tried again.
 
 > **Why tint-only (empirically confirmed):** TD has no anytime-yellow-badge API — `addScriptWarning` does not exist; `addWarning` raises `tdError: Cannot set warning outside of cook` when called from `onFrameEnd` (a post-cook lifecycle callback, confirmed via `verification/results/probe_addwarning_*`); `addScriptError` is always red. A child Script TOP's `onCook` IS a valid cook context where `addWarning` succeeds, but TD does not propagate the child warning to the parent COMP boundary tile — neither via `comp.warnings()` nor as a visual badge (confirmed via `verification/results/probe_cook_context_*`). The COMP body tint is therefore the only COMP-local warning surface available.
 
@@ -980,8 +994,8 @@ eliminating the per-call `__dict__` allocation on the consumer hot path.
 
 ### Receiver Idle-Cook Skip (P11, v1.10.2)
 
-`TDReceiverEngine.has_new_frame()` reads the SHM `write_idx`, `version`, and `shutdown` fields
-before `import_buffer.cook(force=True)`.  When the producer has not written a new frame, the
+In `CUDAIPCExtension.on_frame_start()`, `TDReceiverEngine.has_new_frame()` reads the SHM
+`write_idx`, `version`, and `shutdown` fields before `import_buffer.cook(force=True)`.  When the producer has not written a new frame, the
 cook is skipped entirely — saving one Script-TOP cook and all its Python overhead per idle TD
 frame.  Effect is zero when producer ≥ TD frame rate; significant for slow producers (e.g. 30 FPS
 AI inference into a 60 FPS TD project).
@@ -1019,6 +1033,7 @@ See `docs/adr/` for the full Architecture Decision Record index:
 - **ADR-0017** — Minimum TD build 2025.32820: release `.tox` and `.toe` saved in 32820, C++ DLLs built against the vendored 32820 plugin API (`OP_CommonAPIVersion` 1)
 - **ADR-0018** — Same-major minimum version for the TD glue: an install of the same major at or above `MIRROR_VERSION` activates; `__td_glue_min__` refuses glue that is too old (`glue_too_old`); a frozen-glue differential test is the guarantee (amends ADR-0014)
 - **ADR-0019** — Sender directory: the live senders of a Windows session share a list (`cudalink_senders_v1`); a sender claims its name there before it allocates, and the In TOP offers the names; the SHM protocol does not change
+- **ADR-0020** — Float16 source flag: `FLAGS_FLOAT16_SOURCE` marks float32 data that was converted from a float16 TOP; the In TOP and the `.tox` Receiver then make a 16-bit float texture
 
 ---
 

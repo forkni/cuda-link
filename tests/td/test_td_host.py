@@ -94,7 +94,6 @@ class _TDTOP:
         self.par = _TDPar(format="useinput", outputresolution=0, resolutionw=0, resolutionh=0)
         self._inputs = inputs or []
         self._copy_calls: list[tuple] = []
-        self._numpy_calls: list[Any] = []
 
     def cudaMemory(self, stream: Any = None) -> _TDCUDAMemory:
         size = self._width * self._height * self._channels * 4
@@ -106,9 +105,6 @@ class _TDTOP:
 
     def copyCUDAMemory(self, ptr: int, size: int, shape: Any, *, stream: int) -> None:
         self._copy_calls.append((ptr, size, shape, stream))
-
-    def copyNumpyArray(self, arr: Any) -> None:
-        self._numpy_calls.append(arr)
 
 
 class _TDComp:
@@ -230,18 +226,6 @@ def test_real_top_handle_copy_cuda_memory() -> None:
     assert size == 1024
     assert shape is fake_shape
     assert stream == 42
-
-
-def test_real_top_handle_copy_numpy_array() -> None:
-    """copy_numpy_array() delegates to top.copyNumpyArray()."""
-    from TDHost import RealTOPHandle
-
-    top = _TDTOP()
-    handle = RealTOPHandle(top)
-    arr = object()
-    handle.copy_numpy_array(arr)
-
-    assert top._numpy_calls == [arr]
 
 
 def test_real_top_handle_set_resolution() -> None:
@@ -537,6 +521,36 @@ def test_set_format_bypasses_mono_alpha_fix_for_other_formats() -> None:
 
     assert fix.bypass is True
     assert fix.par._attrs["format"]._v == "monoalpha32float", "a bypassed TOP keeps its last format"
+
+
+def _channel_map(fix: _TDFixTOP) -> tuple[str, ...]:
+    return tuple(fix.par._attrs[f"output{c}chan"]._v for c in ("red", "green", "blue", "alpha"))
+
+
+@pytest.mark.parametrize("fmt", ["rgba16float", "rg16float", "r16float"], ids=["rgba", "rg", "mono"])
+def test_set_format_makes_a_16_bit_output_for_a_float16_format(fmt: str) -> None:
+    """copyCUDAMemory always makes a 32-bit texture from float32 data, whatever par.format says."""
+    from TDHost import RealTOPHandle
+
+    fix = _TDFixTOP()
+    RealTOPHandle(_import_buffer_with_fix(fix)).set_format(fmt)
+
+    assert fix.bypass is False
+    assert fix.par._attrs["format"]._v == fmt
+    assert _channel_map(fix) == ("red", "green", "blue", "alpha")
+
+
+def test_mono_alpha_after_float16_rgba_gets_its_own_channel_map() -> None:
+    """One TOP does both jobs, so each format change must set the channels again."""
+    from TDHost import RealTOPHandle
+
+    fix = _TDFixTOP()
+    handle = RealTOPHandle(_import_buffer_with_fix(fix))
+    handle.set_format("rgba16float")
+    handle.set_format("monoalpha16float")
+
+    assert fix.par._attrs["format"]._v == "monoalpha16float"
+    assert _channel_map(fix) == ("red", "red", "red", "green")
 
 
 def test_set_format_without_mono_alpha_fix_still_sets_the_format() -> None:

@@ -2,8 +2,8 @@
 //
 // The "sender" is a child process that only waits, and this test writes the segment in its
 // name. So a test can end the sender at any point, and hold the segment open afterwards as a
-// second receiver does. The IPC handles in the segment are zeros, except in the one test whose
-// child allocates the slots. No frame is ever copied: FakeOutput gives no array.
+// second receiver does. The IPC handles in the segment are zeros, except in the tests whose
+// child allocates the slots. A frame is copied only after Node::give_array().
 //
 // Needs a CUDA device with IPC events: ctest marks the test skipped (exit 77) without one.
 
@@ -16,6 +16,8 @@
 #include <utility>
 
 #include "CudaLinkInTOP.h"
+#include "clock.h"
+#include "doorbell_name.h"
 #include "ring_writer.h"
 #include "td_fakes.h"
 
@@ -142,8 +144,38 @@ public:
         return error.text;
     }
 
+    std::string warning() const {
+        FakeString warning;
+        myTop->getWarningString(&warning, nullptr);
+        return warning.text;
+    }
+
+    // Pixel Format of the Common page: the menu name and the format that TD makes of it.
+    void pick_format(const char* menu_name, TD::OP_PixelFormat format) {
+        inputs.format = menu_name;
+        myOutput.suggested = format;
+    }
+    TD::OP_PixelFormat asked_format() const { return myOutput.asked; }
+
+    // Without it each cook ends at createCUDAArray().
+    void give_array() { myOutput.give_array(); }
+
     std::string status() { return info(1); }
     std::string last_error() { return info(2); }
+
+    // The value of an Info CHOP channel; -1 when no channel has this name.
+    float channel(const char* name) {
+        for (int32_t i = 0; i < myTop->getNumInfoCHOPChans(nullptr); ++i) {
+            FakeString chanName;
+            TD::OP_InfoCHOPChan chan{};
+            chan.name = &chanName;
+            myTop->getInfoCHOPChan(i, &chan, nullptr);
+            if (chanName.text == name) {
+                return chan.value;
+            }
+        }
+        return -1.0f;
+    }
 
     // The entries of the Sender menu, value and label, as TouchDesigner asks for them.
     std::vector<std::pair<std::string, std::string>> menu() {
@@ -383,6 +415,149 @@ void test_a_frame_that_cannot_be_shown() {
     CHECK(contains(node.last_error(), kCrash));
 }
 
+// Publishes a frame as a sender does, with its slot meta.
+void publish_frame(const Segment& segment, uint32_t write_idx, uint64_t producer_frame) {
+    cudalink::core::SlotMeta meta;
+    meta.host_timestamp = cudalink::common::now_seconds();
+    meta.producer_frame = producer_frame;
+    cudalink::core::publish(segment.view, segment.layout, write_idx, meta);
+}
+
+void test_a_shown_frame_moves_the_cursor() {
+    const std::string name = begin("shown");
+    const Segment segment(name);
+    const Sender sender(std::string(kSend) + " " + name);
+    CHECK(segment.wait_for_start());
+    Node node(name);
+    node.give_array();
+    publish_frame(segment, 1, 100);
+    CHECK(node.cook().empty());
+    CHECK(node.channel("frames") == 1);
+    CHECK(node.channel("write_idx") == 1);
+    CHECK(node.channel("read_slot") == 0);
+    CHECK(node.channel("num_slots") == 2);
+    CHECK(node.channel("producer_frame") == 100);
+    CHECK(node.status() == "64x32");
+
+    CHECK(node.cook().empty()); // the same frame is not copied again
+    CHECK(node.channel("frames") == 1);
+
+    publish_frame(segment, 2, 101);
+    CHECK(node.cook().empty());
+    CHECK(node.channel("frames") == 2);
+    CHECK(node.channel("read_slot") == 1);
+    CHECK(node.channel("frame_gap_count") == 0);
+    CHECK(node.channel("producer_skip_count") == 0);
+    publish_frame(segment, 4, 103); // 3 was overwritten before this cook
+    CHECK(node.cook().empty());
+    CHECK(node.channel("frame_gap_count") == 1);
+    publish_frame(segment, 5, 106); // the sender skipped two of its frames
+    CHECK(node.cook().empty());
+    CHECK(node.channel("producer_skip_count") == 1);
+    CHECK(node.channel("frames") == 4);
+
+    // Another channel order goes through the kernel of the Common page.
+    CHECK(node.channel("converted") == 0);
+    node.pick_format("bgra8fixed", TD::OP_PixelFormat::BGRA8Fixed);
+    publish_frame(segment, 6, 107);
+    CHECK(node.cook().empty());
+    CHECK(node.channel("frames") == 5);
+    CHECK(node.channel("converted") == 1);
+    CHECK(node.status() == "64x32 (converted)");
+
+    // A restart: write_idx begins at 0 again. The handles stay the same in this test.
+    segment.start(sender.pid());
+    CHECK(node.cook().empty()); // opens the handles, shows nothing
+    CHECK(node.channel("write_idx") == 0);
+    CHECK(node.channel("frames") == 5);
+    publish_frame(segment, 6, 200); // the write_idx that was shown last
+    CHECK(node.cook().empty());
+    CHECK(node.channel("frames") == 6);
+    CHECK(node.channel("frame_gap_count") == 1); // the first frame after a restart is no gap
+    CHECK(node.channel("producer_skip_count") == 1);
+
+    sender.end();
+    CHECK(node.cook().empty());
+    CHECK(node.status() == kExited);
+    CHECK(contains(node.last_error(), kCrash));
+    CHECK(node.channel("write_idx") == 0);
+    CHECK(node.channel("num_slots") == 0);
+    CHECK(node.channel("producer_frame") == 200); // this frame is still on the output
+}
+
+// topcore_tests has the frame that comes during the wait: with a thread that publishes, this test
+// would depend on the load of the machine.
+void test_the_frame_wait_uses_the_doorbell() {
+    const std::string name = begin("frame_wait");
+    const Segment segment(name);
+    const Sender sender;
+    segment.start(sender.pid());
+    Node node(name);
+    node.inputs.frame_wait_ms = 8;
+    CHECK(node.cook().empty()); // connects; the sender has no doorbell yet
+
+    const auto cook_ms = [&node] {
+        const double start = cudalink::common::now_seconds();
+        CHECK(node.cook().empty());
+        return (cudalink::common::now_seconds() - start) * 1000.0;
+    };
+    HANDLE doorbell =
+        CreateEventW(nullptr, FALSE, FALSE, cudalink::core::doorbell_event_name(name.c_str()).c_str());
+    CHECK(cook_ms() >= 8.0);
+    SetEvent(doorbell); // from a frame that is gone: does not end the wait
+    CHECK(cook_ms() >= 8.0);
+    CHECK(WaitForSingleObject(doorbell, 0) == WAIT_TIMEOUT); // the node took the signal
+    CHECK(node.channel("frame_wait_skipped") == 0);
+    CloseHandle(doorbell);
+}
+
+// The .tox Sender shares a 16-bit float TOP as float32 and sets a flag (ADR-0020).
+void test_a_float16_source_gets_a_16_bit_texture() {
+    using TD::OP_PixelFormat;
+    const std::string name = begin("float16_source");
+    const Segment segment(name);
+    const Sender sender(std::string(kSend) + " " + name);
+    CHECK(segment.wait_for_start());
+    Node node(name);
+
+    uint32_t frame = 0;
+    auto asked = [&](uint32_t comps, uint16_t flags) {
+        cudalink::core::Metadata metadata;
+        metadata.width = 1; // the buffer of the child must hold it as float32
+        metadata.height = 1;
+        metadata.num_comps = comps;
+        metadata.format_kind = cudalink::core::FORMAT_KIND_FLOAT;
+        metadata.bits_per_comp = 32;
+        metadata.flags = flags;
+        metadata.data_size = comps * 4;
+        metadata.pack_into(segment.view, segment.layout);
+        cudalink::core::commit_version(segment.view, segment.layout,
+                                       cudalink::core::read_version(segment.view) + 1);
+        segment.announce_frame(++frame);
+        node.cook(); // the new header
+        node.cook(); // the frame
+        return node.asked_format();
+    };
+    const uint16_t half = cudalink::core::FLAGS_FLOAT16_SOURCE;
+    const uint16_t monoAlpha = cudalink::core::FLAGS_MONO_ALPHA;
+
+    node.pick_format("useinput", OP_PixelFormat::Invalid);
+    CHECK(asked(4, 0) == OP_PixelFormat::RGBA32Float);
+    CHECK(asked(4, half) == OP_PixelFormat::RGBA16Float);
+    CHECK(asked(2, half) == OP_PixelFormat::RG16Float);
+    CHECK(asked(1, half) == OP_PixelFormat::Mono16Float);
+    CHECK(asked(2, half | monoAlpha) == OP_PixelFormat::MonoA16Float);
+    CHECK(node.warning().empty());
+
+    // The user can still ask for the 32 bits of the frame data, or for a third format.
+    node.pick_format("rgba32float", OP_PixelFormat::RGBA32Float);
+    CHECK(asked(4, half) == OP_PixelFormat::RGBA32Float);
+    CHECK(node.warning().empty());
+    node.pick_format("rgba8fixed", OP_PixelFormat::RGBA8Fixed);
+    CHECK(asked(4, half) == OP_PixelFormat::RGBA8Fixed);
+    CHECK(contains(node.warning(), "from rgba16float to rgba8fixed"));
+}
+
 void test_a_sender_that_cannot_be_watched() {
     const std::string name = begin("no_watch");
     const Segment segment(name);
@@ -530,6 +705,9 @@ int main(int argc, char** argv) {
     test_a_sender_in_this_process_after_another_one();
     test_a_header_without_a_version();
     test_a_frame_that_cannot_be_shown();
+    test_a_shown_frame_moves_the_cursor();
+    test_the_frame_wait_uses_the_doorbell();
+    test_a_float16_source_gets_a_16_bit_texture();
     test_a_sender_that_cannot_be_watched();
     test_the_menu_lists_the_running_senders();
     test_a_selected_sender_overrides_the_name();

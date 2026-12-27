@@ -338,7 +338,7 @@ You should see: `<CUDAIPCExporter.CUDAIPCExtension object at 0x...>`
    - **Frame End**: ON (REQUIRED for sender optimization)
    - **On Exit**: ON
 
-**Important**: The `onFrameEnd` callback calls `ext.export_frame()` with no arguments. The extension resolves `ExportBuffer` internally. The data flow through the component is: `input → ExportBuffer → export_frame()`.
+**Important**: The callbacks only forward to the extension (`ext.on_frame_start()`, `ext.on_frame_end()`). The extension resolves `ExportBuffer`, `ImportBuffer` and `slot_meta` in its own COMP, by name. The data flow through the component is: `input → ExportBuffer → export_frame()`.
 
 ### Step 6: Create In TOP
 
@@ -362,20 +362,22 @@ On warnings: change the source TOP's Pixel Format to 8/16-bit fixed or 32-bit fl
 
 `copyCUDAMemory` makes an RG texture from every 2-channel frame, because `CUDAMemoryShape` has
 no Mono+Alpha layout. For a Mono+Alpha stream the Receiver uses this TOP to put the channels
-back, on the GPU. For all other formats the component sets its Bypass flag, so it costs nothing.
+back, on the GPU. `copyCUDAMemory` also makes a 32-bit texture from the frames of a 16-bit float
+source, and this TOP makes it 16-bit again ([ADR-0020](adr/0020-float16-source-flag.md)). For all
+other formats the component sets its Bypass flag, so it costs nothing.
 
 1. Add a **Reorder TOP** inside the component and name it `MonoAlphaFix`.
 2. Connect `ImportBuffer` to its first input, and connect its output to the Out TOP (in place
    of the direct wire from `ImportBuffer`).
 3. Set Output Red, Output Green and Output Blue to `Input 1` / `Red`, and Output Alpha to
    `Input 1` / `Green`.
-4. Turn its Bypass flag on. The component sets the flag and the Pixel Format of this TOP when
-   the stream format changes.
+4. Turn its Bypass flag on. The component sets the flag, the Pixel Format and the channels of this
+   TOP when the stream format changes.
 5. The `bg` Select TOP (the node viewer image) needs no change. In Receiver mode the component
-   points it at `MonoAlphaFix` for a Mono+Alpha stream and at `ImportBuffer` for all others.
+   points it at `MonoAlphaFix` while that TOP is in use and at `ImportBuffer` for all others.
 
 A component without this TOP still works: a Mono+Alpha stream then arrives as RG (mono in R,
-alpha in G).
+alpha in G), and a 16-bit float source as 32-bit float.
 
 ### Step 6b: Configure ImportBuffer for TD 2025+ (Optional Optimization)
 
@@ -422,9 +424,9 @@ force-cooks the TOP). The badge is visible inside the COMP alongside the COMP-bo
 **What it does**: `onCook` calls `ext.slot_meta_channels()` and writes one sample per
 channel: `producer_frame` (mod 2^24), `stream_id`, `latency_us`, `frame_gap_count`,
 `producer_skip_count`. These are the same names as the C++ In TOP Info CHOP channels.
-The names must stay `slot_meta` and `out_slot_meta`: `callbacks_template.py` (Sender,
-after each export) and `script_top_callbacks.py` (Receiver, after each import) find the
-CHOP by name and force-cook it. A .tox without the CHOP still works; it only has no slot
+The names must stay `slot_meta` and `out_slot_meta`: the extension finds the CHOP by name
+and force-cooks it (Sender: `on_frame_end`, after each export; Receiver:
+`on_import_buffer_cook`, after each import). A .tox without the CHOP still works; it only has no slot
 meta channels.
 
 ### Step 7: Optional Info DAT
@@ -529,7 +531,7 @@ When **Mode** = `Receiver`, the component imports GPU frames from a Python `Expo
    output to your chain.
 4. The extension uses `copyCUDAMemory()` to import each frame into the Script TOP
 
-The `callbacks_template.py` `onFrameStart()` handles Receiver mode automatically: it force-cooks `ImportBuffer`, and the `onCook()` in `script_top_callbacks.py` calls `import_frame()` to pull the latest frame from Python and write it into the Script TOP. The Script TOP's resolution auto-updates to match the incoming frame size.
+The extension handles Receiver mode automatically: `on_frame_start()` force-cooks `ImportBuffer` when there is a new frame, and the `onCook()` in `script_top_callbacks.py` forwards to `on_import_buffer_cook()`, which writes the latest frame from Python into the Script TOP. The Script TOP's resolution auto-updates to match the incoming frame size.
 
 If you see errors, check:
 

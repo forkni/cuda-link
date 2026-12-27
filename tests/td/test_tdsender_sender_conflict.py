@@ -4,386 +4,264 @@
 
 A SenderConflictError at the first open is a setup mistake that can last for minutes. The
 refused Sender then only asks for the name on each cook, logs one line for each different
-message, and opens when the name was free for _REFUSED_NAME_FREE_S. Other failures keep
+message, and opens when the name was free for REFUSED_NAME_FREE_MS. Other failures keep
 their traceback and are tried again on each cook.
+
+Real senders hold the names here. test_tdsender_admission.py has the same rule for each kind of holder.
 """
 
 from __future__ import annotations
 
-import types
-import uuid
+import contextlib
+import os
+import sys
+from collections.abc import Generator, Iterator
 
 import pytest
-from Exporter import Exporter, FrameOutcome, SenderConflictError
-from fakes import FakeTDHost, FakeTOPHandle
-from SenderDirectory import SenderKind
-from SHMProtocol import DtypeCodec
-from TDConfig import TDSenderConfig
-from TDSender import _REFUSED_NAME_FREE_S, _REFUSED_NAME_MAX_STEP_S, TDSenderEngine
+from CUDAAdapters import FakeCUDAAdapter
+from Exporter import Exporter, ExportPolicy, FrameSpec
+from fakes.name_holders import claim_of, running_process, segment_of
+from fakes.sender_rig import SenderRig, sender_rigs
+from SenderDirectory import REFUSED_NAME_FREE_MS, REFUSED_NAME_MAX_STEP_MS, SenderKind, list_senders
 
-_IN_PROCESS = "SharedMemory 'x' already has a sender in this process"
-_OTHER_PROCESS = "SharedMemory 'x' already has a running sender (process 4242)"
+_FREE_S = REFUSED_NAME_FREE_MS / 1000
+_STEP_S = 0.125  # exact in binary, and shorter than REFUSED_NAME_MAX_STEP_MS
 
-
-class _FakeExporter:
-    """Minimal Exporter double -- see test_tdsender_grow_safety.py for rationale."""
-
-    def __init__(self, spec) -> None:  # noqa: ANN001
-        self.data_size = spec.width * spec.height * spec.channels * DtypeCodec.itemsize(spec.dtype)
-        self.write_idx = 0
-        self.frame_count = 0
-        self.ipc_stream = types.SimpleNamespace(value=0)
-        self.shm_handle = None
-
-    def record_source_sync(self, stream_id: int) -> None:
-        pass
-
-    def is_ready(self) -> bool:
-        return True
-
-    def export(self, frame) -> FrameOutcome:  # noqa: ANN001
-        self.frame_count += 1
-        self.write_idx += 1
-        return FrameOutcome.PUBLISHED
-
-    def close(self, *, wait: bool = True) -> None:
-        pass
+needs_directory = pytest.mark.skipif(sys.platform != "win32", reason="the sender directory is on Windows only")
 
 
-class _Name:
-    """What Exporter.open and sender_conflict say about the name: *error*, or free when None."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, error: Exception | None) -> None:
-        self.error = error
-        self.opens = 0
-        self.asked: list[str] = []
-        self.kinds: set[object] = set()
-
-        def _open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
-            self.opens += 1
-            self.kinds.add(sender_kind)
-            if self.error is not None:
-                raise self.error
-            return _FakeExporter(spec)
-
-        def _conflict(shm_name: str, kind: object = None) -> str | None:
-            self.asked.append(shm_name)
-            self.kinds.add(kind)
-            if isinstance(self.error, OSError):
-                raise self.error
-            return str(self.error) if isinstance(self.error, SenderConflictError) else None
-
-        monkeypatch.setattr(Exporter, "open", _open)
-        monkeypatch.setattr("TDSender.sender_conflict", _conflict)
+@pytest.fixture(scope="module")
+def other_pid() -> Generator[int, None, None]:
+    with running_process() as (pid, _child):
+        yield pid
 
 
-class _Clock:
-    """Seconds that only the test moves."""
-
-    def __init__(self) -> None:
-        self.now = 100.0
-
-    def __call__(self) -> float:
-        return self.now
+@pytest.fixture
+def rig(monkeypatch: pytest.MonkeyPatch) -> Generator[SenderRig, None, None]:
+    for make_rig in sender_rigs(monkeypatch):
+        yield make_rig()
 
 
-def _engine(log: list[str], clock: _Clock | None = None) -> tuple[TDSenderEngine, FakeTDHost]:
-    top = FakeTOPHandle(
-        pixel_format="32-bit float (RGBA)",
-        pixel_format_name="rgba32float",
-        width=64,
-        height=64,
-        channels=4,
-        gpu_ptr=0x9000,
+@pytest.fixture
+def opens(rig: SenderRig, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """One entry for each try to open an Exporter: it asks for the device before it takes the name."""
+    tries: list[int] = []
+    get_device = rig.cuda.get_device
+
+    def _get_device() -> int:
+        if not rig.cuda.allocations:
+            tries.append(1)
+        return get_device()
+
+    monkeypatch.setattr(rig.cuda, "get_device", _get_device)
+    return tries
+
+
+@contextlib.contextmanager
+def _held_by_this_process(rig: SenderRig) -> Iterator[None]:
+    """Another Sender COMP of this TouchDesigner."""
+    spec = FrameSpec(shm_name=rig.name, height=4, width=4, num_slots=2)
+    holder = Exporter.open(spec, policy=ExportPolicy.for_testing(), cuda=FakeCUDAAdapter())
+    try:
+        yield
+    finally:
+        holder.close()
+
+
+def _in_process(rig: SenderRig) -> str:
+    return (
+        f"Initialization failed: SharedMemory {rig.name!r} already has a sender in this process; "
+        "close it or use a different shm_name"
     )
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = TDSenderEngine(
-        host=host,
-        config=TDSenderConfig(activation_barrier=False),
-        cuda=None,
-        log_fn=log.append,
-        num_slots=1,
-        device=0,
-        shm_name=f"test_conflict_{uuid.uuid4().hex[:8]}",
-        verbose=False,
-        clock=clock or _Clock(),
+
+
+def _other_process(rig: SenderRig, pid: int) -> str:
+    return (
+        f"Initialization failed: SharedMemory {rig.name!r} already has a running sender (process {pid}); "
+        "close that sender or use a different shm_name"
     )
-    return engine, host
 
 
-def _cook_for(engine: TDSenderEngine, clock: _Clock, seconds: float) -> None:
-    """Cook each 1/8 s (exact in binary, and shorter than _REFUSED_NAME_MAX_STEP_S)."""
-    end = clock.now + seconds
-    while clock.now < end:
-        clock.now += 0.125
-        assert engine.export_frame() is False
+def _cook_for(rig: SenderRig, seconds: float) -> None:
+    for _ in range(int(seconds / _STEP_S)):
+        rig.clock.advance(_STEP_S)
+        assert rig.cook() is False
 
 
-def _failure_lines(log: list[str]) -> list[str]:
-    return [line for line in log if "Initialization failed" in line]
+def _failure_lines(rig: SenderRig) -> list[str]:
+    return rig.logged("Initialization failed")
 
 
 def test_a_held_name_gives_one_log_line_for_many_cooks(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    rig: SenderRig, opens: list[int], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
-    log: list[str] = []
-    engine, host = _engine(log)
+    with _held_by_this_process(rig):
+        _cook_for(rig, 5.0)
 
-    for _ in range(5):
-        assert engine.export_frame() is False
-
-    assert name.opens == 1, "A refused engine must not try to open while the name is held."
-    assert name.asked == [engine.shm_name] * 4, "It must ask for the name on each later cook."
-    assert _failure_lines(log) == [f"Initialization failed: {_IN_PROCESS}"]
-    assert len([line for line in log if "Auto-init" in line]) == 1
+    assert len(opens) == 1, "A refused engine must not try to open while the name is held."
+    assert _failure_lines(rig) == [_in_process(rig)]
+    assert len(rig.logged("Auto-init")) == 1
     assert "Traceback" not in capsys.readouterr().err
-    assert host.status_calls[-1] == ("error", f"Initialization failed: {_IN_PROCESS}")
+    assert rig.host.status_calls[-1] == ("error", _in_process(rig))
 
 
-def test_a_different_conflict_message_gives_a_new_log_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
-    log: list[str] = []
-    engine, host = _engine(log)
+def test_a_different_conflict_message_gives_a_new_log_line(rig: SenderRig, other_pid: int) -> None:
+    with _held_by_this_process(rig):
+        rig.cook()
+        rig.cook()
+    with segment_of(rig.name, other_pid):
+        rig.cook()
+        rig.cook()
 
-    engine.export_frame()
-    engine.export_frame()
-    name.error = SenderConflictError(_OTHER_PROCESS)
-    engine.export_frame()
-    engine.export_frame()
-
-    assert _failure_lines(log) == [
-        f"Initialization failed: {_IN_PROCESS}",
-        f"Initialization failed: {_OTHER_PROCESS}",
-    ]
-    assert host.status_calls[-1] == ("error", f"Initialization failed: {_OTHER_PROCESS}")
+    assert _failure_lines(rig) == [_in_process(rig), _other_process(rig, other_pid)]
+    assert rig.host.status_calls[-1] == ("error", _other_process(rig, other_pid))
 
 
-def test_a_first_open_on_a_free_name_has_no_delay(monkeypatch: pytest.MonkeyPatch) -> None:
-    name = _Name(monkeypatch, None)
-    engine, _host = _engine([])
-
-    assert engine.export_frame() is False, "The cook that opens the Exporter publishes nothing."
-    assert engine.export_frame() is True
-    assert name.asked == []
+def test_a_first_open_on_a_free_name_has_no_delay(rig: SenderRig) -> None:
+    rig.open()
+    assert rig.cook() is True
 
 
-def test_the_holder_keeps_its_name_when_it_closes_and_opens_again(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_holder_keeps_its_name_when_it_closes_and_opens_again(
+    rig: SenderRig, opens: list[int], other_pid: int
+) -> None:
     """A size change of the holder leaves the name free for a moment: that must not hand it over."""
-    name = _Name(monkeypatch, SenderConflictError(_OTHER_PROCESS))
-    clock = _Clock()
-    log: list[str] = []
-    engine, host = _engine(log, clock)
-    engine.export_frame()
+    with segment_of(rig.name, other_pid):
+        rig.cook()
 
     for _ in range(3):  # three size changes, each just short of the limit
-        name.error = None
-        engine.export_frame()
-        _cook_for(engine, clock, _REFUSED_NAME_FREE_S - 0.125)
-        name.error = SenderConflictError(_OTHER_PROCESS)
-        engine.export_frame()
+        rig.cook()
+        _cook_for(rig, _FREE_S - _STEP_S)
+        with segment_of(rig.name, other_pid):
+            rig.cook()
 
-    assert name.opens == 1
-    assert len(_failure_lines(log)) == 1
-    assert host.status_calls[-1] == ("error", f"Initialization failed: {_OTHER_PROCESS}")
-
-
-def test_the_engine_opens_when_the_name_stays_free(monkeypatch: pytest.MonkeyPatch) -> None:
-    name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
-    clock = _Clock()
-    log: list[str] = []
-    engine, host = _engine(log, clock)
-    engine.export_frame()
-    engine.export_frame()
-
-    name.error = None
-    assert engine.export_frame() is False
-    _cook_for(engine, clock, _REFUSED_NAME_FREE_S - 0.125)
-    assert name.opens == 1
-    _cook_for(engine, clock, 0.125)  # the cook that opens the Exporter publishes nothing
-    assert name.opens == 2
-    assert engine.export_frame() is True
-
-    kinds = [kind for kind, _ in host.status_calls]
-    assert "clear" in kinds[len(kinds) - kinds[::-1].index("error") :], "The error status must be cleared."
-    assert any("Initialization complete" in line for line in log)
+    assert len(opens) == 1
+    assert _failure_lines(rig) == [_other_process(rig, other_pid)]
+    assert rig.host.status_calls[-1] == ("error", _other_process(rig, other_pid))
 
 
-def test_a_stall_of_the_cooks_does_not_count_as_free_time(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_engine_opens_when_the_name_stays_free(rig: SenderRig, opens: list[int]) -> None:
+    with _held_by_this_process(rig):
+        rig.cook()
+        rig.cook()
+
+    assert rig.cook() is False
+    _cook_for(rig, _FREE_S - _STEP_S)
+    assert len(opens) == 1
+    _cook_for(rig, _STEP_S)  # the cook that opens the Exporter publishes nothing
+    assert len(opens) == 2
+    assert rig.cook() is True
+
+    assert rig.host.status_calls[-2][0] == "clear", "The error status must go before the first frame status."
+    assert rig.logged("Initialization complete")
+
+
+def test_a_stall_of_the_cooks_does_not_count_as_free_time(rig: SenderRig, opens: list[int]) -> None:
     """The holder drags its size: the name is free at the cook before the stall and at the one after."""
-    name = _Name(monkeypatch, SenderConflictError(_OTHER_PROCESS))
-    clock = _Clock()
-    engine, _host = _engine([], clock)
-    engine.export_frame()
+    with _held_by_this_process(rig):
+        rig.cook()
 
-    name.error = None
-    engine.export_frame()
-    clock.now += 60.0
-    engine.export_frame()
+    rig.cook()
+    rig.clock.advance(60.0)
+    rig.cook()
 
-    assert name.opens == 1
+    assert len(opens) == 1
 
 
-def test_cooks_that_are_always_slow_still_get_the_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    name = _Name(monkeypatch, SenderConflictError(_OTHER_PROCESS))
-    clock = _Clock()
-    engine, _host = _engine([], clock)
-    engine.export_frame()
+def test_cooks_that_are_always_slow_still_get_the_name(rig: SenderRig, opens: list[int]) -> None:
+    with _held_by_this_process(rig):
+        rig.cook()
 
-    name.error = None
-    engine.export_frame()
-    for _ in range(int(_REFUSED_NAME_FREE_S / _REFUSED_NAME_MAX_STEP_S)):
-        assert name.opens == 1
-        clock.now += 5.0
-        engine.export_frame()
+    rig.cook()
+    for _ in range(REFUSED_NAME_FREE_MS // REFUSED_NAME_MAX_STEP_MS):
+        assert len(opens) == 1
+        rig.clock.advance(5.0)
+        rig.cook()
 
-    assert name.opens == 2
+    assert len(opens) == 2
 
 
-def test_cleanup_ends_the_refused_state(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cleanup_ends_the_refused_state(rig: SenderRig) -> None:
     """An Active toggle or a new name starts over: no delay on a free name."""
-    name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
-    engine, _host = _engine([])
-    engine.export_frame()
-    name.error = None
-    engine.export_frame()  # the free time has started
+    with _held_by_this_process(rig):
+        rig.cook()
+    rig.cook()  # the free time has started
 
-    engine.cleanup()
+    rig.engine.cleanup()
 
-    # Through export_frame(), which holds a refused Sender back: initialize() does not.
-    assert engine.export_frame() is False, "The cook that opens the Exporter publishes nothing."
-    assert name.opens == 2
-    assert engine.export_frame() is True
+    rig.open()
+    assert rig.cook() is True
 
 
-def test_a_name_that_may_not_be_opened_is_not_free(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The next holder can be a process whose segment this one may not open."""
-    name = _Name(monkeypatch, SenderConflictError(_OTHER_PROCESS))
-    clock = _Clock()
-    log: list[str] = []
-    engine, host = _engine(log, clock)
-    engine.export_frame()
+@needs_directory
+def test_a_cpp_out_top_of_this_touchdesigner_holds_the_name(rig: SenderRig, opens: list[int]) -> None:
+    """The process id is the same: only the kind of the Sender tells it apart from the Out TOP."""
+    with claim_of(rig.name, os.getpid(), kind=SenderKind.CPP):
+        _cook_for(rig, 2 * _FREE_S)
 
-    name.error = PermissionError("access denied")
-    for _ in range(3):
-        assert engine.export_frame() is False
-        clock.now += _REFUSED_NAME_FREE_S
-
-    assert name.opens == 1
-    message = f"Initialization failed: SharedMemory {engine.shm_name!r} cannot be opened: access denied"
-    assert _failure_lines(log)[1:] == [message]
-    assert host.status_calls[-1] == ("error", message)
-    assert "Traceback" not in capsys.readouterr().err
+    assert len(opens) == 1
+    assert _failure_lines(rig) == [_in_process(rig)]
 
 
-def test_a_start_on_a_name_that_may_not_be_opened_is_refused(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Not refused before: the first open itself gets the access error."""
-    name = _Name(monkeypatch, PermissionError("access denied"))
-    clock = _Clock()
-    log: list[str] = []
-    engine, host = _engine(log, clock)
+@needs_directory
+def test_the_directory_lists_a_tox_sender(rig: SenderRig) -> None:
+    """Also after a size change, which opens a new Exporter that claims the name again."""
+    rig.open()
+    assert rig.cook() is True
+    assert [(info.name, info.kind, info.width) for info in list_senders()] == [(rig.name, SenderKind.TOX, 64)]
 
-    for _ in range(5):
-        assert engine.export_frame() is False
-
-    message = f"Initialization failed: SharedMemory {engine.shm_name!r} cannot be opened: access denied"
-    assert name.opens == 1
-    assert _failure_lines(log) == [message]
-    assert host.status_calls[-1] == ("error", message)
-    assert "Traceback" not in capsys.readouterr().err
-
-    name.error = None
-    engine.export_frame()
-    _cook_for(engine, clock, _REFUSED_NAME_FREE_S)
-    assert name.opens == 2
-    assert engine.export_frame() is True
+    rig.source.show(width=128)
+    assert rig.cook() is True
+    assert [(info.name, info.kind, info.width) for info in list_senders()] == [(rig.name, SenderKind.TOX, 128)]
 
 
-def test_the_sender_says_that_it_is_a_tox_sender(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without the kind, a C++ Out TOP of the same TouchDesigner could not be told apart from it."""
-    name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
-    clock = _Clock()
-    engine, _host = _engine([], clock)
+def _fail_each_open(rig: SenderRig, monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    def _raise() -> int:
+        raise error
 
-    engine.export_frame()
-    _cook_for(engine, clock, _REFUSED_NAME_FREE_S)
-
-    assert name.asked, "the refused sender must ask for the name again"
-    assert name.kinds == {SenderKind.TOX}
-
-
-def test_the_sender_stays_a_tox_sender_after_a_size_change(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A size change opens a new Exporter, which claims the name again."""
-    name = _Name(monkeypatch, None)
-    engine, host = _engine([])
-    engine.export_frame()
-    assert engine.export_frame() is True
-
-    top = host.find_top("ExportBuffer")
-    top._width, top._height, top._cuda_size = 128, 128, 128 * 128 * 4 * 4
-    assert engine.export_frame() is True
-
-    assert name.opens == 2, "the size change must open a new Exporter"
-    assert name.kinds == {SenderKind.TOX}
+    monkeypatch.setattr(rig.cuda, "get_device", _raise)
 
 
 def test_an_access_error_that_is_not_about_the_name_keeps_its_traceback(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    rig: SenderRig, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _Name(monkeypatch, PermissionError("a DLL that may not be loaded"))
-    monkeypatch.setattr("TDSender.sender_conflict", lambda _shm_name, _kind: None)
-    log: list[str] = []
-    engine, _host = _engine(log)
+    _fail_each_open(rig, monkeypatch, PermissionError("a DLL that may not be loaded"))
 
-    engine.export_frame()
+    rig.cook()
 
-    assert _failure_lines(log) == ["Initialization failed: a DLL that may not be loaded"]
+    assert _failure_lines(rig) == ["Initialization failed: a DLL that may not be loaded"]
     assert "Traceback" in capsys.readouterr().err
 
 
-def test_another_failure_ends_the_refused_state(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_another_failure_ends_the_refused_state(rig: SenderRig) -> None:
     """The name was free, the open failed for a different reason: a later conflict is a new one."""
-    name = _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
-    clock = _Clock()
-    log: list[str] = []
-    engine, _host = _engine(log, clock)
-    engine.export_frame()
+    with _held_by_this_process(rig):
+        rig.cook()
 
-    name.error = RuntimeError("segment too small")
-    engine.export_frame()
-    _cook_for(engine, clock, _REFUSED_NAME_FREE_S)
-    name.error = SenderConflictError(_IN_PROCESS)
-    engine.export_frame()
+    rig.cuda.fail_on_stream_create = True
+    rig.cook()
+    _cook_for(rig, _FREE_S)
+    with _held_by_this_process(rig):
+        rig.cook()
 
-    conflict = f"Initialization failed: {_IN_PROCESS}"
-    assert _failure_lines(log) == [conflict, "Initialization failed: segment too small", conflict]
+    failure = "Initialization failed: FakeCUDAAdapter: injected stream creation failure"
+    assert _failure_lines(rig) == [_in_process(rig), failure, _in_process(rig)]
 
 
-def test_the_same_conflict_after_cleanup_is_logged_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    _Name(monkeypatch, SenderConflictError(_IN_PROCESS))
-    log: list[str] = []
-    engine, _host = _engine(log)
-    engine.initialize(64, 64, 4, 64 * 64 * 16)
+def test_the_same_conflict_after_cleanup_is_logged_again(rig: SenderRig) -> None:
+    with _held_by_this_process(rig):
+        rig.cook()
+        rig.engine.cleanup()
+        rig.cook()
 
-    engine.cleanup()
-    assert engine.initialize(64, 64, 4, 64 * 64 * 16) is False
-
-    assert len(_failure_lines(log)) == 2
+    assert _failure_lines(rig) == [_in_process(rig)] * 2
 
 
-def test_another_failure_keeps_its_traceback_on_each_cook(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _Name(monkeypatch, OSError("simulated CUDA IPC failure"))
-    log: list[str] = []
-    engine, _host = _engine(log)
+def test_another_failure_keeps_its_traceback_on_each_cook(rig: SenderRig, capsys: pytest.CaptureFixture[str]) -> None:
+    rig.cuda.fail_on_stream_create = True
 
-    engine.export_frame()
-    engine.export_frame()
+    rig.cook()
+    rig.cook()
 
-    assert len(_failure_lines(log)) == 2
+    assert len(_failure_lines(rig)) == 2
     assert capsys.readouterr().err.count("Traceback") == 2

@@ -18,11 +18,9 @@
 #include "../common/debug_log.h"
 #include "../common/gpu_timer.h"
 #include "../common/raii_handles.h"
-#include "../common/sender_directory_win.h"
-#include "../common/sender_names.h"
 #include "../core/retire_queue.h"
 #include "../core/ring_writer.h"
-#include "../core/sender_liveness.h"
+#include "../core/sender_admission.h"
 #include "../core/shm_layout.h"
 #include "pixel_format_map.h"
 
@@ -88,14 +86,15 @@ private:
     bool reallocate(uint32_t width, uint32_t height, const cudalink::out_top::WireFormat& fmt, int numSlots,
                     const char* name);
 
-    // True when this TOP, which has no segment yet, may take 'name' now. Else sets myError
-    // (a live sender holds the name) or myWarning (the name is free, but this refused
-    // sender waits until it was free for kRefusedNameFreeMs). Opens the segment read-only
-    // and writes only the claim in the sender directory (myDirectoryClaim).
-    bool mayTakeName(const char* name);
+    // Creates the named segment, or opens the one that an earlier session left, into 'segment',
+    // and asks myAdmission again. Returns false (myError set) when it cannot, or when another
+    // sender has the name now.
+    bool openSegment(const char* name, const cudalink::core::SHMLayout& layout,
+                     cudalink::common::ShmViewGuard& segment);
 
-    // A live sender holds the name: sets myError and the status, and logs it once.
-    void refuseName(const std::string& conflict);
+    // Shows the answer of myAdmission: the error or the warning, and the status. True when this
+    // TOP may start.
+    bool admitted(const cudalink::core::Admission& answer);
 
     // Debug-gated diagnostics: neither the error/warning badges nor GPU% are enough to
     // diagnose a transient failure (see getErrorString/getWarningString for the sticky
@@ -129,10 +128,8 @@ private:
     void* myShmHandle = nullptr;      // HANDLE, void* to avoid <windows.h> in the header
     void* myDoorbellHandle = nullptr; // HANDLE
     uint8_t* myShmView = nullptr;
-    cudalink::common::SenderNameClaim myNameClaim; // held while myShmView is open
-    // The record in the list of running senders: from mayTakeName() until closeSegment().
-    cudalink::common::DirectoryClaim myDirectoryClaim;
-    cudalink::core::RefusedName myRefusedName;
+    // Has the name from the first allocation of a session until closeSegment().
+    cudalink::core::SenderAdmission myAdmission;
     cudalink::core::SHMLayout myLayout{0};
     uint64_t myVersion = 0;
     uint32_t myWriteIdx = 0;

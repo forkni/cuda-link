@@ -1,182 +1,71 @@
-"""
-Characterization tests: TDSender's host status/tint side-effects, verified through
-FakeTDHost.status_calls (td_exporter/_td_fakes.py) rather than only against RealTDHost.
+"""TDSender's host status/tint side-effects, verified through FakeTDHost.status_calls.
 
-FakeTDHost's set_warning_status/set_error_status/set_info_status/clear_status now record
-every call as ("kind", msg) into self.status_calls (Part A of this PR-review pass) --
-previously they were no-ops, so status emission was only ever exercised end-to-end inside
-real TouchDesigner. This file asserts the status/tint contract directly:
+FakeTDHost records every status call as ("kind", msg). The contract:
 
-  - _is_unsupported_format(top_op) True  -> set_warning_status(...) every skipped frame
-    (TDSender.py:536); once the format becomes supported again -> one clear_status() call
-    (TDSender.py:546).
-  - initialize() failing (Exporter.open raising) -> set_error_status("Initialization
-    failed: ...") (TDSender.py:506).
-  - A geometry/dtype-change reopen -> set_info_status(<reopen status>) immediately, before
-    the first frame at the new geometry is even published (TDSender.py:763).
-  - Every successfully PUBLISHED frame -> set_info_status(<pub status>) (TDSender.py:806).
-
-See test_tdsender_grow_safety.py for the shared GPU-free harness rationale (a purpose-
-built _FakeExporter double stands in for Exporter.open()).
+  - an unsupported source format -> set_warning_status(...) on every skipped frame; once the
+    format is supported again -> one clear_status() call.
+  - an Exporter that does not open -> set_error_status("Initialization failed: ...").
+  - a geometry/dtype-change reopen -> set_info_status(<reopen status>) immediately, before
+    the first frame at the new geometry is even published.
+  - every published frame -> set_info_status(<size and format>).
 """
 
 from __future__ import annotations
 
-import types
-import uuid
+from collections.abc import Generator
 
 import pytest
-from Exporter import Exporter, FrameOutcome
-from fakes import FakeTDHost, FakeTOPHandle, fake_exporter_open  # noqa: F401
-from SHMProtocol import DtypeCodec
-from TDConfig import TDSenderConfig
-from TDSender import TDSenderEngine
+from fakes.sender_rig import SenderRig, sender_rigs
 
 
-class _FakeExporter:
-    """Minimal Exporter double -- see test_tdsender_grow_safety.py for rationale."""
-
-    def __init__(self, spec) -> None:
-        self.data_size = spec.width * spec.height * spec.channels * DtypeCodec.itemsize(spec.dtype)
-        self.write_idx = 0
-        self.frame_count = 0
-        self.ipc_stream = types.SimpleNamespace(value=0)
-        self.shm_handle = None
-
-    def record_source_sync(self, stream_id: int) -> None:
-        pass
-
-    def is_ready(self) -> bool:
-        return True
-
-    def export(self, frame) -> FrameOutcome:
-        self.frame_count += 1
-        self.write_idx += 1
-        return FrameOutcome.PUBLISHED
-
-    def close(self, *, wait: bool = True) -> None:
-        pass
+@pytest.fixture
+def rig(monkeypatch: pytest.MonkeyPatch) -> Generator[SenderRig, None, None]:
+    for make_rig in sender_rigs(monkeypatch):
+        yield make_rig()
 
 
-def _make_engine(shm_name: str, host: FakeTDHost) -> TDSenderEngine:
-    config = TDSenderConfig(activation_barrier=False)
-    return TDSenderEngine(
-        host=host,
-        config=config,
-        cuda=None,
-        log_fn=lambda *a, **k: None,
-        num_slots=1,
-        device=0,
-        shm_name=shm_name,
-        verbose=False,
-    )
+def test_unsupported_format_emits_warning_then_clear(rig: SenderRig) -> None:
+    # Unmapped name: the five float16 menu names are converted to float32 and never warn.
+    rig.source.show_unnamed("16-bit float (RGBA)", channels=4, block_size=64 * 64 * 4 * 4)
+
+    # Each skipped frame must warn, and none may clear.
+    for _ in range(2):
+        assert rig.cook() is False, "Unsupported format must skip the frame."
+    warning = ("warning", "unsupported pixel format '16-bit float (RGBA)'")
+    assert rig.host.status_calls == [warning, warning]
+
+    rig.source.show("rgba32float")
+    rig.open()
+    assert rig.host.status_calls == [warning, warning, ("clear", None)]
 
 
-def test_unsupported_format_emits_warning_then_clear(fake_exporter_open: None) -> None:
-    top = FakeTOPHandle(
-        pixel_format="16-bit float (RGBA)",  # matches _CUDA_UNSUPPORTED_PIXEL_FORMATS ("16float")
-        # Unmapped name: the five float16 menu names are converted to float32 and never warn.
-        pixel_format_name="useinput",
-        width=64,
-        height=64,
-        channels=4,
-        gpu_ptr=0x8000,
-    )
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = _make_engine(f"test_status_unsupported_{uuid.uuid4().hex[:8]}", host)
+def test_initialization_failure_emits_error_status(rig: SenderRig) -> None:
+    rig.cuda.fail_on_stream_create = True
 
-    assert engine.export_frame() is False, "Unsupported format must skip the frame."
-    warning_calls = [c for c in host.status_calls if c[0] == "warning"]
-    assert len(warning_calls) == 1
-    assert "unsupported pixel format" in warning_calls[0][1]
-    assert "16-bit float (RGBA)" in warning_calls[0][1]
-
-    # A second frame at the SAME unsupported format must keep warning (not re-clear).
-    assert engine.export_frame() is False
-    assert len([c for c in host.status_calls if c[0] == "warning"]) == 2
-    assert not any(c[0] == "clear" for c in host.status_calls)
-
-    # Format becomes supported -> exactly one clear_status() call, then normal lazy-init proceeds.
-    top._pixel_format = "32-bit float (RGBA)"
-    top._pixel_format_name = "rgba32float"
-    assert engine.export_frame() is False  # lazy-init probe frame (still returns False, but via a different path)
-    clear_calls = [c for c in host.status_calls if c[0] == "clear"]
-    assert len(clear_calls) == 1
+    assert rig.cook() is False, "A failed initialize() must not raise out of export_frame."
+    assert rig.host.status_calls == [
+        ("error", "Initialization failed: FakeCUDAAdapter: injected stream creation failure")
+    ]
 
 
-def test_initialization_failure_emits_error_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _raise_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
-        raise OSError("simulated CUDA IPC failure")
+def test_geometry_reopen_emits_info_status_before_publish(rig: SenderRig) -> None:
+    rig.open()
+    assert rig.cook() is True
+    rig.host.status_calls.clear()
 
-    monkeypatch.setattr(Exporter, "open", _raise_open)
-
-    top = FakeTOPHandle(
-        pixel_format="32-bit float (RGBA)",
-        pixel_format_name="rgba32float",
-        width=64,
-        height=64,
-        channels=4,
-        gpu_ptr=0x9000,
-    )
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = _make_engine(f"test_status_initfail_{uuid.uuid4().hex[:8]}", host)
-
-    assert engine.export_frame() is False, "A failed initialize() must not raise out of export_frame."
-    error_calls = [c for c in host.status_calls if c[0] == "error"]
-    assert len(error_calls) == 1
-    assert "Initialization failed" in error_calls[0][1]
-    assert "simulated CUDA IPC failure" in error_calls[0][1]
+    # The block still has the old size: the grow-safety guard skips the publish of this frame,
+    # and the status of the reopen must be there all the same.
+    rig.source.show("rgba32float", reallocated=False)
+    assert rig.cook() is False
+    assert rig.host.status_calls == [("info", "64x64 rgba32float")]
 
 
-def test_geometry_reopen_emits_info_status_before_publish(fake_exporter_open: None) -> None:
-    top = FakeTOPHandle(
-        pixel_format="8-bit fixed (RGBA)",
-        pixel_format_name="rgba8fixed",
-        width=64,
-        height=64,
-        channels=4,
-        gpu_ptr=0xA000,
-        cuda_size=64 * 64 * 4 * 1,
-    )
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = _make_engine(f"test_status_reopen_{uuid.uuid4().hex[:8]}", host)
-
-    assert engine.export_frame() is False  # lazy-init
-    assert engine.export_frame() is True  # steady state at rgba8fixed
-    host.status_calls.clear()
-
-    # Geometry/dtype change (uint8 -> float32) with cuda_size deliberately left stale --
-    # the reopen's set_info_status must fire even though the grow-safety guard then skips
-    # this same frame's publish (info status is emitted unconditionally on reopen, before
-    # the guard is even checked -- TDSender.py:763 precedes :778).
-    top._pixel_format = "32-bit float (RGBA)"
-    top._pixel_format_name = "rgba32float"
-    assert engine.export_frame() is False, "Grow-safety guard must still skip this frame."
-
-    info_calls = [c for c in host.status_calls if c[0] == "info"]
-    assert len(info_calls) == 1, "Reopen must emit exactly one info status, independent of the grow-safety outcome."
-    assert info_calls[0][1] == "64x64 rgba32float"
-
-
-def test_steady_state_publish_emits_info_status_every_frame(fake_exporter_open: None) -> None:
-    top = FakeTOPHandle(
-        pixel_format="32-bit float (RGBA)",
-        pixel_format_name="rgba32float",
-        width=64,
-        height=64,
-        channels=4,
-        gpu_ptr=0xB000,
-        cuda_size=64 * 64 * 4 * 4,
-    )
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = _make_engine(f"test_status_publish_{uuid.uuid4().hex[:8]}", host)
-
-    assert engine.export_frame() is False  # lazy-init
-    host.status_calls.clear()
+def test_steady_state_publish_emits_info_status_every_frame(rig: SenderRig) -> None:
+    rig.source.show("rgba32float")
+    rig.open()
+    rig.host.status_calls.clear()
 
     for _ in range(3):
-        assert engine.export_frame() is True
+        assert rig.cook() is True
 
-    info_calls = [c for c in host.status_calls if c[0] == "info"]
-    assert len(info_calls) == 3, "Every published (steady-state) frame must emit set_info_status."
-    assert all(msg == "64x64 rgba32float" for _, msg in info_calls)
+    assert rig.host.status_calls == [("info", "64x64 rgba32float")] * 3

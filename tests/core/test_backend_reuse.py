@@ -71,7 +71,7 @@ def test_acquire_result_no_dict() -> None:
 
 
 def _make_importer_stub():
-    """Return a minimally-initialized Importer that is closed (no real CUDA).
+    """Return an Importer that never connected (no real CUDA).
 
     We only need the object identity of the cached backend fields — we never
     actually call _consume_frame or open an IPC connection.
@@ -81,26 +81,7 @@ def _make_importer_stub():
     from cuda_link._importer_port import ImportPolicy, ImportSpec
     from cuda_link.importer import Importer
 
-    spec = ImportSpec(shm_name="__test_stub__", device=0)
-    policy = ImportPolicy()
-    cuda_fake = MagicMock()
-    imp = object.__new__(Importer)
-    # Minimal __init__ side-effects needed for field existence only:
-    imp._spec = spec
-    imp._policy = policy
-    imp._cuda = cuda_fake
-    imp._conn = None
-    imp._format = None
-    imp._torch = None
-    imp._cupy = None
-    imp._numpy = None
-    imp._initialized = False
-    imp._numpy_backend = None
-    imp._torch_backend = None
-    imp._cupy_backend = None
-    imp._retry = None
-    imp._last_write_idx = 0
-    return imp
+    return Importer(ImportSpec(shm_name="__test_stub__", device=0), ImportPolicy(), MagicMock())
 
 
 def _record_consumed(monkeypatch: pytest.MonkeyPatch, imp) -> list:

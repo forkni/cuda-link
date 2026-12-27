@@ -7,171 +7,128 @@ TDSender geometry-change reopen: failure handling and flags-only changes
   re-initializes through the lazy-init path.
 - An ``extra_flags``-only change (rg8fixed <-> monoalpha8fixed: same shape and dtype,
   different FLAGS_MONO_ALPHA) must trigger a reopen so the receiver sees the new flag.
-
-GPU-free: Exporter.open is patched via the shared ``fake_exporter_open`` fixture,
-which builds this module's ``_FakeExporter``.
 """
 
 from __future__ import annotations
 
-import types
-import uuid
+from collections.abc import Generator
 
 import pytest
-from Exporter import Exporter, FrameOutcome
-from fakes import FakeTDHost, FakeTOPHandle, fake_exporter_open  # noqa: F401
-from SHMProtocol import FLAGS_BGRA, FLAGS_MONO_ALPHA
-from TDConfig import TDSenderConfig
-from TDSender import TDSenderEngine, _channel_flags
+from fakes.sender_rig import SenderRig, sender_rigs
+from TDSender import _channel_flags
+
+from cuda_link.shm_protocol import FLAGS_BGRA, FLAGS_MONO_ALPHA
 
 
-class _FakeExporter:
-    """Minimal Exporter double: only the surface TDSender.py touches."""
-
-    def __init__(self, spec) -> None:
-        self.spec = spec
-        self.data_size = spec.width * spec.height * spec.channels
-        self.write_idx = 0
-        self.frame_count = 0
-        self.ipc_stream = types.SimpleNamespace(value=0)
-        self.shm_handle = None
-        self.closed = False
-
-    def record_source_sync(self, stream_id: int) -> None:
-        pass
-
-    def is_ready(self) -> bool:
-        return True
-
-    def export(self, frame) -> FrameOutcome:
-        self.frame_count += 1
-        self.write_idx += 1
-        return FrameOutcome.PUBLISHED
-
-    def close(self, *, wait: bool = True) -> None:
-        self.closed = True
+@pytest.fixture
+def rig(monkeypatch: pytest.MonkeyPatch) -> Generator[SenderRig, None, None]:
+    for make_rig in sender_rigs(monkeypatch):
+        yield make_rig()
 
 
-def _make_engine(host: FakeTDHost) -> TDSenderEngine:
-    config = TDSenderConfig(activation_barrier=False)
-    return TDSenderEngine(
-        host=host,
-        config=config,
-        cuda=None,
-        log_fn=lambda *a, **k: None,
-        num_slots=1,
-        device=0,
-        shm_name=f"test_reopen_{uuid.uuid4().hex[:8]}",
-        verbose=False,
-    )
+def _fail_a_size_change(rig: SenderRig) -> None:
+    """A Sender that published gets a new size, and the new Exporter does not open."""
+    rig.open()
+    assert rig.cook() is True
+    rig.source.show(width=128, height=128)
+    rig.cuda.fail_on_stream_create = True
+    assert rig.cook() is False  # must not raise out of the cook
+    rig.cuda.fail_on_stream_create = False
 
 
-def _top(pixel_format_name: str, channels: int, *, width: int = 64, height: int = 64) -> FakeTOPHandle:
-    return FakeTOPHandle(
-        pixel_format="8-bit fixed",
-        pixel_format_name=pixel_format_name,
-        width=width,
-        height=height,
-        channels=channels,
-        gpu_ptr=0x1000,
-        cuda_size=width * height * channels,
-    )
+def test_reopen_failure_drops_exporter_and_reinitializes(rig: SenderRig) -> None:
+    _fail_a_size_change(rig)
 
-
-def test_reopen_failure_drops_exporter_and_reinitializes(
-    fake_exporter_open: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    top = _top("rgba8fixed", 4)
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = _make_engine(host)
-
-    assert engine.export_frame() is False  # lazy-init probe
-    assert engine.export_frame() is True  # steady state
-    assert engine._tx_window.started is True
-    old_exporter = engine._exporter
-
-    # Resolution change; the reopen's Exporter.open fails (e.g. SHM create refused).
-    top._width, top._height, top._cuda_size = 128, 128, 128 * 128 * 4
-    working_open = Exporter.open
-
-    def _failing_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
-        raise OSError("simulated SHM create failure")
-
-    monkeypatch.setattr(Exporter, "open", _failing_open)
-    assert engine.export_frame() is False  # must not raise out of the cook
-    assert old_exporter.closed is True
-    assert engine._exporter is None
-    assert engine._initialized is False
-    assert engine._tx_window.started is False  # stale window would yield negative FPS on the new Exporter
-    assert any(kind == "error" and "Reopen failed" in msg for kind, msg in host.status_calls)
+    assert not rig.engine.is_ready()
+    assert rig.errors() == ["Reopen failed: FakeCUDAAdapter: injected stream creation failure"]
+    assert ("clear", None) not in rig.host.status_calls
+    assert rig.logged("reopen after geometry change failed: FakeCUDAAdapter: injected stream creation failure")
 
     # Open works again: the next cook re-initializes via lazy init, then exports.
-    monkeypatch.setattr(Exporter, "open", working_open)
-    error_at = max(i for i, (kind, _msg) in enumerate(host.status_calls) if kind == "error")
-    assert engine.export_frame() is False  # lazy-init probe at the new size
-    assert engine._exporter is not None
-    assert (engine._current_spec.width, engine._current_spec.height) == (128, 128)
-    assert engine.export_frame() is True
+    rig.let_old_ring_go()
+    rig.open()
+    assert (rig.header().width, rig.header().height) == (128, 128)
+    assert rig.cook() is True
     # The recovered Sender clears its error: the engine status holds until cleared.
-    assert ("clear", None) in host.status_calls[error_at:]
-    assert engine._error_shown is False
+    assert rig.host.status_calls[-2:] == [("clear", None), ("info", "128x128 rgba8fixed")]
 
 
-def test_cleanup_after_an_error_leaves_no_clear_for_the_next_session(
-    fake_exporter_open: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    top = _top("rgba8fixed", 4)
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = _make_engine(host)
-    assert engine.export_frame() is False  # lazy-init probe
-    assert engine.export_frame() is True
+def test_cleanup_after_an_error_leaves_no_clear_for_the_next_session(rig: SenderRig) -> None:
+    _fail_a_size_change(rig)
+    assert rig.errors()
 
-    # A reopen fails and shows its error, then the COMP is turned off (cleanup clears it).
-    top._width, top._height, top._cuda_size = 128, 128, 128 * 128 * 4
-    working_open = Exporter.open
-
-    def _failing_open(spec, *, policy=None, cuda=None, barrier=None, sender_kind=None):  # noqa: ANN001, ARG001
-        raise OSError("simulated SHM create failure")
-
-    monkeypatch.setattr(Exporter, "open", _failing_open)
-    assert engine.export_frame() is False
-    assert engine._error_shown is True
-    engine.cleanup()
-    assert engine._error_shown is False
-    cleaned_at = len(host.status_calls)
+    # The COMP is turned off: cleanup clears the error.
+    rig.engine.cleanup()
+    assert rig.host.status_calls[-1] == ("clear", None)
+    cleaned_at = len(rig.host.status_calls)
 
     # The next session inits cleanly: the error is gone already, so no second clear.
-    monkeypatch.setattr(Exporter, "open", working_open)
-    assert engine.export_frame() is False  # lazy-init probe
-    assert engine.export_frame() is True
-    assert ("clear", None) not in host.status_calls[cleaned_at:]
+    rig.let_old_ring_go()
+    rig.open()
+    assert rig.cook() is True
+    assert ("clear", None) not in rig.host.status_calls[cleaned_at:]
 
 
-def test_a_healthy_sender_never_clears_a_status_it_did_not_set(fake_exporter_open: None) -> None:
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": _top("rgba8fixed", 4)})
-    engine = _make_engine(host)
-    assert engine.export_frame() is False  # lazy-init probe
-    assert engine.export_frame() is True
-    assert ("clear", None) not in host.status_calls
+def test_a_healthy_sender_never_clears_a_status_it_did_not_set(rig: SenderRig) -> None:
+    rig.open()
+    assert rig.cook() is True
+    assert ("clear", None) not in rig.host.status_calls
 
 
-def test_flags_only_change_triggers_reopen(fake_exporter_open: None) -> None:
-    top = _top("rg8fixed", 2)
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = _make_engine(host)
+def test_each_new_stream_has_a_new_version_an_order_and_its_own_handle(rig: SenderRig) -> None:
+    """A receiver follows the version, also when the new segment starts to count again. The source
+    of each frame comes from the stream that copies it, and the copy waits for that stream."""
+    rig.open()
+    assert rig.cook() is True
+    for count, width in enumerate((128, 256), start=2):
+        rig.let_old_ring_go()
+        rig.source.show(width=width)
+        assert rig.cook() is True
+        assert (rig.rings_made, rig.version()) == (count, count)
 
-    assert engine.export_frame() is False  # lazy-init probe
-    assert engine.export_frame() is True
-    first = engine._exporter
-    assert engine._current_spec.extra_flags == 0
+    source_orders = [stream for event, stream in rig.cuda.recorded_events if event == "sync_event"]
+    assert len(set(source_orders)) == 3
+    # The probe of the first cook, a frame, and for each size a call on the old and on the new stream.
+    first, second, third = sorted({stream for stream, _ in rig.source.cuda_memory_calls if stream is not None})
+    assert [stream for stream, _ in rig.source.cuda_memory_calls] == [None, first, first, second, second, third]
+
+
+def test_flags_only_change_triggers_reopen(rig: SenderRig) -> None:
+    rig.source.show("rg8fixed")
+    rig.open()
+    assert rig.cook() is True
+    assert rig.header().flags == 0
 
     # Same 64x64x2 uint8 shape, but now monoalpha: only FLAGS_MONO_ALPHA differs.
-    top._pixel_format_name = "monoalpha8fixed"
-    engine.export_frame()
-    assert engine._exporter is not first, "flags-only change must reopen the Exporter"
-    assert first.closed is True
-    assert engine._current_spec.extra_flags == FLAGS_MONO_ALPHA
-    assert engine._current_spec.channels == 2
+    rig.source.show("monoalpha8fixed")
+    assert rig.cook() is True
+    assert rig.rings_made == 2, "flags-only change must reopen the Exporter"
+    assert (rig.header().flags, rig.header().num_comps) == (FLAGS_MONO_ALPHA, 2)
+
+    rig.let_old_ring_go()
+    rig.engine._check_deferred_cleanup()
+    assert len(rig.cuda.freed) == rig.num_slots, "the old Exporter must be closed"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "comps_and_bits"),
+    [("rgba16fixed", "rgba32float", (4, 32)), ("rgba32float", "rg32float", (2, 32))],
+    ids=["dtype", "channels"],
+)
+def test_a_change_of_one_format_property_opens_a_new_stream(
+    rig: SenderRig, before: str, after: str, comps_and_bits: tuple[int, int]
+) -> None:
+    """The size and the flags stay equal, so only this property can tell the Sender."""
+    rig.source.show(before)
+    rig.open()
+    assert rig.cook() is True
+    flags = rig.header().flags
+
+    rig.source.show(after)
+    assert rig.cook() is True
+    header = rig.header()
+    assert (header.num_comps, header.bits_per_comp) == comps_and_bits
+    assert (header.width, header.height, header.flags) == (64, 64, flags)
 
 
 @pytest.mark.parametrize(
@@ -191,25 +148,18 @@ def test_channel_flags(pixel_format_name: str, channels: int, dtype: str, expect
     assert _channel_flags(pixel_format_name, channels, dtype) == expected
 
 
-def test_rgba8_source_publishes_bgra_flag(fake_exporter_open: None) -> None:
-    top = _top("rgba8fixed", 4)
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = _make_engine(host)
-
-    assert engine.export_frame() is False  # lazy-init probe
-    assert engine.export_frame() is True
-    assert engine._current_spec.extra_flags == FLAGS_BGRA
+def test_rgba8_source_publishes_bgra_flag(rig: SenderRig) -> None:
+    rig.open()
+    assert rig.cook() is True
+    assert rig.header().flags == FLAGS_BGRA
 
 
-def test_unmapped_rgba8_source_inits_with_bgra_flag(fake_exporter_open: None) -> None:
+def test_unmapped_rgba8_source_inits_with_bgra_flag(rig: SenderRig) -> None:
     # "useinput" skips the pixelFormatName init path; the flag must still be set at init,
     # or the first export frame reopens the Exporter over the flag mismatch.
-    top = _top("useinput", 4)
-    host = FakeTDHost(params={"Active": True, "Debug": False}, tops={"ExportBuffer": top})
-    engine = _make_engine(host)
+    rig.source.show_unnamed("8-bit fixed", channels=4, block_size=64 * 64 * 4)
+    rig.open()
+    assert rig.header().flags == FLAGS_BGRA
 
-    assert engine.export_frame() is False  # lazy-init probe
-    first = engine._exporter
-    assert engine._current_spec.extra_flags == FLAGS_BGRA
-    assert engine.export_frame() is True
-    assert engine._exporter is first, "first export frame must not reopen the Exporter"
+    assert rig.cook() is True
+    assert rig.rings_made == 1, "first export frame must not reopen the Exporter"
