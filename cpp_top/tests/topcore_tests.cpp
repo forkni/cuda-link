@@ -17,10 +17,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common_page.h"
@@ -31,6 +33,7 @@
 #include "retire_queue.h"
 #include "ring_reader.h"
 #include "ring_writer.h"
+#include "sender_connection.h"
 #include "sender_directory.h"
 #include "sender_liveness.h"
 #include "shm_layout.h"
@@ -721,6 +724,436 @@ void test_refused_name() {
     CHECK(toggled.may_take(false, 1));
 }
 
+// --- Sender connection (sender_connection.h) ---------------------------------------------
+
+constexpr uint32_t kOwnPid = 77;
+
+// One receiver and the segment it reads, with an OS that the test controls.
+struct Receiver {
+    explicit Receiver(uint32_t num_slots = 2) : segment(cpp_ring(num_slots, false)), layout(num_slots) {}
+    Receiver(const Receiver&) = delete; // the functions of 'connection' hold 'this'
+    Receiver& operator=(const Receiver&) = delete;
+
+    Attached attach() { return connection.attach(segment.data(), segment.size()); }
+    bool connected() { return attach().state == Attached::State::Connected; }
+
+    // Publishes at the time 'now', as the sender does.
+    void publish_frame(uint32_t write_idx, uint64_t producer_frame = 0) {
+        SlotMeta meta;
+        meta.host_timestamp = now;
+        meta.producer_frame = producer_frame;
+        publish(segment.data(), SHMLayout(read_num_slots(segment.data())), write_idx, meta);
+    }
+
+    // The sender starts again on the segment.
+    void restart_sender(uint32_t pid = kSenderPid) {
+        const uint64_t next = read_version(segment.data()) + 1;
+        write_init_header(segment.data(), layout, layout.num_slots(), pid);
+        clear_shutdown(segment.data(), layout);
+        commit_version(segment.data(), layout, next);
+    }
+
+    // One cook of a receiver that can always open the handles and show the frame.
+    Look cook(int wait_ms = 0) {
+        Look look = connection.look(wait_ms);
+        if (look.open_handles) {
+            connection.handles_opened(look);
+        }
+        if (look.state == Look::State::Frame) {
+            step = connection.shown(look);
+        }
+        return look;
+    }
+
+    Bytes segment;
+    SHMLayout layout;
+    double now = 1000.0;
+    bool has_exited = false;
+    uint32_t watched = 0;
+    int waits = 0;
+    std::function<void()> on_watch; // runs before the process is opened
+    std::function<bool(uint32_t ms)> on_wait = [this](uint32_t ms) {
+        now += ms / 1000.0;
+        return true;
+    };
+    FrameStep step = FrameStep::First;
+
+    SenderConnection connection{SenderOs{
+        kOwnPid,
+        [this](uint32_t pid) {
+            if (const auto act = std::exchange(on_watch, nullptr)) {
+                act();
+            }
+            watched = pid;
+        },
+        [this] { return has_exited && watched != 0; },
+        [this](uint32_t ms) {
+            ++waits;
+            return on_wait(ms);
+        },
+        [this] { return now; },
+    }};
+};
+
+void test_connection_attach() {
+    g_ctx = "connection: attach";
+    Receiver r;
+    CHECK(!r.connection.attached());
+    CHECK(r.connected());
+    CHECK(r.connection.attached());
+    CHECK(r.connection.version() == kVersion);
+    CHECK(r.connection.layout().num_slots() == 2);
+    CHECK(r.watched == kSenderPid);
+    r.connection.detach();
+    CHECK(!r.connection.attached());
+    CHECK(r.connection.version() == 0);
+    CHECK(r.connection.layout().num_slots() == 0);
+    CHECK(r.watched == 0);
+
+    const auto attach_changed = [](uint32_t offset, uint32_t value) {
+        Receiver other;
+        std::memcpy(other.segment.data() + offset, &value, sizeof(value));
+        const Attached attached = other.attach();
+        CHECK(!other.connection.attached());
+        CHECK(other.watched == 0);
+        return attached;
+    };
+    Attached attached = attach_changed(MAGIC_OFFSET, PROTOCOL_MAGIC_V05);
+    CHECK(attached.state == Attached::State::Foreign);
+    CHECK(attached.error.find("v0.5") != std::string::npos);
+    attached = attach_changed(MAGIC_OFFSET, 1);
+    CHECK(attached.state == Attached::State::Foreign);
+    CHECK(attached.error.find("unrelated process") != std::string::npos);
+    // More slots than the segment has room for, and values that would wrap the offsets.
+    for (const uint32_t bad : {0U, 3U, 65U, 0xFFFFFFFFU}) {
+        attached = attach_changed(NUM_SLOTS_OFFSET, bad);
+        CHECK(attached.state == Attached::State::Waiting);
+        CHECK(attached.error.find("num_slots") != std::string::npos);
+    }
+
+    // The first sender still writes its header: nothing to report.
+    Receiver fresh;
+    std::memset(fresh.segment.data() + VERSION_OFFSET, 0, VERSION_SIZE);
+    attached = fresh.attach();
+    CHECK(attached.state == Attached::State::Waiting);
+    CHECK(attached.error.empty());
+    CHECK(!fresh.connection.attached());
+
+    // The segment of a dead sender, which another receiver holds open.
+    Receiver dead;
+    dead.has_exited = true;
+    attached = dead.attach();
+    CHECK(attached.state == Attached::State::Waiting);
+    CHECK(attached.error.empty());
+    CHECK(!dead.connection.attached());
+    CHECK(dead.watched == 0);
+}
+
+void test_connection_shows_each_frame_once() {
+    g_ctx = "connection: frames";
+    Receiver r(3);
+    CHECK(r.connected());
+    // Regression: with a layout of 0 slots this read a handle byte as the shutdown flag.
+    Look look = r.cook();
+    CHECK(look.state == Look::State::Nothing);
+    CHECK(!look.open_handles); // the handles are opened with the first frame
+
+    r.publish_frame(1, 10);
+    look = r.connection.look(0);
+    CHECK(look.state == Look::State::Frame);
+    CHECK(look.slot == 0);
+    CHECK(look.meta.producer_frame == 10);
+    CHECK(look.open_handles);
+    CHECK(r.connection.metadata().data_size == to_metadata(kMetaCases[kRingMetaCase]).data_size);
+    CHECK(r.connection.sender_pid() == kSenderPid);
+    r.connection.handles_opened(look);
+    CHECK(r.connection.write_idx() == 0); // opened, not shown
+    CHECK(r.connection.shown(look) == FrameStep::First);
+    CHECK(r.connection.write_idx() == 1);
+    CHECK(r.cook().state == Look::State::Nothing);
+
+    r.publish_frame(2, 11);
+    look = r.cook();
+    CHECK(look.state == Look::State::Frame);
+    CHECK(look.slot == 1);
+    CHECK(!look.open_handles); // still open
+    CHECK(r.step == FrameStep::Next);
+    r.publish_frame(5, 14);
+    CHECK(r.cook().slot == 1);
+    CHECK(r.step == FrameStep::FrameGap);
+    r.publish_frame(6, 16);
+    CHECK(r.cook().slot == 2);
+    CHECK(r.step == FrameStep::ProducerSkip);
+}
+
+void test_connection_restart() {
+    g_ctx = "connection: restart";
+    Receiver r;
+    CHECK(r.connected());
+    r.publish_frame(1, 10);
+    CHECK(r.cook().state == Look::State::Frame);
+
+    r.restart_sender(kSenderPid + 1);
+    r.publish_frame(1, 90); // the write_idx that was shown last
+    Look look = r.cook();
+    CHECK(look.seen == SlotState::VersionChanged);
+    CHECK(look.state == Look::State::Nothing); // the frame comes at the next cook
+    CHECK(look.open_handles);
+    CHECK(r.connection.version() == kVersion + 1);
+    CHECK(r.connection.write_idx() == 0);
+    CHECK(r.watched == kSenderPid + 1);
+    look = r.cook();
+    CHECK(look.state == Look::State::Frame);
+    CHECK(!look.open_handles);
+    CHECK(r.step == FrameStep::First);
+
+    // The sender starts again before the first frame of the connection.
+    Receiver early;
+    CHECK(early.connected());
+    early.restart_sender();
+    CHECK(early.cook().seen == SlotState::VersionChanged);
+}
+
+// A sender closes and starts again with another slot count, all between two cooks. The old place
+// of the shutdown flag then holds a handle byte (more slots) or the flag of the close (fewer
+// slots), so this reads as a close. The next cook connects and shows the frame: none is lost.
+void test_connection_restart_with_other_slots() {
+    for (const auto& [before, after] : {std::pair{2U, 3U}, std::pair{3U, 2U}}) {
+        g_ctx = "connection: restart from " + std::to_string(before) + " to " + std::to_string(after);
+        Receiver r(before);
+        r.segment.resize(4096); // a mapping has whole pages
+        CHECK(r.connected());
+        r.publish_frame(1);
+        CHECK(r.cook().state == Look::State::Frame);
+
+        set_shutdown(r.segment.data(), r.layout);
+        write_session(r.segment, SHMLayout(after), kVersion + 1, 5);
+        r.publish_frame(1);
+        CHECK(r.cook().state == Look::State::Closed);
+        r.connection.detach();
+
+        CHECK(r.connected());
+        CHECK(r.connection.layout().num_slots() == after);
+        const Look look = r.cook();
+        CHECK(look.state == Look::State::Frame);
+        CHECK(look.open_handles);
+    }
+
+    // After a crash the old place holds no flag, so the restart shows as one.
+    g_ctx = "connection: restart from 3 to 2 after a crash";
+    Receiver r(3);
+    r.segment.resize(4096);
+    CHECK(r.connected());
+    write_session(r.segment, SHMLayout(2), kVersion + 1, 5);
+    CHECK(r.cook().seen == SlotState::VersionChanged);
+    CHECK(r.connection.layout().num_slots() == 2);
+    r.publish_frame(3);
+    CHECK(r.cook().slot == 0); // with the layout of 3 slots: 2
+}
+
+void test_connection_handles_that_do_not_open() {
+    g_ctx = "connection: handles do not open";
+    Receiver r;
+    CHECK(r.connected());
+    r.publish_frame(1);
+    for (int cook = 0; cook < 3; ++cook) {
+        const Look look = r.connection.look(0); // and no handles_opened()
+        CHECK(look.state == Look::State::Frame);
+        CHECK(look.open_handles);
+    }
+    // Also after a restart, where the first look has no frame.
+    r.restart_sender();
+    CHECK(r.connection.look(0).open_handles);
+    CHECK(!r.connection.look(0).open_handles); // no frame, nothing to open them for
+    r.publish_frame(1);
+    CHECK(r.connection.look(0).open_handles);
+}
+
+void test_connection_end_of_the_sender() {
+    g_ctx = "connection: end of the sender";
+    // A clean close, seen at a cook.
+    Receiver closed;
+    CHECK(closed.connected());
+    set_shutdown(closed.segment.data(), closed.layout);
+    closed.has_exited = true;
+    CHECK(closed.cook().state == Look::State::Closed);
+
+    // A crash with nothing new.
+    Receiver crashed;
+    CHECK(crashed.connected());
+    CHECK(crashed.cook().state == Look::State::Nothing);
+    crashed.has_exited = true;
+    CHECK(crashed.cook().state == Look::State::Crashed);
+
+    // The last frame of a crashed sender is still shown.
+    Receiver last;
+    CHECK(last.connected());
+    last.publish_frame(1);
+    CHECK(last.cook().state == Look::State::Frame);
+    last.publish_frame(2);
+    last.has_exited = true;
+    CHECK(last.cook().state == Look::State::Frame);
+    CHECK(last.cook().state == Look::State::Crashed);
+
+    // A frame that no cook can show comes again, and does not hide the crash.
+    Receiver stuck;
+    CHECK(stuck.connected());
+    stuck.publish_frame(1);
+    Look look = stuck.connection.look(0);
+    stuck.connection.handles_opened(look);
+    look = stuck.connection.look(0);
+    CHECK(look.state == Look::State::Frame);
+    CHECK(!look.open_handles);
+    stuck.publish_frame(2); // a newer one gets its own try
+    stuck.has_exited = true;
+    CHECK(stuck.connection.look(0).state == Look::State::Frame);
+    CHECK(stuck.connection.look(0).state == Look::State::Crashed);
+
+    // The cook that opens the handles is a try too.
+    Receiver opened;
+    CHECK(opened.connected());
+    opened.publish_frame(1);
+    opened.connection.handles_opened(opened.connection.look(0));
+    opened.has_exited = true;
+    CHECK(opened.connection.look(0).state == Look::State::Crashed);
+}
+
+// The sender writes for the last time between the read and the check of its process.
+void test_connection_last_read() {
+    g_ctx = "connection: last read";
+    const auto look_after = [](const std::function<void(Receiver&)>& act) {
+        Receiver r;
+        CHECK(r.connected());
+        r.on_wait = [&r, &act](uint32_t) {
+            act(r);
+            r.has_exited = true;
+            return false; // the wait ends without a second read
+        };
+        return r.connection.look(3);
+    };
+    CHECK(look_after([](Receiver& r) { r.publish_frame(1); }).seen == SlotState::NewFrame);
+    CHECK(look_after([](Receiver& r) { set_shutdown(r.segment.data(), r.layout); }).state ==
+          Look::State::Closed);
+    CHECK(look_after([](Receiver& r) { r.restart_sender(); }).seen == SlotState::VersionChanged);
+    CHECK(look_after([](Receiver&) {}).state == Look::State::Crashed);
+}
+
+// The same, between the read and the opening of the handles.
+void test_connection_end_while_it_opens() {
+    g_ctx = "connection: end while it opens";
+    const auto look_with = [](const std::function<void(Receiver&)>& act) {
+        Receiver r;
+        CHECK(r.connected());
+        r.publish_frame(1);
+        r.on_watch = [&r, &act] {
+            act(r);
+            r.has_exited = true;
+        };
+        Look look = r.connection.look(0);
+        CHECK(!look.open_handles);
+        return look;
+    };
+    CHECK(look_with([](Receiver&) {}).state == Look::State::Crashed);
+    CHECK(look_with([](Receiver& r) { set_shutdown(r.segment.data(), r.layout); }).state ==
+          Look::State::Closed);
+    // A new sender: the next cook connects to it.
+    CHECK(look_with([](Receiver& r) { r.restart_sender(); }).state == Look::State::Nothing);
+}
+
+void test_connection_refuses_a_header() {
+    g_ctx = "connection: refused header";
+    Receiver own;
+    CHECK(own.connected());
+    own.restart_sender(kOwnPid);
+    Look look = own.cook();
+    CHECK(look.state == Look::State::Refused);
+    CHECK(look.error == kSameProcessMessage);
+    CHECK(look.seen == SlotState::VersionChanged); // the old handles must be closed
+    CHECK(own.watched == 0);
+    own.has_exited = true; // of the sender that was here before
+    CHECK(own.cook().state == Look::State::Nothing);
+
+    const auto refused = [](const Metadata& metadata) {
+        Receiver r;
+        CHECK(r.connected());
+        metadata.pack_into(r.segment.data(), r.layout);
+        r.publish_frame(1);
+        Look look = r.cook();
+        CHECK(look.state == Look::State::Refused);
+        CHECK(!look.open_handles);
+        return look.error;
+    };
+    Metadata metadata = to_metadata(kMetaCases[kRingMetaCase]);
+    metadata.data_size += 1;
+    CHECK(refused(metadata).find("data_size mismatch") != std::string::npos);
+    metadata.width = 0;
+    CHECK(refused(metadata).find("invalid metadata") != std::string::npos);
+
+    Receiver slots;
+    CHECK(slots.connected());
+    slots.publish_frame(1);
+    const uint32_t bad = 3; // the segment has room for 2
+    std::memcpy(slots.segment.data() + NUM_SLOTS_OFFSET, &bad, sizeof(bad));
+    look = slots.cook();
+    CHECK(look.state == Look::State::Refused);
+    CHECK(look.error.find("larger than the mapped") != std::string::npos);
+}
+
+void test_connection_frame_wait() {
+    g_ctx = "connection: frame wait";
+    Receiver r;
+    CHECK(r.connected());
+    // No frame: the whole budget, in slices of 1 ms.
+    Look look = r.cook(3);
+    CHECK(look.state == Look::State::Nothing);
+    CHECK(!look.rescued && !look.wait_skipped);
+    CHECK(r.waits == 3 || r.waits == 4); // 4: the rest of the last slice, from rounding
+    // No wait at 0, and none for a frame that is there already.
+    r.waits = 0;
+    CHECK(r.cook(0).state == Look::State::Nothing);
+    r.publish_frame(1);
+    CHECK(!r.cook(3).rescued);
+    CHECK(r.waits == 0);
+
+    // An old signal does not end the wait; the frame does.
+    r.on_wait = [&r](uint32_t) {
+        if (r.waits == 2) {
+            r.publish_frame(2);
+        }
+        return true;
+    };
+    look = r.cook(3);
+    CHECK(look.state == Look::State::Frame);
+    CHECK(look.rescued);
+    CHECK(r.waits == 2);
+
+    // No doorbell: one question, no loop.
+    r.waits = 0;
+    r.on_wait = [](uint32_t) { return false; };
+    CHECK(r.cook(3).state == Look::State::Nothing);
+    CHECK(r.waits == 1);
+
+    // A sender with a period of 33 ms: no frame can come in the 3 ms after the last one.
+    for (uint32_t frame = 3; frame < 10; ++frame) {
+        r.now += 0.033;
+        r.publish_frame(frame);
+        CHECK(r.cook().state == Look::State::Frame);
+    }
+    r.waits = 0;
+    look = r.cook(3);
+    CHECK(look.wait_skipped);
+    CHECK(r.waits == 0);
+    r.now += 0.032; // the next frame is due
+    CHECK(!r.cook(3).wait_skipped);
+    CHECK(r.waits == 1);
+    // A new sender has a pace of its own.
+    r.restart_sender();
+    CHECK(r.cook().open_handles);
+    r.publish_frame(1);
+    CHECK(r.cook().state == Look::State::Frame);
+    CHECK(!r.cook(3).wait_skipped);
+}
+
 // --- Retired rings (retire_queue.h) ------------------------------------------------------
 
 void test_retire_queue() {
@@ -1370,6 +1803,16 @@ int main(int argc, char** argv) {
     test_doorbell_event_name();
     test_running_sender_pid();
     test_refused_name();
+    test_connection_attach();
+    test_connection_shows_each_frame_once();
+    test_connection_restart();
+    test_connection_restart_with_other_slots();
+    test_connection_handles_that_do_not_open();
+    test_connection_end_of_the_sender();
+    test_connection_last_read();
+    test_connection_end_while_it_opens();
+    test_connection_refuses_a_header();
+    test_connection_frame_wait();
     test_retire_queue();
     test_directory_fixture();
     test_directory_bad_records();

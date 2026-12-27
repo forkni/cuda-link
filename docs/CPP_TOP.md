@@ -150,6 +150,12 @@ in `cpp_top/tests/fixtures/`. `scripts/gen_golden_shm.py` writes those images th
 `src/cuda_link/shm_protocol.py`, which is the source of truth for the wire layout. The test
 runs the same writes through `ring_writer` and compares the bytes. Then it runs
 `acquire_slot` on the Python images (NoFrame, NewFrame, Shutdown, VersionChanged).
+It also tests `SenderConnection` (`core/sender_connection.h`), which decides at each cook of the
+In TOP if there is a slot to show: a restart, a crash, a clean close, the frame wait. These tests
+need no GPU, so CI runs them.
+
+`in_top_tests` and `out_top_tests` run the TOP classes with fakes of the TouchDesigner
+interfaces. They need a GPU. CI has none and skips them.
 
 ```bat
 ctest --preset ninja-tooling
@@ -292,7 +298,8 @@ While another receiver holds the segment of the dead sender, the In TOP does not
 sender that runs as administrator cannot be watched from a TouchDesigner that does not. The In TOP
 then keeps the connection, as it did before 2.4.0.
 
-The code is `common/process_watch.h`. `cpp_top/tests/in_top_tests.cpp` runs the In TOP class with a
+The rule is in `core/sender_connection.cpp`, and the handle to the process in
+`common/process_watch.h`. `cpp_top/tests/in_top_tests.cpp` runs the In TOP class with a
 child process that the test ends. It runs in ctest when a GPU is present.
 
 ## In TOP parameters
