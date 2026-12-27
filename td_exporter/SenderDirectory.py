@@ -10,6 +10,7 @@ For senders (Exporter uses these; an application does not need them):
   take_name(name, kind) -> Claim          take the name before the first GPU allocation, or raise
   claim.release()                         give it back
   name_conflict(name, kind) -> str | None why take_name() would refuse now; takes nothing
+  RefusedName                             when a refused sender may take the name
 
 A name has at most one live sender. Three checks decide together who holds it:
   1. the claims of this process (two sender COMPs in one TouchDesigner have one process id);
@@ -65,6 +66,15 @@ _PID = struct.Struct("<I")
 # A claim blocks its name for this long while its segment does not exist yet. The sender allocates
 # its GPU buffers in that time. An older claim with no live segment is one whose removal failed.
 CLAIM_FRESH_MS = 5000
+
+# How long a name must stay free before a refused sender takes it. A sender that closes and opens
+# again (a size change, an Active toggle) leaves its name free for up to about 100 ms; this keeps
+# the name for it. The C++ Out TOP has the same two values (cpp_top/src/core/sender_liveness.h,
+# kRefusedNameFreeMs and kRefusedNameMaxStepMs).
+REFUSED_NAME_FREE_MS = 1000
+# The most that one check adds to that time. The name is only seen at each check: after a stall of
+# the checks, a holder that changes its size again and again can be in the next gap.
+REFUSED_NAME_MAX_STEP_MS = 250
 
 _READ_WAIT_MS = 10
 _WRITE_WAIT_MS = 100
@@ -585,6 +595,47 @@ def name_holder(name: str, kind: SenderKind = SenderKind.PYTHON) -> int | None:
             return _holder(directory.buf, name, kind, _judge())
     finally:
         directory.close()
+
+
+class RefusedName:
+    """The wait of a refused sender: it takes the name when the name stays free, not at the first gap.
+
+    Pure: the caller asks name_conflict() and brings the time. Twin of RefusedName in
+    cpp_top/src/core/sender_liveness.h, with one difference: this one stays refused after
+    may_take() said yes, until reset(), because the start that follows can still fail.
+    """
+
+    def __init__(self) -> None:
+        self._refused = False
+        self._free_ms = 0.0
+        self._last_free_check_ms: float | None = None  # None: the last check saw the name held
+
+    @property
+    def refused(self) -> bool:
+        return self._refused
+
+    def may_take(self, *, held: bool, now_ms: float) -> bool:
+        """True when the sender may take the name now. A sender that was never refused has no delay.
+
+        *held*: another sender has the name now. *now_ms*: any clock that does not go back.
+        """
+        if held:
+            self._refused = True
+            self._last_free_check_ms = None
+            return False
+        if not self._refused:
+            return True
+        if self._last_free_check_ms is None:
+            self._free_ms = 0.0
+        else:
+            self._free_ms += min(now_ms - self._last_free_check_ms, REFUSED_NAME_MAX_STEP_MS)
+        self._last_free_check_ms = now_ms
+        return self._free_ms >= REFUSED_NAME_FREE_MS
+
+    def reset(self) -> None:
+        """Not refused now: the sender started, failed for another reason, or starts over."""
+        self._refused = False
+        self._last_free_check_ms = None
 
 
 # ---------------------------------------------------------------------------

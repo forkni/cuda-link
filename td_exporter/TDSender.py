@@ -43,7 +43,7 @@ from Exporter import (  # noqa: E402
 from FrameProfile import ReportWindow  # noqa: E402
 from NVTXShim import pop_range as _nvtx_pop  # noqa: E402
 from NVTXShim import push_range as _nvtx_push  # noqa: E402
-from SenderDirectory import SenderKind  # noqa: E402
+from SenderDirectory import RefusedName, SenderKind  # noqa: E402
 from SHMProtocol import (  # noqa: E402
     FLAGS_FLOAT16_SOURCE,
     INFO_CHOP_FRAME_MOD,
@@ -90,13 +90,6 @@ _PERMANENT_CUDA_ERRORS = frozenset({700, 702, 710, 714, 715, 716, 717, 718, 719}
 _HOLD_RETRY_S = 1.0
 # Failed recovery attempts before the Sender closes the Exporter and opens a new stream.
 _HOLD_RESTART_AFTER = 3
-# Seconds that a name must stay free before a refused Sender takes it. The holder can close and
-# open again (a size change, an Active toggle), which leaves its name free for up to about
-# 100 ms. The C++ Out TOP has the same rule (cpp_top/src/core/sender_liveness.h, kRefusedNameFreeMs).
-_REFUSED_NAME_FREE_S = 1.0
-# The most that one check adds to that time. The name is only seen at each cook: after a stall
-# of the cooks, a holder that changes its size again and again can be in the next gap.
-_REFUSED_NAME_MAX_STEP_S = 0.25
 # sys.modules key of the store for source blocks that must never be freed. Not a module
 # global: TD drops those when it recompiles this DAT.
 _KEPT_SOURCES_KEY = "_cudalink_kept_sources"
@@ -238,10 +231,8 @@ class TDSenderEngine:
         # TD-specific per-frame state (not in canonical Exporter)
         self._warned_format: bool = False
         self._error_shown: bool = False  # an init or reopen error is the engine status; cleared on recovery
-        # The sender-conflict message already in the log; not "" while this Sender is refused.
-        self._conflict_logged: str = ""
-        self._name_free_s: float = 0.0  # refused: how long the checks saw the name free
-        self._name_free_checked: float | None = None  # refused: the last check, if it saw the name free
+        self._refused_name = RefusedName()
+        self._conflict_logged: str = ""  # the sender-conflict message already in the log
         self._f16_convert_to: str | None = None  # float32 target while the source is float16
         self._warned_dtype_size: bool = False  # one-shot: unresolvable bytes-per-pixel
         self._export_buffer: object = None
@@ -751,8 +742,7 @@ class TDSenderEngine:
             self._export_buffer = self._host.find_top(_EXPORT_BUFFER_NAME)
 
             self._initialized = True
-            self._conflict_logged = ""
-            self._name_free_checked = None
+            self._end_refusal()
             self._clear_error_status()
             self._barrier.arm_settle_countdown()
             self._log("Initialization complete — ready for zero-copy GPU transfer", force=True)
@@ -762,8 +752,7 @@ class TDSenderEngine:
             self._refuse(str(e))
             return False
         except (OSError, RuntimeError, ValueError) as e:
-            self._conflict_logged = ""  # not refused now: the name was ours to take
-            self._name_free_checked = None
+            self._end_refusal()  # the name was ours to take
             self._log(f"Initialization failed: {e}", force=True)
             self._show_error_status(f"Initialization failed: {e}")
             traceback.print_exc()
@@ -781,30 +770,30 @@ class TDSenderEngine:
         export_frame() asks again on each cook until the name is free, so the log gets one
         line for each different message and no traceback.
         """
-        self._name_free_checked = None
+        self._refused_name.may_take(held=True, now_ms=self._now_ms())
         message = f"Initialization failed: {conflict}"
         if message != self._conflict_logged:
             self._log(message, force=True)
             self._conflict_logged = message
         self._show_error_status(message)
 
-    def _refused_name_is_free(self) -> bool:
-        """True when the name of this refused Sender was free for _REFUSED_NAME_FREE_S.
+    def _end_refusal(self) -> None:
+        self._refused_name.reset()
+        self._conflict_logged = ""
 
-        A sender that closes and opens again at a size change keeps its name this way. The
-        error status stays until the Exporter opens.
+    def _refused_name_is_free(self) -> bool:
+        """True when this refused Sender may take its name now (RefusedName has the rule).
+
+        The error status stays until the Exporter opens.
         """
         conflict = sender_conflict(self.shm_name, SenderKind.TOX)
         if conflict is not None:
             self._refuse(conflict)
             return False
-        now = self._clock()
-        if self._name_free_checked is None:
-            self._name_free_s = 0.0
-        else:
-            self._name_free_s += min(now - self._name_free_checked, _REFUSED_NAME_MAX_STEP_S)
-        self._name_free_checked = now
-        return self._name_free_s >= _REFUSED_NAME_FREE_S
+        return self._refused_name.may_take(held=False, now_ms=self._now_ms())
+
+    def _now_ms(self) -> float:
+        return self._clock() * 1000
 
     def export_frame(self, top_op: object = None) -> bool:
         """Export the ExportBuffer TOP texture via CUDA IPC.
@@ -869,7 +858,7 @@ class TDSenderEngine:
             # A stream restart that did not open stays stopped until cleanup().
             if self._restart_init_failed or self._old_ring_waits():
                 return False
-            if self._conflict_logged and not self._refused_name_is_free():
+            if self._refused_name.refused and not self._refused_name_is_free():
                 return False
             try:
                 cm_probe = top_op.cuda_memory(**_cm_kwargs)  # stream=None → default stream, safe for probe
@@ -890,7 +879,7 @@ class TDSenderEngine:
                 # ensuring _current_spec uses the correct dtype from the start.
                 _init_size = cm_probe.width * cm_probe.height * _init_ch * DtypeCodec.itemsize(_init_dtype)
                 self._last_pixel_fmt_name = _pf_init  # seed cache — first export frame won't re-override
-                if not self._conflict_logged:  # a refused sender logged this at its first try
+                if not self._refused_name.refused:  # a refused sender logged this at its first try
                     self._log(
                         f"Auto-init dtype from pixelFormatName={_pf_init!r}: {_init_dtype}/{_init_ch}ch",
                         force=True,
@@ -913,7 +902,7 @@ class TDSenderEngine:
                 self.initialize(
                     cm_probe.width, cm_probe.height, cm_probe.channels, cm_probe.size, extra_flags=_init_extra_flags
                 )
-            if self._stream_restarted and not self._initialized and not self._conflict_logged:
+            if self._stream_restarted and not self._initialized and not self._refused_name.refused:
                 # No new attempt on each cook: a failed open logs a traceback each time.
                 self._restart_init_failed = True
                 self._show_error_status("Stream restart failed - toggle Active or restart TouchDesigner")
@@ -1227,8 +1216,7 @@ class TDSenderEngine:
         self._warned_dtype_size = False
         self._warned_format = False
         self._error_shown = False  # the clear_status() below clears it
-        self._conflict_logged = ""
-        self._name_free_checked = None
+        self._end_refusal()
         self._f16_convert_to = None
 
         # Reset windowed-report state so the next activation starts with a fresh window.

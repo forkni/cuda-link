@@ -4,7 +4,7 @@
 
 A SenderConflictError at the first open is a setup mistake that can last for minutes. The
 refused Sender then only asks for the name on each cook, logs one line for each different
-message, and opens when the name was free for _REFUSED_NAME_FREE_S. Other failures keep
+message, and opens when the name was free for REFUSED_NAME_FREE_MS. Other failures keep
 their traceback and are tried again on each cook.
 """
 
@@ -16,13 +16,14 @@ import uuid
 import pytest
 from Exporter import Exporter, FrameOutcome, SenderConflictError
 from fakes import FakeTDHost, FakeTOPHandle
-from SenderDirectory import SenderKind
+from SenderDirectory import REFUSED_NAME_FREE_MS, REFUSED_NAME_MAX_STEP_MS, SenderKind
 from SHMProtocol import DtypeCodec
 from TDConfig import TDSenderConfig
-from TDSender import _REFUSED_NAME_FREE_S, _REFUSED_NAME_MAX_STEP_S, TDSenderEngine
+from TDSender import TDSenderEngine
 
 _IN_PROCESS = "SharedMemory 'x' already has a sender in this process"
 _OTHER_PROCESS = "SharedMemory 'x' already has a running sender (process 4242)"
+_FREE_S = REFUSED_NAME_FREE_MS / 1000
 
 
 class _FakeExporter:
@@ -110,7 +111,7 @@ def _engine(log: list[str], clock: _Clock | None = None) -> tuple[TDSenderEngine
 
 
 def _cook_for(engine: TDSenderEngine, clock: _Clock, seconds: float) -> None:
-    """Cook each 1/8 s (exact in binary, and shorter than _REFUSED_NAME_MAX_STEP_S)."""
+    """Cook each 1/8 s (exact in binary, and shorter than REFUSED_NAME_MAX_STEP_MS)."""
     end = clock.now + seconds
     while clock.now < end:
         clock.now += 0.125
@@ -177,7 +178,7 @@ def test_the_holder_keeps_its_name_when_it_closes_and_opens_again(monkeypatch: p
     for _ in range(3):  # three size changes, each just short of the limit
         name.error = None
         engine.export_frame()
-        _cook_for(engine, clock, _REFUSED_NAME_FREE_S - 0.125)
+        _cook_for(engine, clock, _FREE_S - 0.125)
         name.error = SenderConflictError(_OTHER_PROCESS)
         engine.export_frame()
 
@@ -196,7 +197,7 @@ def test_the_engine_opens_when_the_name_stays_free(monkeypatch: pytest.MonkeyPat
 
     name.error = None
     assert engine.export_frame() is False
-    _cook_for(engine, clock, _REFUSED_NAME_FREE_S - 0.125)
+    _cook_for(engine, clock, _FREE_S - 0.125)
     assert name.opens == 1
     _cook_for(engine, clock, 0.125)  # the cook that opens the Exporter publishes nothing
     assert name.opens == 2
@@ -230,7 +231,7 @@ def test_cooks_that_are_always_slow_still_get_the_name(monkeypatch: pytest.Monke
 
     name.error = None
     engine.export_frame()
-    for _ in range(int(_REFUSED_NAME_FREE_S / _REFUSED_NAME_MAX_STEP_S)):
+    for _ in range(REFUSED_NAME_FREE_MS // REFUSED_NAME_MAX_STEP_MS):
         assert name.opens == 1
         clock.now += 5.0
         engine.export_frame()
@@ -261,7 +262,7 @@ def test_the_sender_says_that_it_is_a_tox_sender(monkeypatch: pytest.MonkeyPatch
     engine, _host = _engine([], clock)
 
     engine.export_frame()
-    _cook_for(engine, clock, _REFUSED_NAME_FREE_S)
+    _cook_for(engine, clock, _FREE_S)
 
     assert name.asked, "the refused sender must ask for the name again"
     assert name.kinds == {SenderKind.TOX}
@@ -305,7 +306,7 @@ def test_another_failure_ends_the_refused_state(monkeypatch: pytest.MonkeyPatch)
 
     name.error = RuntimeError("segment too small")
     engine.export_frame()
-    _cook_for(engine, clock, _REFUSED_NAME_FREE_S)
+    _cook_for(engine, clock, _FREE_S)
     name.error = SenderConflictError(_IN_PROCESS)
     engine.export_frame()
 
