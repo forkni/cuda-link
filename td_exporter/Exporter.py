@@ -33,7 +33,6 @@ import contextlib
 import logging
 import operator
 import os
-import sys
 import threading
 import time
 import weakref
@@ -99,50 +98,6 @@ _OPEN_EXPORTERS: weakref.WeakValueDictionary[str, Exporter] = weakref.WeakValueD
 # docs). The C++ Out TOP has the same margin (cpp_top/src/core/retire_queue.h).
 _IPC_CLOSE_GRACE_S = 0.1
 
-_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-_ERROR_ACCESS_DENIED = 5
-_STILL_ACTIVE = 259
-
-
-def _process_is_running(pid: int) -> bool:
-    """True when a process with this id exists and has not exited.
-
-    The id can belong to a new, unrelated process when the system reused it. A process
-    that this one may not query counts as running.
-    """
-    if pid <= 0:
-        return False
-    if sys.platform == "win32":
-        import ctypes  # noqa: PLC0415 -- Windows only
-        from ctypes import wintypes  # noqa: PLC0415
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-        kernel32.OpenProcess.restype = wintypes.HANDLE
-        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
-        try:
-            exit_code = wintypes.DWORD()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return True
-            return exit_code.value == _STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, OverflowError):
-        # OverflowError: the header field is 32 bits unsigned; a value above the system's
-        # pid type is no process id.
-        return False
-    except PermissionError:
-        return True
-    return True
-
 
 def _segment_conflict(shm_name: str, buf: memoryview) -> str | None:
     """Why the running sender of another process keeps us off this open segment; None when free."""
@@ -150,7 +105,7 @@ def _segment_conflict(shm_name: str, buf: memoryview) -> str | None:
         sender_pid = running_sender_pid(buf)
     except (OSError, BufferError, IndexError, ValueError):
         return None  # an unreadable header names no sender
-    if sender_pid not in (0, os.getpid() & 0xFFFFFFFF) and _process_is_running(sender_pid):
+    if sender_pid not in (0, os.getpid() & 0xFFFFFFFF) and sender_directory._is_running(sender_pid):
         return _process_conflict(shm_name, sender_pid)
     return None
 

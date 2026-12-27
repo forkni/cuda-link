@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Python or `.tox` Sender uses one check for "does the other sender still run".** The check of the
+  segment and the check of the list of running senders asked Windows in two ways, and the answers could
+  differ. Now a killed sender keeps its name until Windows has fully ended its process, a sender keeps
+  its name when Windows cannot say if it runs, and a sender that exited with code 259 no longer blocks
+  its name.
+
 ## [2.6.0] - 2026-12-26
 
 ### Changed

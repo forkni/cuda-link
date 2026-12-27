@@ -324,6 +324,11 @@ class _Directory:
 
 
 def _is_running(pid: int) -> bool:
+    """True until the process with this id has ended. The one answer for every check of a name.
+
+    A process that is still shutting down counts as running, and so does one that this process
+    may not open. The system can give the id of an ended process to a new one.
+    """
     watch = ProcessWatch(pid)
     try:
         return not watch.exited()

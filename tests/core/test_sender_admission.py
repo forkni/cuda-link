@@ -24,7 +24,7 @@ from cuda_link import _doorbell as db
 from cuda_link import sender_directory as sd
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link.cuda_runtime_types import SenderConflictError
-from cuda_link.exporter import Exporter, _process_is_running, sender_conflict
+from cuda_link.exporter import Exporter, sender_conflict
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 
@@ -131,51 +131,45 @@ def test_a_segment_that_may_not_be_opened() -> None:
 def test_a_sender_that_exited_with_code_259() -> None:
     """259 is also what Windows gives for a process that still runs (STILL_ACTIVE)."""
     name = _name()
-    with ended_process(exit_code=259) as pid:
-        with segment_of(name, pid):
-            assert f"process {pid}" in (sender_conflict(name) or "")
-        with claim_of(name, pid):
-            assert sender_conflict(name) is None
+    with ended_process(exit_code=259) as pid, segment_of(name, pid), claim_of(name, pid):
+        assert sender_conflict(name) is None
+        _open(name).close()
 
 
 class _Process:
-    """kernel32 for one process: *error* when it cannot be opened, else its exit code and its end."""
+    """kernel32 for one process: *error* when it cannot be opened, else if it ended."""
 
-    def __init__(self, *, error: int = 0, exit_code: int = 259, ended: bool = False) -> None:
+    def __init__(self, *, error: int = 0, ended: bool = False) -> None:
         self.error = error
-        # Functions, not methods: the caller sets argtypes and restype on them.
-        self.OpenProcess = lambda access, inherit, pid: 0 if error else 77
-        self.WaitForSingleObject = lambda handle, wait_ms: 0x0 if ended else 0x102
-        self.CloseHandle = lambda handle: 1
+        self.ended = ended
 
-        def exit_code_of(handle: int, result: object) -> int:
-            result._obj.value = exit_code  # type: ignore[attr-defined]
-            return 1
+    def OpenProcess(self, access: int, inherit: bool, pid: int) -> int:
+        return 0 if self.error else 77
 
-        self.GetExitCodeProcess = exit_code_of
+    def WaitForSingleObject(self, handle: int, wait_ms: int) -> int:
+        return 0x0 if self.ended else 0x102
+
+    def CloseHandle(self, handle: int) -> int:
+        return 1
 
 
 @windows_only
 @pytest.mark.parametrize(
-    ("process", "segment_check", "directory_check"),
+    ("process", "running"),
     [
-        (_Process(), True, True),
-        (_Process(error=5), True, True),
-        (_Process(error=87), False, False),
-        (_Process(exit_code=0, ended=True), False, False),
-        # The three states with two answers:
-        (_Process(error=8), False, True),
-        (_Process(exit_code=259, ended=True), True, False),
-        (_Process(exit_code=1), False, True),
+        (_Process(), True),
+        (_Process(ended=True), False),
+        (_Process(error=5), True),
+        (_Process(error=87), False),
+        (_Process(error=8), True),
     ],
-    ids=["runs", "no-access", "no-process", "ended", "other-error", "ended-with-259", "still-ending"],
+    ids=["runs", "ended", "no-access", "no-process", "other-error"],
 )
-def test_the_two_checks_of_a_process(
-    monkeypatch: pytest.MonkeyPatch, process: _Process, segment_check: bool, directory_check: bool
+def test_a_process_runs_until_windows_says_that_it_ended(
+    monkeypatch: pytest.MonkeyPatch, process: _Process, running: bool
 ) -> None:
+    """Not known is not ended: a sender that still runs must keep its name."""
     monkeypatch.setattr(db, "_k32", process)
-    monkeypatch.setattr("ctypes.WinDLL", lambda name, use_last_error: process)
     monkeypatch.setattr("ctypes.get_last_error", lambda: process.error)
 
-    assert _process_is_running(4242) is segment_check
-    assert sd._is_running(4242) is directory_check
+    assert sd._is_running(4242) is running
