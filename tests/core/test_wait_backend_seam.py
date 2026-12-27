@@ -279,15 +279,19 @@ def test_wait_backend_defaults_to_none_and_python_path_is_unaffected(managed_imp
     assert result.outcome is ImportOutcome.NEW_FRAME
 
 
-def _importer_properties_read(fn) -> list[str]:
-    """The names of the Importer properties that fn() reads, one entry for each read."""
+def _importer_properties_read(imp, fn) -> list[str]:
+    """The names of the properties of ``imp`` that fn() reads, one entry for each read.
+
+    Only ``imp`` counts: the garbage collector can run ``__del__`` of another test's Importer
+    inside fn(), and that reads ``_initialized``.
+    """
     getters = {
         value.fget.__code__: name for name, value in vars(importer_mod.Importer).items() if isinstance(value, property)
     }
     read: list[str] = []
 
     def hook(frame, event, arg) -> None:  # noqa: ARG001
-        if event == "call" and frame.f_code in getters:
+        if event == "call" and frame.f_code in getters and frame.f_locals["self"] is imp:
             read.append(getters[frame.f_code])
 
     before = sys.getprofile()
@@ -309,7 +313,7 @@ def test_a_new_frame_reads_no_importer_property(managed_importer) -> None:
     _engage_native_seam(imp, _LocalFakeWaitBackend())
     outcomes: list[ImportOutcome] = []
 
-    read = _importer_properties_read(lambda: outcomes.append(imp.get_frame_numpy().outcome))
+    read = _importer_properties_read(imp, lambda: outcomes.append(imp.get_frame_numpy().outcome))
 
     assert outcomes == [ImportOutcome.NEW_FRAME]
     assert read == []
@@ -325,7 +329,9 @@ def test_the_wait_for_the_next_frame_reads_no_importer_property(
     monkeypatch.setattr(importer_mod._doorbell, "wait", lambda handle, ms: False)  # noqa: ARG005
     results: list[object] = []
 
-    read = _importer_properties_read(lambda: results.extend((imp.get_frame_numpy().outcome, imp.wait_for_doorbell(0))))
+    read = _importer_properties_read(
+        imp, lambda: results.extend((imp.get_frame_numpy().outcome, imp.wait_for_doorbell(0)))
+    )
 
     assert results == [ImportOutcome.NO_FRAME, False]
     assert read == []
