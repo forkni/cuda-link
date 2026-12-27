@@ -609,7 +609,7 @@ def test_a_restart_opens_the_new_ring_and_its_first_frame_is_new(rig: _Rig) -> N
     assert receiver.poll() is True
 
 
-def test_the_order_of_a_restart(rig: _Rig) -> None:
+def test_a_restart_closes_the_old_ring_before_it_opens_the_new_one(rig: _Rig) -> None:
     rig.sender.start()
     receiver = rig.open()
     rig.cuda.calls.clear()
@@ -617,21 +617,7 @@ def test_the_order_of_a_restart(rig: _Rig) -> None:
     rig.sender.start(_SECOND, tag=2)
     receiver.poll()
 
-    opens, closes = [("open", 0x20), ("open", 0x21)], [("close", 0)] * _SLOTS
-    assert rig.cuda.calls == {IMPORTER: closes + opens, TOX: opens + closes}[rig.kind]
-
-
-def test_a_restart_with_the_same_handles(rig: _Rig) -> None:
-    """No sender of cuda-link does this: each start allocates a new ring."""
-    rig.sender.start()
-    receiver = rig.open()
-    rig.cuda.calls.clear()
-
-    rig.sender.start(_SECOND)
-    receiver.poll()
-
-    assert receiver.connected is True
-    assert len(rig.cuda.calls) == {IMPORTER: 2 * _SLOTS, TOX: 0}[rig.kind]
+    assert rig.cuda.calls == [("close", 0)] * _SLOTS + [("open", 0x20), ("open", 0x21)]
 
 
 @pytest.mark.parametrize("which", ["fail_mem_open_at", "fail_event_open_at"])

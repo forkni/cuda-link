@@ -1342,12 +1342,9 @@ class TDReceiverEngine:
     def _refresh_on_version_change(self, new_version: int) -> bool:
         """Refresh format and IPC handles in-place after a sender version bump.
 
-        Keeps SHM, stream, and unchanged IPC handles open. Only re-reads the
-        20-byte metadata block and rebuilds self._format and self._cached_shape.
-        For genuine sender re-inits (new IPC handles), also closes old handles
-        and opens the new ones — preserving the SHM connection throughout.
-
-        Mirrors src/cuda_link/cuda_ipc_importer.py:_reinitialize.
+        Keeps SHM and stream open. Closes the IPC handles of the old ring, then opens
+        those of the new one (each start of a sender allocates a new ring), and
+        rebuilds self._format and self._cached_shape.
 
         Returns:
             True if refresh succeeded (caller skips cleanup and continues).
@@ -1389,47 +1386,25 @@ class TDReceiverEngine:
             self._log(f"Sender process {sender_pid} has ended. SharedMemory '{self.shm_name}' is stale.")
             return False
 
-        # Detect whether IPC handles changed (metadata-only bump vs genuine sender re-init)
-        handles_changed = False
-        if self.cuda is not None and conn.ipc_handles:
-            for slot in range(conn.num_slots):
-                new_mem_bytes = read_slot_handle_bytes(shm.buf, layout, slot).mem
-                old_handle = conn.ipc_handles[slot] if slot < len(conn.ipc_handles) else None
-                if old_handle is None or bytes(old_handle) != new_mem_bytes:
-                    handles_changed = True
-                    break
-
-        if handles_changed and self.cuda is not None:
-            # Genuine sender re-init: open the new IPC imports first (keep SHM+stream).
-            # The old ones stay open and owned by conn until every new slot opened, so a
-            # failure here leaves conn intact for the caller's cleanup() + full reinit.
+        if self.cuda is not None:
+            # On a failure below, conn has no handles left and the caller's cleanup()
+            # closes the rest of it.
+            self._close_refresh_handles(conn.dev_ptrs, conn.ipc_events)
+            conn.dev_ptrs, conn.ipc_handles, conn.ipc_events = [], [], []
             opened = self._open_refresh_handles(shm, conn.num_slots)
             if opened is None:
                 return False
-            new_dev_ptrs, new_ipc_handles, new_ipc_events = opened
-
-            for dev_ptr in conn.dev_ptrs:
-                if dev_ptr:
-                    with contextlib.suppress(RuntimeError, OSError):
-                        self.cuda.ipc_close_mem_handle(dev_ptr)
-            for event in conn.ipc_events:
-                if event:
-                    with contextlib.suppress(RuntimeError, OSError):
-                        self.cuda.destroy_event(event)
-
-            conn.dev_ptrs = new_dev_ptrs
-            conn.ipc_handles = new_ipc_handles
-            conn.ipc_events = new_ipc_events
+            conn.dev_ptrs, conn.ipc_handles, conn.ipc_events = opened
 
         # Rebuild format from the validated Metadata
         prev_format = self._format
         self._format = Format.from_metadata(_md)
         self._last_fmt_status = ""  # force status string rebuild after version-change refresh
 
-        # The float16 CuPy views wrap the slot dev_ptrs and the staging buffers are
-        # sized for the old geometry: rebuild both when either changed (also covers a
-        # float32 <-> float16 switch, which allocates or frees the scratch).
-        if self.cuda is not None and (handles_changed or self._format.layout_differs_from(prev_format)):
+        # The float16 CuPy views wrap the closed slot dev_ptrs, and the staging buffers are
+        # sized for the old geometry (also covers a float32 <-> float16 switch, which
+        # allocates or frees the scratch).
+        if self.cuda is not None:
             self._release_f16_staging()
             if self._format.dtype_str == "float16":
                 self._build_f16_staging(width, height, num_comps, conn.num_slots, conn.dev_ptrs, _md.data_size)
@@ -1470,8 +1445,7 @@ class TDReceiverEngine:
 
         self._log(
             f"Format refreshed in-place: {width}x{height}x{num_comps}, "
-            f"kind={format_kind} bits={bits_per_comp} v{new_version}"
-            + (" (handles reopened)" if handles_changed else ""),
+            f"kind={format_kind} bits={bits_per_comp} v{new_version} (handles reopened)",
             force=True,
         )
         return True
@@ -1480,8 +1454,7 @@ class TDReceiverEngine:
         """Open every slot's new IPC mem/event handles for an in-place refresh.
 
         Returns (dev_ptrs, ipc_handles, ipc_events), or None when a slot handle is
-        zero or fails to open — in which case only the handles opened by this call
-        are closed; the caller's existing connection is left untouched.
+        zero or fails to open — the handles opened by this call are closed then.
         """
         new_dev_ptrs: list = [None] * num_slots
         new_ipc_handles: list = [None] * num_slots
@@ -1507,7 +1480,7 @@ class TDReceiverEngine:
         return new_dev_ptrs, new_ipc_handles, new_ipc_events
 
     def _close_refresh_handles(self, dev_ptrs: list, ipc_events: list) -> None:
-        """Close the partially-opened handles of a failed _open_refresh_handles() call."""
+        """Close the handles of the old ring, or those of a failed _open_refresh_handles() call."""
         for dev_ptr in dev_ptrs:
             if dev_ptr:
                 with contextlib.suppress(RuntimeError, OSError):

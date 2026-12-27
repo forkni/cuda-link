@@ -141,33 +141,6 @@ def _connect(engine, shm: SharedMemory, cuda: _RefreshCuda, md: Metadata, *, old
     return [p.value for p in engine._connection.dev_ptrs]
 
 
-def test_refresh_open_failure_leaves_old_handles_and_closes_new_ones(shm: SharedMemory) -> None:
-    """Slot 2 of 3 fails to open: slots 0-1 new imports are closed, the old conn is untouched."""
-    md = _metadata(64, 32, 4, 32)
-    cuda = _RefreshCuda(fail_on_open_call=2)
-    engine = _make_receiver(f"test_rro_{uuid.uuid4().hex[:8]}")
-    old_ptrs = _connect(engine, shm, cuda, md, old_tag=0x10, last_write_idx=7)
-    old_handles = [bytes(h) for h in engine._connection.ipc_handles]
-
-    _write_shm(shm, version=2, slot_tag=0x20, md=md)
-
-    assert engine._refresh_on_version_change(2) is False
-
-    # The two new imports were released; none of the old ones were.
-    assert len(cuda.closed_ptrs) == 2
-    assert not set(cuda.closed_ptrs) & set(old_ptrs)
-    assert cuda.open_ptrs == set(old_ptrs)
-    # conn still owns exactly the old resources, so cleanup() closes each once.
-    conn = engine._connection
-    assert [p.value for p in conn.dev_ptrs] == old_ptrs
-    assert [bytes(h) for h in conn.ipc_handles] == old_handles
-    assert conn.ipc_version == 1
-
-    conn.close(cuda, lambda *a, **k: None)
-    assert sorted(cuda.closed_ptrs[2:]) == sorted(old_ptrs)
-    assert cuda.open_ptrs == set()
-
-
 def test_refresh_handle_change_rebuilds_f16_views_on_new_dev_ptrs(
     shm: SharedMemory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -207,11 +180,9 @@ def test_refresh_flags_only_change_requests_format_update_and_resets_cursor(shm:
     _connect(engine, shm, cuda, md_rg, old_tag=0x10, last_write_idx=7)
     engine._pending.format = False
 
-    # Same handles (metadata-only bump), new flags.
-    _write_shm(shm, version=2, slot_tag=0x10, md=md_ma)
+    _write_shm(shm, version=2, slot_tag=0x20, md=md_ma)
 
     assert engine._refresh_on_version_change(2) is True
-    assert cuda.closed_ptrs == []  # handles unchanged: nothing reopened
     assert engine._pending.format is True
     assert engine._format.flags == FLAGS_MONO_ALPHA
     assert engine._connection.last_write_idx == 0
