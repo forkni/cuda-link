@@ -265,7 +265,6 @@ def patch_segment(monkeypatch: pytest.MonkeyPatch, buf: bytearray) -> list[bool]
     Windows rounds a real segment up to one page, so a segment that is too short is a fake.
     """
     import Importer
-    import TDReceiver
 
     closed: list[bool] = []
 
@@ -276,6 +275,5 @@ def patch_segment(monkeypatch: pytest.MonkeyPatch, buf: bytearray) -> list[bool]
         def close(self) -> None:
             closed.append(True)
 
-    for module in (Importer, TDReceiver):
-        monkeypatch.setattr(module, "SharedMemory", _FakeShm, raising=False)
+    monkeypatch.setattr(Importer, "SharedMemory", _FakeShm)
     return closed

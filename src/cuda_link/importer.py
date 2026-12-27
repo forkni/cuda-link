@@ -7,6 +7,9 @@ Importer.open() is the single entry point. It returns a fully-initialized
 Importer ready for get_frame*() calls. Each method returns an ImportResult
 typed to the backend (torch.Tensor, np.ndarray, cp.ndarray).
 
+ReceiverSession is the receiver side of the wire protocol: connect, new frame, restart, shutdown,
+crash, teardown. The Importer and the .tox Receiver (td_exporter/TDReceiver.py) each have one.
+
 Value objects (moved from cuda_ipc_importer.py, interface unchanged):
     Format          — parsed frame geometry + dtype; from_shm / from_overrides.
     IPCConnection   — live CUDA IPC connection (SHM handle, per-slot ptrs + events).

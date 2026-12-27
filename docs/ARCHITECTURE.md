@@ -106,12 +106,22 @@ CUDAIPCExtension  (facade)
 └── _engine: TDSenderEngine | TDReceiverEngine
       ├── TDSenderEngine (thin adapter) ← TD pixel-format bridging + GpuFrame bridge;
       │     delegates GPU alloc / SHM write / IPC export to Exporter (CUDA graphs off in the .tox)
-      └── TDReceiverEngine ← owns SHM attach, IPC open, copyCUDAMemory calls
+      └── TDReceiverEngine ← copyCUDAMemory, float16 conversion, Script TOP updates, Status text;
+            delegates the link to the sender to ReceiverSession
 ```
 
 **Mode switching** tears down the current engine and constructs a fresh one — guaranteeing zero cross-mode state leak. The old engine's `cleanup()` is called first, which frees all CUDA resources before the new engine is constructed.
 
 **TDHost seam**: all `ownerComp.par.*`, `ownerComp.op("ExportBuffer")`, `top.cudaMemory()`, and `scriptTOP.copyCUDAMemory()` calls go through `TDHost`/`TOPHandle` protocols. Tests inject `FakeTDHost`/`FakeTOPHandle` — no TD runtime required.
+
+**Receiver session**: `ReceiverSession` in `src/cuda_link/importer.py` is the receiver side of the
+wire protocol, for the Python `Importer` and for the `.tox` Receiver. It connects with a growing wait
+between the attempts, says on each `poll()` what the segment holds (a new frame, no frame, a restart,
+a shutdown, a crash), opens the new ring after a restart, and closes everything at the end. Each
+receiver gives it a `SessionConsumer` with three functions: `accept` looks at the format before any
+GPU handle opens, `attach` builds what the frames need, and `detach` lets go of it before the handles
+close. The C++ In TOP has its own copy of these rules. `tests/td/test_receiver_rules.py` runs each rule on
+both Python receivers.
 
 **textDAT binding**: every `.py` file in `td_exporter/` corresponds to a Text DAT inside the `CUDAIPCLink` Base COMP. Imports between them resolve within the COMP namespace (e.g., `from TDSender import TDSenderEngine` finds the `TDSender` sibling DAT). See `docs/TOX_BUILD_GUIDE.md` for the full assembly sequence.
 
@@ -583,12 +593,13 @@ the function returns immediately — preventing a stall of up to `timeout_ms`.
 
 1. Open SharedMemory (retry with backoff if not ready)
 2. Read magic, num_slots, sender_pid and version from the header; refuse a v0.5 magic or a `sender_pid` equal to its own process id
-3. For each slot:
+3. Wait for the next attempt when the segment is not ready or is stale: the version is 0, the shutdown flag is set, the sender's process has ended, the metadata is missing or its `data_size` is not one frame, or a memory handle is all zeros
+4. For each slot:
    - Read IPC memory handle (64 bytes)
    - Open handle with `cuda.ipc_open_mem_handle()` → GPU pointer
    - Read IPC event handle (64 bytes)
    - Open event with `cuda.ipc_open_event_handle()` → event
-4. Create zero-copy tensor views (if torch available)
+5. Create zero-copy tensor views (if torch available)
 
 **Note on pixel format compatibility.** These results come from a full matrix probe on TD 2025.33230 (2026-10-19). Each of the 22 Noise TOP `format` menu entries was a source, at 1280×720 with values roughly −0.24 to 1.24. Each source was tried with default `cudaMemory()` and with `cudaMemory(pixelFormat=<each of the 22 names>)`, 506 calls in all. Every buffer that came back was copied D2H and compared with `numpyArray()`.
 

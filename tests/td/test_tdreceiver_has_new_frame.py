@@ -59,13 +59,11 @@ def test_the_check_does_not_take_the_frame(rig: ToxRig) -> None:
 def test_a_segment_that_cannot_be_read(rig: ToxRig, monkeypatch: pytest.MonkeyPatch) -> None:
     """import_frame() decides what to do with it."""
     import Importer
-    import TDReceiver
 
     def fail(buf: object) -> None:
         raise ValueError("released memoryview")
 
     rig.connect()
-    for module in (Importer, TDReceiver):
-        monkeypatch.setattr(module, "read_write_idx", fail, raising=False)
+    monkeypatch.setattr(Importer, "read_write_idx", fail)
 
     assert rig.engine.has_new_frame() is True

@@ -12,7 +12,7 @@ Operational guide for the `compute-sanitizer → nsys → ncu` workflow in cuda-
 | `nsys` | System timeline: which streams collide and when, cross-process boundary | After correctness is confirmed |
 | `ncu` | Kernel deep dive: Speed-of-Light, memory bandwidth, warp stalls | After `nsys` narrows to specific kernels |
 
-cuda-link's multi-stream topology (Sender `ipc_stream`, TD Receiver `_connection.stream`, Importer
+cuda-link's multi-stream topology (Sender `ipc_stream`, TD Receiver `TDReceiverEngine._stream`, Importer
 NumPy `primary_stream`, optional extra `d2h_streams[1..n-1]`, cudart graph stream) means
 timeline-level visibility is required to diagnose interaction between streams. CPU-side `CUDALINK_EXPORT_PROFILE`
 timers capture aggregate latency but cannot show GPU-side serialisation. nsys shows both.
@@ -158,7 +158,7 @@ nsys-ui run.nsys-rep
 **What to look for:**
 
 - NVTX ranges aligned with CUDA kernel activity on the correct stream
-- No unexpected serialisation between `ipc_stream` and the Receiver `_connection.stream` in the
+- No unexpected serialisation between `ipc_stream` and the Receiver `TDReceiverEngine._stream` in the
   steady state
 - `cudalink.sender.export_frame.*` and `cudalink.receiver.import_frame.*` do not overlap when
   `CUDALINK_TD_STREAM_PRIO=normal` (see §4 below)
@@ -273,7 +273,7 @@ SET CUDALINK_TD_STREAM_PRIO=normal
 ```
 
 On the nsys timeline, the Sender export stream (`ipc_stream`) and Receiver import stream
-(`_connection.stream`) run concurrently on separate GPU SM lanes. `cudalink.sender.export_frame.*`
+(`TDReceiverEngine._stream`) run concurrently on separate GPU SM lanes. `cudalink.sender.export_frame.*`
 and `cudalink.receiver.import_frame.*` NVTX ranges run in parallel without head-of-line
 blocking. Post-settle latency stabilises within 3 frames.
 

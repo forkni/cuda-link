@@ -148,7 +148,6 @@ class _Rig:
 def rig(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Rig]:
     import Doorbell
     import Importer as MirrorImporter
-    import TDReceiver
 
     processes = FakeProcesses()
     monkeypatch.setattr(package_doorbell, "ProcessWatch", processes.watch)
@@ -160,8 +159,8 @@ def rig(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iter
             rig.attempts += 1
             super().__init__(name=name)
 
-    for module in (importer_module, MirrorImporter, TDReceiver):
-        monkeypatch.setattr(module, "SharedMemory", _CountedSharedMemory, raising=False)
+    for module in (importer_module, MirrorImporter):
+        monkeypatch.setattr(module, "SharedMemory", _CountedSharedMemory)
     yield rig
     if rig.receiver is not None:
         rig.receiver.close()
