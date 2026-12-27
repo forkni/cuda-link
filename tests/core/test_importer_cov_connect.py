@@ -27,6 +27,7 @@ from multiprocessing.shared_memory import SharedMemory
 from unittest.mock import MagicMock
 
 import pytest
+from fakes import FakeProcesses
 
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link._importer_port import ImportPolicy, ImportSpec
@@ -207,7 +208,10 @@ def test_open_and_validate_shm_rejects_a_same_process_sender(temp_shm_name: str,
 
 
 @pytest.mark.same_process_check
-def test_open_and_validate_shm_accepts_another_process_sender(temp_shm_name: str, shared_memory_cleanup: list) -> None:
+def test_open_and_validate_shm_accepts_another_process_sender(
+    temp_shm_name: str, shared_memory_cleanup: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("cuda_link._doorbell.ProcessWatch", FakeProcesses().watch)  # every process runs
     writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, num_slots=1)
     try:
         write_sender_pid(writer.buf, os.getpid() + 1)
