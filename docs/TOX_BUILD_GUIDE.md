@@ -338,7 +338,7 @@ You should see: `<CUDAIPCExporter.CUDAIPCExtension object at 0x...>`
    - **Frame End**: ON (REQUIRED for sender optimization)
    - **On Exit**: ON
 
-**Important**: The `onFrameEnd` callback calls `ext.export_frame()` with no arguments. The extension resolves `ExportBuffer` internally. The data flow through the component is: `input → ExportBuffer → export_frame()`.
+**Important**: The callbacks only forward to the extension (`ext.on_frame_start()`, `ext.on_frame_end()`). The extension resolves `ExportBuffer`, `ImportBuffer` and `slot_meta` in its own COMP, by name. The data flow through the component is: `input → ExportBuffer → export_frame()`.
 
 ### Step 6: Create In TOP
 
@@ -424,9 +424,9 @@ force-cooks the TOP). The badge is visible inside the COMP alongside the COMP-bo
 **What it does**: `onCook` calls `ext.slot_meta_channels()` and writes one sample per
 channel: `producer_frame` (mod 2^24), `stream_id`, `latency_us`, `frame_gap_count`,
 `producer_skip_count`. These are the same names as the C++ In TOP Info CHOP channels.
-The names must stay `slot_meta` and `out_slot_meta`: `callbacks_template.py` (Sender,
-after each export) and `script_top_callbacks.py` (Receiver, after each import) find the
-CHOP by name and force-cook it. A .tox without the CHOP still works; it only has no slot
+The names must stay `slot_meta` and `out_slot_meta`: the extension finds the CHOP by name
+and force-cooks it (Sender: `on_frame_end`, after each export; Receiver:
+`on_import_buffer_cook`, after each import). A .tox without the CHOP still works; it only has no slot
 meta channels.
 
 ### Step 7: Optional Info DAT
@@ -531,7 +531,7 @@ When **Mode** = `Receiver`, the component imports GPU frames from a Python `Expo
    output to your chain.
 4. The extension uses `copyCUDAMemory()` to import each frame into the Script TOP
 
-The `callbacks_template.py` `onFrameStart()` handles Receiver mode automatically: it force-cooks `ImportBuffer`, and the `onCook()` in `script_top_callbacks.py` calls `import_frame()` to pull the latest frame from Python and write it into the Script TOP. The Script TOP's resolution auto-updates to match the incoming frame size.
+The extension handles Receiver mode automatically: `on_frame_start()` force-cooks `ImportBuffer` when there is a new frame, and the `onCook()` in `script_top_callbacks.py` forwards to `on_import_buffer_cook()`, which writes the latest frame from Python into the Script TOP. The Script TOP's resolution auto-updates to match the incoming frame size.
 
 If you see errors, check:
 
