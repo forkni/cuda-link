@@ -17,7 +17,6 @@ from fakes import make_connected_importer, make_fake_ipc_connection
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link._importer_port import ImportOutcome, ImportPolicy, ImportSpec
 from cuda_link.importer import Format, Importer
-from cuda_link.shm_protocol import VERSION_OFFSET
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
@@ -146,27 +145,21 @@ def test_close_clears_initialized_flag() -> None:
     assert not imp._initialized
 
 
-def test_release_connection_state_shared_teardown_path() -> None:
-    """close() and _partial_cleanup_for_reconnect() share _release_connection_state (C2-slice).
+@pytest.mark.parametrize("end", ["close", "shutdown"])
+def test_the_end_of_a_connection_drops_the_buffers(end: str) -> None:
+    imp = _make_connected_importer()
+    assert imp._conn is not None
+    assert imp._numpy is not None
 
-    Both callers must null _numpy/_conn and clear _initialized.
-    """
-    # close() path: _conn/_numpy nulled, _initialized cleared.
-    imp_close = _make_connected_importer()
-    assert imp_close._conn is not None
-    assert imp_close._numpy is not None
-    assert imp_close._initialized
-    imp_close.close()
-    assert imp_close._conn is None
-    assert imp_close._numpy is None
-    assert not imp_close._initialized
+    if end == "close":
+        imp.close()
+    else:  # reconnect is on: the Importer stays alive for the next sender
+        imp._conn.shm_handle.buf[imp._conn.shutdown_offset] = 1
+        assert imp.get_frame_numpy().outcome is ImportOutcome.SHUTDOWN
 
-    # _partial_cleanup_for_reconnect() path: same nulls.
-    imp_reconnect = _make_connected_importer()
-    imp_reconnect._partial_cleanup_for_reconnect()
-    assert imp_reconnect._conn is None
-    assert imp_reconnect._numpy is None
-    assert not imp_reconnect._initialized
+    assert imp._conn is None
+    assert imp._numpy is None
+    assert not imp._initialized
 
 
 # ---------------------------------------------------------------------------
@@ -487,59 +480,6 @@ def test_get_frame_cupy_logs_stats_when_debug_enabled(monkeypatch: pytest.Monkey
     assert stats_calls[0][0] == "cupy"
 
 
-def test_reinitialize_no_numpy_teardown_on_sentinel_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_reinitialize must NOT tear down NumpyBuffers when shape+dtype match but kind/bits/flags differ.
-
-    Scenario: _format is override-derived (kind=bits=flags=0 sentinels) but the SHM-derived
-    new_fmt has the same shape+dtype with real non-zero kind/bits/flags.
-    The old full-__eq__ comparison would return False (false positive).
-    The fixed shape+dtype_str comparison must return True (no change detected).
-    """
-    import struct as _struct
-    from unittest.mock import MagicMock
-
-    from cuda_link.shm_protocol import DtypeCodec, Metadata, SHMLayout
-
-    shape = (4, 4, 4)
-    dtype = "float32"
-
-    # Build an importer whose self._format is override-derived (sentinel zeros),
-    # injecting a mock NumpyBuffers at factory time to detect if close() is called.
-    mock_numpy = MagicMock()
-    mock_numpy.needs_rebuild.return_value = False
-    imp = _make_connected_importer(shape=shape, dtype=dtype, num_slots=1, write_idx=1, numpy=mock_numpy)
-    assert imp._format.kind == 0, "from_overrides must produce kind=0 sentinel"
-    assert imp._format.bits == 0, "from_overrides must produce bits=0 sentinel"
-    assert imp._format.flags == 0, "from_overrides must produce flags=0 sentinel"
-
-    # Write SHM metadata with the SAME shape+dtype but real non-zero kind/bits/flags
-    shm_buf = imp._conn.shm_handle.buf
-    layout = SHMLayout(1)
-    kind, bits, flags = DtypeCodec.encode(dtype)  # real: (2, 32, 0) for float32
-    h, w, c = shape
-    Metadata(
-        width=w,
-        height=h,
-        num_comps=c,
-        format_kind=kind,
-        bits_per_comp=bits,
-        flags=flags,
-        data_size=w * h * c * DtypeCodec.itemsize(dtype),
-    ).pack_into(shm_buf, layout)
-    shm_buf[layout.mem_handle_offset(0)] = 0x01  # a written memory handle
-
-    # Bump SHM version so _try_acquire returns VERSION_CHANGED and _reinitialize is needed
-    cur_ver = _struct.unpack_from("<Q", shm_buf, VERSION_OFFSET)[0]
-    _struct.pack_into("<Q", shm_buf, VERSION_OFFSET, cur_ver + 1)
-
-    # Call _reinitialize directly
-    imp._reinitialize()
-
-    # Trailing message dropped: `assert_not_called(), "msg"` builds a dead tuple, never
-    # surfaces "msg" — the check itself (assert_not_called) still enforces correctly.
-    mock_numpy.close.assert_not_called()
-
-
 # ---------------------------------------------------------------------------
 # C2-bug — importer NVML seam: attach_nvml_observer + get_stats()["nvml"]
 # ---------------------------------------------------------------------------
@@ -636,48 +576,6 @@ def test_legacy_shim_attach_nvml_observer_populates_stats() -> None:
     stats = fake_importer.get_stats()
     assert "nvml" in stats, "shim.attach_nvml_observer must wire through to Importer"
     assert stats["nvml"] == expected
-
-
-def test_reinitialize_numpy_teardown_on_genuine_shape_change(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_reinitialize tears down NumpyBuffers when the shape genuinely changes."""
-    import struct as _struct
-    from unittest.mock import MagicMock
-
-    from cuda_link.shm_protocol import DtypeCodec, Metadata, SHMLayout
-
-    old_shape = (4, 4, 4)
-    new_shape = (8, 8, 4)
-    dtype = "float32"
-
-    mock_numpy = MagicMock()
-    mock_numpy.needs_rebuild.return_value = False
-    imp = _make_connected_importer(shape=old_shape, dtype=dtype, num_slots=1, write_idx=1, numpy=mock_numpy)
-    # Auto-detecting consumer: with a fixed spec, _reinitialize refuses the SHM shape below.
-    import dataclasses
-
-    imp._spec = dataclasses.replace(imp._spec, shape=None, dtype=None)
-
-    # Write SHM metadata with a DIFFERENT shape (8×8 instead of 4×4)
-    shm_buf = imp._conn.shm_handle.buf
-    layout = SHMLayout(1)
-    kind, bits, flags = DtypeCodec.encode(dtype)
-    h, w, c = new_shape
-    Metadata(
-        width=w,
-        height=h,
-        num_comps=c,
-        format_kind=kind,
-        bits_per_comp=bits,
-        flags=flags,
-        data_size=w * h * c * DtypeCodec.itemsize(dtype),
-    ).pack_into(shm_buf, layout)
-
-    cur_ver = _struct.unpack_from("<Q", shm_buf, VERSION_OFFSET)[0]
-    _struct.pack_into("<Q", shm_buf, VERSION_OFFSET, cur_ver + 1)
-
-    imp._reinitialize()
-
-    mock_numpy.close.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------

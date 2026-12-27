@@ -1,6 +1,6 @@
 """Coverage tests for the reconnect/retry state machine, slot acquisition edge
-cases, the doorbell wait primitive, get_frame*() dispatch, format-change
-propagation, and the _reinitialize() failure path.
+cases, the doorbell wait primitive, get_frame*() dispatch, and the buffers
+after a sender restart.
 
 All GPU-free: uses fakes.make_connected_importer() (FakeCUDAAdapter-backed)
 plus direct private-attribute injection, matching the pattern established in
@@ -23,6 +23,7 @@ import cuda_link.importer as _imp_mod
 from cuda_link._cuda_adapters import FakeCUDAAdapter
 from cuda_link._importer_port import ImportOutcome, ImportPolicy, ImportSpec
 from cuda_link.importer import CupyBuffers, Format, Importer, TorchBuffers
+from cuda_link.shm_protocol import DtypeCodec, Metadata, bump_version
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -53,13 +54,13 @@ def _make_importer_with_policy(*, reconnect_enabled: bool, **conn_kwargs) -> Imp
 # ---------------------------------------------------------------------------
 
 
-def test_partial_cleanup_builds_retry_state_when_none() -> None:
-    """_retry is None (reconnect_enabled=False at construction) -- the guard in
-    _partial_cleanup_for_reconnect() must build a fresh _RetryState on demand."""
+def test_a_restart_that_fails_turns_the_reconnect_on() -> None:
+    """With reconnect_enabled=False too: the segment is live, so its sender can still finish the start."""
     imp = _make_importer_with_policy(reconnect_enabled=False)
     assert imp._retry is None
+    bump_version(imp._conn.shm_handle.buf)  # a restart, but this segment has no metadata
 
-    imp._partial_cleanup_for_reconnect()
+    assert imp.get_frame_numpy().outcome is ImportOutcome.RECONNECTING
 
     assert imp._retry is not None
     assert imp._initialized is False
@@ -85,33 +86,28 @@ def test_request_immediate_reconnect_delegates_when_retry_present() -> None:
 
 
 # ---------------------------------------------------------------------------
-# _try_acquire()
+# What get_frame*() reads from the segment
 # ---------------------------------------------------------------------------
 
 
-def test_try_acquire_swallows_shm_buffer_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    import cuda_link.importer as _imp_mod
-
+def test_a_segment_that_cannot_be_read_gives_no_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     imp = make_connected_importer()
     monkeypatch.setattr(_imp_mod, "acquire_slot", MagicMock(side_effect=OSError("buffer gone")))
 
-    result, outcome = imp._try_acquire()
-
-    assert result is None
-    assert outcome is ImportOutcome.NO_FRAME
+    assert imp.get_frame_numpy().outcome is ImportOutcome.NO_FRAME
+    assert imp._initialized is True
 
 
-def test_try_acquire_closes_importer_on_shutdown_when_reconnect_disabled() -> None:
+def test_a_shutdown_closes_the_importer_when_reconnect_is_disabled() -> None:
     imp = _make_importer_with_policy(reconnect_enabled=False, write_idx=1)
     conn = imp._conn
     conn.shm_handle.buf[conn.shutdown_offset] = 1
 
-    result, outcome = imp._try_acquire()
+    assert imp.get_frame_numpy().outcome is ImportOutcome.SHUTDOWN
 
-    assert result is None
-    assert outcome is ImportOutcome.SHUTDOWN
-    assert imp._conn is None  # close() -> _release_connection_state() cleared it
+    assert imp._conn is None
     assert imp._initialized is False
+    assert imp._retry is None  # it does not look for the next sender
 
 
 # ---------------------------------------------------------------------------
@@ -229,81 +225,63 @@ def test_get_frame_cupy_builds_backend_lazily_then_reuses_and_updates_stream() -
 
 
 # ---------------------------------------------------------------------------
-# _apply_format_change()
+# The buffers after a sender restart
 # ---------------------------------------------------------------------------
 
 
-def test_apply_format_change_skips_numpy_close_when_numpy_already_none() -> None:
-    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8", with_numpy=False)
-    assert imp._numpy is None
-    new_fmt = Format.from_overrides((8, 8, 4), "uint8")
-
-    imp._apply_format_change(new_fmt)
-
-    assert imp._format is new_fmt
-    assert imp._numpy is None
-
-
-def test_apply_format_change_rebuilds_torch_buffers_when_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8", dev_ptr_style="c_void_p")
-    mock_tensor = MagicMock()
-    monkeypatch.setattr(torch, "as_tensor", lambda wrapper, device: mock_tensor)
-    imp._torch = TorchBuffers.build(imp._conn, imp._format)
-    old_torch = imp._torch
-    new_fmt = Format.from_overrides((4, 4, 4), "int16")  # dtype differs -> layout_differs_from() True
-
-    imp._apply_format_change(new_fmt)
-
-    assert imp._format is new_fmt
-    assert imp._torch is not None
-    # TorchBuffers.build() always returns a fresh dataclass instance -- pin
-    # identity against the pre-call object, not just non-None, so a bug that
-    # skips the rebuild (leaving the stale pre-existing buffers in place)
-    # is actually caught rather than passing vacuously.
-    assert imp._torch is not old_torch
+def _restart_sender(imp: Importer, shape: tuple, dtype: str) -> None:
+    """The sender of this Importer starts again with this format, and the Importer follows it."""
+    imp._spec = dataclasses.replace(imp._spec, shape=None, dtype=None)  # follow the sender
+    buf = imp._conn.shm_handle.buf
+    layout = imp._conn.layout
+    height, width, num_comps = shape
+    kind, bits, flags = DtypeCodec.encode(dtype)
+    size = height * width * num_comps * DtypeCodec.itemsize(dtype)
+    Metadata(width, height, num_comps, kind, bits, flags, size).pack_into(buf, layout)
+    for slot in range(layout.num_slots):
+        buf[layout.mem_handle_offset(slot)] = 0x01  # a written memory handle
+    bump_version(buf)
+    assert imp.get_frame_numpy().outcome is ImportOutcome.RECONNECTING
+    assert imp.is_ready()
+    assert (imp._format.shape, imp._format.dtype_str) == (shape, dtype)
 
 
-def test_apply_format_change_rebuilds_cupy_buffers_when_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CuPy views wrap the connection's dev_ptrs and geometry just like the torch
-    views -- after a format change (or a _reinitialize handle reopen) they must be
-    rebuilt, not left pointing at unmapped memory."""
-    old_cupy = MagicMock(name="old_cupy")
-    new_cupy = MagicMock(name="new_cupy")
-    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8", cupy=old_cupy)
-    build = MagicMock(return_value=new_cupy)
+def _pin_cupy(monkeypatch: pytest.MonkeyPatch, build: object) -> None:
     monkeypatch.setattr(CupyBuffers, "build", build)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
     monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
-    new_fmt = Format.from_overrides((4, 4, 4), "int16")
 
-    imp._apply_format_change(new_fmt)
 
-    build.assert_called_once_with(imp._conn, new_fmt)
+def test_a_restart_rebuilds_the_torch_views(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The views wrap the pointers of the old ring, which is closed."""
+    monkeypatch.setattr(_imp_mod, "_TORCH_CUDA", (torch, True))  # pin the device probe
+    monkeypatch.setattr(torch, "as_tensor", lambda wrapper, device: MagicMock())  # noqa: ARG005
+    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8", dev_ptr_style="c_void_p")
+    old_torch = imp._torch = TorchBuffers.build(imp._conn, imp._format)
+
+    _restart_sender(imp, (4, 4, 4), "int16")
+
+    assert imp._torch is not None
+    assert imp._torch is not old_torch
+
+
+def test_a_restart_rebuilds_the_cupy_views(monkeypatch: pytest.MonkeyPatch) -> None:
+    new_cupy = MagicMock(name="new_cupy")
+    build = MagicMock(return_value=new_cupy)
+    _pin_cupy(monkeypatch, build)
+    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8", cupy=MagicMock(name="old_cupy"))
+
+    _restart_sender(imp, (4, 4, 4), "int16")
+
+    build.assert_called_once_with(imp._conn, imp._format)
     assert imp._cupy is new_cupy
 
 
-def test_apply_format_change_drops_cupy_buffers_for_unsupported_dtype(
+def test_a_restart_with_bfloat16_drops_the_cupy_views_until_the_next_dtype(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """bfloat16 has no CuPy dtype: CupyBuffers.build raises ValueError, so the stale
-    views are dropped (None) and the change is logged instead of propagating."""
-    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8", cupy=MagicMock(name="old_cupy"))
-    monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
-    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
-    new_fmt = Format.from_overrides((4, 4, 4), "bfloat16")
-
-    with caplog.at_level(logging.WARNING, logger="cuda_link.importer"):
-        imp._apply_format_change(new_fmt)
-
-    assert imp._format is new_fmt
-    assert imp._cupy is None
-    assert any("CuPy views dropped" in r.getMessage() for r in caplog.records)
-
-
-def test_apply_format_change_restores_cupy_after_unsupported_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
-    """float32 -> bfloat16 drops the views; bfloat16 -> float32 must rebuild them,
-    not leave get_frame_cupy() without views for the rest of the session."""
-    imp = make_connected_importer(shape=(4, 4, 4), dtype="float32", cupy=MagicMock(name="old_cupy"))
+    """bfloat16 has no CuPy dtype: CupyBuffers.build raises ValueError. The views are dropped with
+    a warning, and the next supported dtype gets new ones."""
     new_cupy = MagicMock(name="new_cupy")
 
     def build(conn, fmt):  # noqa: ANN001, ARG001
@@ -311,43 +289,41 @@ def test_apply_format_change_restores_cupy_after_unsupported_dtype(monkeypatch: 
             raise ValueError("bfloat16 is not supported by the CuPy consumer")
         return new_cupy
 
-    monkeypatch.setattr(CupyBuffers, "build", build)
-    monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)
-    monkeypatch.setattr(_imp_mod, "_CUPY_CUDA", (_imp_mod.cp, True))  # pin the device probe
+    _pin_cupy(monkeypatch, build)
+    imp = make_connected_importer(shape=(4, 4, 4), dtype="float32", cupy=MagicMock(name="old_cupy"))
 
-    imp._apply_format_change(Format.from_overrides((4, 4, 4), "bfloat16"))
+    with caplog.at_level(logging.WARNING, logger="cuda_link.importer"):
+        _restart_sender(imp, (4, 4, 4), "bfloat16")
     assert imp._cupy is None
-    imp._apply_format_change(Format.from_overrides((4, 4, 4), "float32"))
+    assert any("CuPy views dropped" in r.getMessage() for r in caplog.records)
+
+    _restart_sender(imp, (4, 4, 4), "float32")
     assert imp._cupy is new_cupy
 
 
-def test_apply_format_change_leaves_cupy_none_when_cupy_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8")
-    assert imp._cupy is None
+def test_a_restart_builds_no_cupy_views_without_cupy(monkeypatch: pytest.MonkeyPatch) -> None:
     build = MagicMock()
-    monkeypatch.setattr(CupyBuffers, "build", build)
+    _pin_cupy(monkeypatch, build)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", False)
+    imp = make_connected_importer(shape=(4, 4, 4), dtype="uint8")
 
-    imp._apply_format_change(Format.from_overrides((8, 8, 4), "uint8"))
+    _restart_sender(imp, (8, 8, 4), "uint8")
 
     build.assert_not_called()
     assert imp._cupy is None
 
 
-# ---------------------------------------------------------------------------
-# _reinitialize()
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(("shape", "closes"), [((4, 4, 4), 0), ((8, 8, 4), 1)], ids=["same-layout", "another-shape"])
+def test_a_restart_closes_the_numpy_buffer_only_for_another_layout(shape: tuple, closes: int) -> None:
+    """The format of this Importer names no kind and no bits (from_overrides). That is no change of layout."""
+    numpy_buffers = MagicMock()
+    numpy_buffers.needs_rebuild.return_value = False
+    imp = make_connected_importer(shape=(4, 4, 4), dtype="float32", numpy=numpy_buffers)
+    assert (imp._format.kind, imp._format.bits) == (0, 0)
 
+    _restart_sender(imp, shape, "float32")
 
-def test_reinitialize_falls_back_to_partial_cleanup_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    imp = make_connected_importer()
-    monkeypatch.setattr(imp, "_open_ipc_slots", MagicMock(side_effect=RuntimeError("boom")))
-    spy = MagicMock()
-    monkeypatch.setattr(imp, "_partial_cleanup_for_reconnect", spy)
-
-    imp._reinitialize()  # must not raise
-
-    spy.assert_called_once_with()
+    assert numpy_buffers.close.call_count == closes
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +354,7 @@ def test_retry_driver_logs_missing_shm_below_error(caplog: pytest.LogCaptureFixt
 
     with caplog.at_level(logging.DEBUG, logger="cuda_link.importer"):
         for _ in range(40):  # backoff 1,2,4,8,16 frames -> 5 attempts within 31 frames
-            imp._drive_retry()
+            imp.get_frame_numpy()
 
     assert imp._retry.connect_attempts == 5
     records = [r for r in caplog.records if r.name == "cuda_link.importer"]
