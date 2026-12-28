@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that still runs. While a receiver held the segment of such a sender, an Out TOP could not take the name,
   and the Sender menu of the In TOP still listed it. The new check also counts a process as running until
   its exit is complete: a sender that was ended but hangs in its exit keeps its name.
+- **The `.tox` Sender recovers from a CUDA error in the last step of a stream start.** At the first start,
+  such an error left the stream open, and the Sender then refused its own name until Active was set to Off
+  and On. After a size or format change, the error went to the Execute DAT with no status on the component,
+  and a receiver could miss the next size change. Now the Sender closes the new stream, shows the error and
+  tries again.
 
 ## [2.6.0] - 2026-12-27
 
