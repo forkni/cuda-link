@@ -225,8 +225,8 @@ An Out TOP does not start on an `Ipcmemname` that a live sender holds: another O
 `.tox` Sender or a Python `Exporter`, in this TouchDesigner or in another process. The usual
 case is a copied Out TOP, which keeps the name of the original. The refused TOP shows an error
 that names the segment and the other process, allocates no GPU memory and does not write to the
-segment, so the running stream does not change. A sender that closed or crashed leaves its name
-free.
+segment, so the running stream does not change. A sender that closed, or whose process ended,
+leaves its name free.
 
 A refused TOP asks for the name on each cook. It starts by itself when the name was free for
 1 second without a break. During that second it shows a warning. The delay keeps the name for a
@@ -248,6 +248,9 @@ Not covered:
   list of running senders (see the next section).
 - A Python `Exporter` that this TouchDesigner process dropped without `close()` blocks the name
   for the Out TOP while a receiver keeps the segment open.
+- A sender that was ended but hangs in its exit, for example in a driver call, still counts as
+  running. While a receiver keeps its segment open, it blocks the name until Windows ends the
+  process. Use a different `Ipcmemname`. The Python side has the same rule.
 - The check trusts the process id in the segment. A crashed sender whose id the system gave to a
   new process blocks the name until that process exits.
 
@@ -587,6 +590,9 @@ frames, and `topcore_tests` tests it. Python has the same rules in
 | `source_timestamp_us` | no | yes: shown frame |
 | `version` | yes: loaded DLL, package version at configure time | yes: loaded DLL, package version at configure time |
 | `build` | yes: loaded DLL, git sha at configure time | yes: loaded DLL, git sha at configure time |
+
+From the next cook after a fatal CUDA error, `status` of both TOPs is `Stopped: fatal CUDA error`,
+until the node is created again.
 
 ### Frame counters in a CHOP channel
 

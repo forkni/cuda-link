@@ -14,7 +14,8 @@ namespace cudalink::core {
 // How long a ring stays allocated after its sender stopped using it. A receiver closes its
 // imported IPC handles when it sees the shutdown flag or the new version, at its next poll
 // (~16 ms at 60 FPS). A use of a handle after the exporter freed the memory or destroyed the
-// event is undefined behavior (CUDA IPC docs). exporter.py::_do_cleanup has the same margin.
+// event is undefined behavior (CUDA IPC docs). exporter.py has the same margin
+// (_IPC_CLOSE_GRACE_S); tests/core/test_exporter_retired_ring.py compares the values.
 constexpr int64_t kIpcCloseGracePeriodMs = 100;
 
 // Rings that wait for the end of their grace period, so that the caller does not have to.
