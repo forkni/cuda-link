@@ -57,6 +57,8 @@ public:
                           void* reserved1) override;
 
 private:
+    struct InfoTables; // the Info CHOP channels and the Info DAT rows
+
     // Parameter-change detection -- the Custom TOP API has no push notification for
     // parameter edits, so this diffs the values we care about against last cook's cache.
     void checkParameterChanges(const TD::OP_Inputs* inputs);

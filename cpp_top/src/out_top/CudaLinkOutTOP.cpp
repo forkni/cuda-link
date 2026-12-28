@@ -13,6 +13,7 @@
 #include "../common/cuda_check.h"
 #include "../common/common_page_td.h"
 #include "../common/info_page.h"
+#include "../common/info_table.h"
 #include "../common/resize_convert.h"
 #include "../core/doorbell_name.h"
 #include "../core/pixel_codec.h"
@@ -26,6 +27,7 @@
 
 using cudalink::common::asHandle;
 using cudalink::common::now_seconds;
+using cudalink::common::show_number;
 using cudalink::common::widen;
 using cudalink::core::Admission;
 using cudalink::core::Metadata;
@@ -44,18 +46,6 @@ using cudalink::out_top::WireFormat;
 using cudalink::out_top::mapFromPixelFormat;
 
 namespace {
-// Names the Info CHOP channel count returned by getNumInfoCHOPChans() -- must stay in
-// sync with the number of `case` labels in getInfoCHOPChan()'s switch below (frames, cook_us,
-// copy_us, begin_us, end_us, write_idx, num_slots, gpu_ipc_us, gpu_pass_us, producer_frame,
-// stream_id, converted).
-constexpr int32_t kNumInfoCHOPChans = 12;
-
-// Names the Info DAT row count returned by getInfoDATSize() -- must stay in sync with
-// the number of index branches in getInfoDATEntries() below (ipc_version, status, last_error,
-// last_error_frame, init_note, producer_frame), then the shared version and build rows.
-constexpr int32_t kNumOwnInfoDATRows = 6;
-constexpr int32_t kNumInfoDATRows = kNumOwnInfoDATRows + cudalink::common::kNumBuildInfoDATRows;
-
 int64_t steadyNowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -213,7 +203,7 @@ CudaLinkOutTOP::CudaLinkOutTOP(const TD::OP_NodeInfo*, TD::TOP_Context* context)
 
 CudaLinkOutTOP::~CudaLinkOutTOP() {
     // A destructor is implicitly noexcept -- anything escaping here (e.g. a std::string
-    // std::bad_alloc from teardown()'s debugLog()/myNode.error plumbing) would call
+    // std::bad_alloc from the log and error texts of teardown()) would call
     // std::terminate() and crash the whole TD host process, not just this plugin. Same ABI
     // fence discipline as the other catch (...) sites in this file.
     try {
@@ -1004,82 +994,59 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
 // Info CHOP / DAT / status
 // ---------------------------------------------------------------------------
 
+struct CudaLinkOutTOP::InfoTables {
+    using Top = CudaLinkOutTOP;
+
+    static constexpr cudalink::common::InfoChannel<Top> kChannels[] = {
+        {"frames", [](const Top& top) { return info_chop_counter(top.myNode.frames); }},
+        {"cook_us", [](const Top& top) { return top.myNode.cook_us; }},
+        {"copy_us", [](const Top& top) { return top.myNode.copy_us; }},
+        {"begin_us", [](const Top& top) { return top.myNode.begin_us; }},
+        {"end_us", [](const Top& top) { return top.myNode.end_us; }},
+        {"write_idx", [](const Top& top) { return info_chop_counter(top.myWriteIdx); }},
+        {"num_slots", [](const Top& top) { return static_cast<float>(top.myLayout.num_slots()); }},
+        // GPU time of the copy to the slot, with its ready event. This and gpu_pass_us are 0 until
+        // Debug is on, and come one lap of the timer ring late.
+        {"gpu_ipc_us", [](const Top& top) { return top.myGpuIpcUs; }},
+        // GPU time of the copy to this TOP's own output.
+        {"gpu_pass_us", [](const Top& top) { return top.myGpuPassUs; }},
+        // Of the last frame sent, mod 2^24.
+        {"producer_frame", [](const Top& top) { return info_chop_counter(top.myProducerFrame); }},
+        {"stream_id", [](const Top& top) { return static_cast<float>(top.myStreamId); }},
+        // 1 while the Common page resizes or converts the input; gpu_ipc_us then has the kernel in it.
+        {"converted", [](const Top& top) { return top.myConverted ? 1.0F : 0.0F; }},
+    };
+
+    static constexpr cudalink::common::InfoRow<Top> kRows[] = {
+        {"ipc_version", [](const Top& top, TD::OP_String* text) { show_number(text, top.myVersion); }},
+        {"status", [](const Top& top, TD::OP_String* text) { text->setString(top.myNode.status.c_str()); }},
+        // An error badge lasts one cook, too short to read. These two rows stay.
+        {"last_error",
+         [](const Top& top, TD::OP_String* text) { text->setString(top.myNode.last_error().c_str()); }},
+        {"last_error_frame",
+         [](const Top& top, TD::OP_String* text) { show_number(text, top.myNode.last_error_frame()); }},
+        // What the constructor found out about the device; empty when there is nothing to say.
+        {"init_note",
+         [](const Top& top, TD::OP_String* text) { text->setString(top.myNode.init_note().c_str()); }},
+        {"producer_frame",
+         [](const Top& top, TD::OP_String* text) { show_number(text, top.myProducerFrame); }},
+    };
+};
+
 int32_t CudaLinkOutTOP::getNumInfoCHOPChans(void*) {
-    // frames, cook_us, copy_us, begin_us, end_us, write_idx, num_slots, gpu_ipc_us,
-    // gpu_pass_us, producer_frame, stream_id, converted
-    return kNumInfoCHOPChans;
+    return cudalink::common::num_info_channels(InfoTables::kChannels);
 }
 
 void CudaLinkOutTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, void*) {
     // setString() may allocate; a std::bad_alloc must not cross the ABI.
     try {
-        switch (index) {
-            case 0:
-                chan->name->setString("frames");
-                chan->value = info_chop_counter(myNode.frames);
-                break;
-            case 1:
-                chan->name->setString("cook_us");
-                chan->value = myNode.cook_us;
-                break;
-            case 2:
-                chan->name->setString("copy_us");
-                chan->value = myNode.copy_us;
-                break;
-            case 3:
-                // beginCUDAOperations() cost (CudaOpScope construction).
-                chan->name->setString("begin_us");
-                chan->value = myNode.begin_us;
-                break;
-            case 4:
-                // endCUDAOperations() cost (~CudaOpScope() destructor).
-                chan->name->setString("end_us");
-                chan->value = myNode.end_us;
-                break;
-            case 5:
-                chan->name->setString("write_idx");
-                chan->value = info_chop_counter(myWriteIdx);
-                break;
-            case 6:
-                chan->name->setString("num_slots");
-                chan->value = static_cast<float>(myLayout.num_slots());
-                break;
-            case 7:
-                // GPU-side (cudaEventElapsedTime) duration of the IPC-slot copy + interprocess
-                // event-record, read one ring-lap late; 0.0 until Debug is turned on.
-                chan->name->setString("gpu_ipc_us");
-                chan->value = myGpuIpcUs;
-                break;
-            case 8:
-                // GPU-side duration of the pass-through display copy; 0.0 until Debug is on.
-                chan->name->setString("gpu_pass_us");
-                chan->value = myGpuPassUs;
-                break;
-            case 9:
-                // Last published producer_frame mod 2^24 (exact in float32; see kInfoChopFrameMod).
-                chan->name->setString("producer_frame");
-                chan->value = info_chop_counter(myProducerFrame);
-                break;
-            case 10:
-                chan->name->setString("stream_id");
-                chan->value = static_cast<float>(myStreamId);
-                break;
-            case 11:
-                // 1 while the Common page resizes or converts the input before send
-                // (off the fast path); gpu_ipc_us then includes the kernel.
-                chan->name->setString("converted");
-                chan->value = myConverted ? 1.0f : 0.0f;
-                break;
-            default:
-                break;
-        }
+        cudalink::common::show_info_channel(InfoTables::kChannels, *this, index, chan);
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
     }
 }
 
 bool CudaLinkOutTOP::getInfoDATSize(TD::OP_InfoDATSize* infoSize, void*) {
-    infoSize->rows = kNumInfoDATRows; // ipc_version, status, last_error, last_error_frame, init_note,
-                                      // producer_frame, version, build
+    infoSize->rows = cudalink::common::num_info_rows(InfoTables::kRows);
     infoSize->cols = 2;
     infoSize->byColumn = false;
     return true;
@@ -1088,39 +1055,13 @@ bool CudaLinkOutTOP::getInfoDATSize(TD::OP_InfoDATSize* infoSize, void*) {
 void CudaLinkOutTOP::getInfoDATEntries(int32_t index, int32_t, TD::OP_InfoDATEntries* entries, void*) {
     // std::to_string()/setString() may allocate; a std::bad_alloc must not cross the ABI.
     try {
-        if (index == 0) {
-            entries->values[0]->setString("ipc_version");
-            entries->values[1]->setString(std::to_string(myVersion).c_str());
-        } else if (index == 1) {
-            entries->values[0]->setString("status");
-            entries->values[1]->setString(myNode.status.c_str());
-        } else if (index == 2) {
-            // Sticky (never auto-cleared, only overwritten) -- see getErrorString().
-            // Survives across cooks, unlike the transient error badge (live-test finding).
-            entries->values[0]->setString("last_error");
-            entries->values[1]->setString(myNode.last_error().c_str());
-        } else if (index == 3) {
-            entries->values[0]->setString("last_error_frame");
-            entries->values[1]->setString(std::to_string(myNode.last_error_frame()).c_str());
-        } else if (index == 4) {
-            // Ctor-time device-session diagnostic (see the emission comment in execute()) --
-            // surfaced here too so it's reachable without turning Debug on. Empty when the
-            // IPC capability probe succeeded with nothing to report.
-            entries->values[0]->setString("init_note");
-            entries->values[1]->setString(myNode.init_note().c_str());
-        } else if (index == 5) {
-            // Full 64-bit producer_frame (the Info CHOP channel shows it mod 2^24).
-            entries->values[0]->setString("producer_frame");
-            entries->values[1]->setString(std::to_string(myProducerFrame).c_str());
-        } else if (index >= kNumOwnInfoDATRows) {
-            cudalink::common::fillBuildInfoDATRow(index - kNumOwnInfoDATRows, entries);
-        }
+        cudalink::common::show_info_row(InfoTables::kRows, *this, index, entries);
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
     }
 }
 
 void CudaLinkOutTOP::getErrorString(TD::OP_String* error, void*) {
-    // the text calls may allocate; a std::bad_alloc must not cross the ABI.
+    // setString() may allocate; a std::bad_alloc must not cross the ABI.
     try {
         myNode.show_error(error);
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
@@ -1128,7 +1069,7 @@ void CudaLinkOutTOP::getErrorString(TD::OP_String* error, void*) {
 }
 
 void CudaLinkOutTOP::getWarningString(TD::OP_String* warning, void*) {
-    // the text calls may allocate; a std::bad_alloc must not cross the ABI.
+    // setString() may allocate; a std::bad_alloc must not cross the ABI.
     try {
         myNode.show_warning(warning);
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
@@ -1136,7 +1077,7 @@ void CudaLinkOutTOP::getWarningString(TD::OP_String* warning, void*) {
 }
 
 void CudaLinkOutTOP::getInfoPopupString(TD::OP_String* info, void*) {
-    // the text calls may allocate; a std::bad_alloc must not cross the ABI.
+    // setString() may allocate; a std::bad_alloc must not cross the ABI.
     try {
         myNode.show_status(info);
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above

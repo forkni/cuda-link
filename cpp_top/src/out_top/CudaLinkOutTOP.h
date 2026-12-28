@@ -54,6 +54,8 @@ public:
     void pulsePressed(const char* name, void* reserved1) override;
 
 private:
+    struct InfoTables; // the Info CHOP channels and the Info DAT rows
+
     // Diffs Active/Ipcmemname/Numslots against their cached values at the top of every
     // execute() -- no push-based parameter-change notification exists in the Custom TOP
     // API, so this is the only way to detect an edit (same approach as
@@ -144,7 +146,7 @@ private:
     cudalink::common::ScratchBuffer myConvertScratch;
     bool myConverted = false;
 
-    // Debug-gated GPU-side timing (see gpu_timer.h): the CPU-side channels above only time
+    // Debug-gated GPU-side timing (see gpu_timer.h): the CPU times in myNode only cover
     // async enqueues, so the actual GPU copy cost (4x bigger on float32) is invisible to them.
     // myIpcTimer brackets the IPC-slot copy + interprocess event-record; myPassTimer brackets
     // the optional
