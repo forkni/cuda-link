@@ -227,12 +227,7 @@ class TDSenderEngine:
             settle_frames=config.barrier_settle_frames,
         )
 
-        # Engine-held monotonic version counter — used to seed set_version() after
-        # close()+open() so the receiver always sees a strictly-greater version and
-        # triggers _refresh_on_version_change. Without this, Exporter.close() unlinks
-        # the SHM, the fresh segment starts at version 1 again, and the receiver's
-        # `version != last_version` check silently passes (1 != 1 → False).
-        self._ipc_version: int = 0
+        self._ipc_version: int = 0  # of the last stream this engine opened (_raise_version)
 
         # TD-specific per-frame state (not in canonical Exporter)
         self._warned_format: bool = False
@@ -584,8 +579,36 @@ class TDSenderEngine:
         self._hold_next_try = 0.0
         self._hold_attempts = 0
 
-    def _arm_same_stream_ordering(self) -> None:
-        """Declare same-stream producer ordering on the current Exporter's IPC stream.
+    def _open_exporter(self, spec: FrameSpec) -> None:
+        """Open an Exporter for *spec* with the current policy: the one open path of the Sender.
+
+        A failure raises, and leaves no Exporter open and self._exporter as it was.
+        """
+        # The kind keeps it apart from a C++ Out TOP of this TouchDesigner on the same name.
+        exporter = Exporter.open(spec, policy=self._policy, cuda=self._cuda, sender_kind=SenderKind.TOX)
+        try:
+            self._raise_version(exporter.shm_handle.buf)
+            self._arm_same_stream_ordering(exporter)
+        except BaseException:
+            with contextlib.suppress(Exception):  # noqa: BLE001  # the first error is the one to report
+                exporter.recover()  # with an error latched, close() would leave the GPU buffers allocated
+                exporter.close(wait=False)  # _check_deferred_cleanup() frees the GPU buffers
+            raise
+        self._exporter = exporter
+        self._current_spec = spec
+
+    def _raise_version(self, buf: memoryview) -> None:
+        """Give the new stream a version that no receiver of an earlier one has seen.
+
+        A receiver opens the GPU handles again when the version is not the one it has. While a
+        receiver holds the segment, Exporter.open() attaches to it and counts on. A new segment
+        starts to count at 1 again, so it gets the next version of this engine.
+        """
+        self._ipc_version = max(read_version(buf), self._ipc_version + 1)
+        set_version(buf, self._ipc_version)
+
+    def _arm_same_stream_ordering(self, exporter: Exporter) -> None:
+        """Declare same-stream producer ordering on the IPC stream of *exporter*.
 
         The TD sender fetches texture memory via ``cudaMemory(stream=ipc_stream.value)``
         (export_frame step 1), so TD enqueues its GL→CUDA interop work on the same stream
@@ -593,11 +616,8 @@ class TDSenderEngine:
         sync event on the IPC stream itself is the canonical declaration of that invariant;
         the per-frame ``stream_wait_event`` on an already-completed event is a cheap
         CUDA no-op in steady state.
-
-        Call once immediately after every ``Exporter.open(...)`` (both the initial open and
-        any format-change reopen) before the first ``export_frame()`` on that instance.
         """
-        self._exporter.record_source_sync(int(self._exporter.ipc_stream.value))
+        exporter.record_source_sync(int(exporter.ipc_stream.value))
 
     @staticmethod
     def _resolve_export_sync(export_sync: bool | None) -> bool:
@@ -713,7 +733,7 @@ class TDSenderEngine:
                     force=True,
                 )
 
-            policy = ExportPolicy(
+            self._policy = ExportPolicy(
                 export_sync=effective_sync,
                 flush_probe=self._config.export_flush_probe,
                 # The .tox Sender keeps the plain stream path: graphs on vs off measured
@@ -729,19 +749,7 @@ class TDSenderEngine:
                 doorbell=self._config.doorbell,
             )
 
-            # The kind keeps it apart from a C++ Out TOP of this TouchDesigner on the same name.
-            self._exporter = Exporter.open(spec, policy=policy, cuda=self._cuda, sender_kind=SenderKind.TOX)
-            self._current_spec = spec
-            self._policy = policy
-
-            self._arm_same_stream_ordering()
-
-            # Seed the monotonic version counter from the freshly-opened SHM segment.
-            # The receiver will cache this value (ipc_version) on first connect; any
-            # subsequent reopen must produce a strictly-greater value so the receiver's
-            # `version != last_version` check fires. See export_frame() for the bump.
-            if self._exporter.shm_handle is not None:
-                self._ipc_version = read_version(self._exporter.shm_handle.buf)
+            self._open_exporter(spec)
 
             # Cache ExportBuffer handle — eliminates per-frame ownerComp.op() lookup.
             self._export_buffer = self._host.find_top(_EXPORT_BUFFER_NAME)
@@ -1085,9 +1093,7 @@ class TDSenderEngine:
                     extra_flags=_extra_flags,
                 )
                 try:
-                    self._exporter = Exporter.open(
-                        new_spec, policy=self._policy, cuda=self._cuda, sender_kind=SenderKind.TOX
-                    )
+                    self._open_exporter(new_spec)
                 except (OSError, RuntimeError, ValueError) as open_err:
                     # The old Exporter is already closed: drop it so the next cook takes
                     # the lazy-init path instead of exporting through a dead handle.
@@ -1099,22 +1105,8 @@ class TDSenderEngine:
                     self._log(f"Exporter reopen after geometry change failed: {open_err}", force=True)
                     self._show_error_status(f"Reopen failed: {open_err}")
                     return False
-                self._current_spec = new_spec
                 self._clear_error_status()
                 self._reset_report_window()  # new Exporter restarts frame_count at 0; stale window → negative FPS
-
-                self._arm_same_stream_ordering()  # re-arm on the new Exporter's IPC stream
-
-                # Force a monotonically-greater version in the SHM segment so the
-                # receiver's `version != last_version` guard always fires.
-                # On Windows the receiver's open handle keeps the old segment alive after
-                # close()+unlink(), so Exporter.open() re-attaches to the same segment
-                # (open-first logic, exporter.py:274-279).  set_version writes into that
-                # shared mapping — the receiver will see VERSION_CHANGED on the next tick.
-                self._ipc_version += 1
-                with contextlib.suppress(Exception):  # noqa: BLE001  # best-effort SHM version write; must not raise inside a cook callback
-                    if self._exporter.shm_handle is not None:
-                        set_version(self._exporter.shm_handle.buf, self._ipc_version)
 
                 # Emit Status immediately on reopen — don't wait for the first PUBLISHED
                 # frame so the format change is visible in the UI right away.

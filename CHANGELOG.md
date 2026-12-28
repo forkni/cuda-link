@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frames still raised "The CUDA context is poisoned", and so did each frame of the fallback of
   `allow_pageable_fallback=True`. Now a failed call releases all that it made, the next call tries again,
   and the fallback works.
+- **The `.tox` Sender recovers from a CUDA error in the last step of a stream start.** At the first start,
+  such an error left the stream open, and the Sender then refused its own name until Active was set to Off
+  and On. After a size or format change, the error went to the Execute DAT with no status on the component,
+  and a receiver could miss the next size change. Now the Sender closes the new stream, shows the error and
+  tries again.
 
 ## [2.6.0] - 2026-12-27
 
