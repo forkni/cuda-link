@@ -865,6 +865,7 @@ void CudaLinkInTOP::reportLatchedError() {
     }
     myError = "fatal CUDA error latched: " + myFatalError +
               " -- recreate this node or restart TouchDesigner to recover";
+    myStatus = "Stopped: fatal CUDA error"; // not the status of the last good cook
 }
 
 // ---------------------------------------------------------------------------

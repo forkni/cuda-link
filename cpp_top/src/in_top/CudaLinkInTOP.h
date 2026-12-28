@@ -105,7 +105,7 @@ private:
     // Reads the last GPU times and says whether this cook records new ones (Debug only).
     bool armGpuTimers();
 
-    // The error text of a cook after myFatal was set.
+    // The error text and the status of a cook after myFatal was set.
     void reportLatchedError();
     void logInitNoteOnce();
 

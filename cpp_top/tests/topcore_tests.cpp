@@ -1395,19 +1395,21 @@ void test_sender_names() {
     CHECK(!process_is_running(0xFFFFFFF0U)); // no process has this id
     CHECK(process_is_running(4));            // System: exists, and may refuse the query
 
-    // A process that exited, while a handle keeps its id in use.
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    wchar_t cmd[] = L"cmd.exe /c exit 0";
-    const BOOL started =
-        CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CHECK(started);
-    if (started) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        CHECK(!process_is_running(pi.dwProcessId));
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    // A process that exited, while a handle keeps its id in use. 259 is STILL_ACTIVE, the
+    // exit code that GetExitCodeProcess() gives for a process that runs.
+    for (std::wstring cmd : {L"cmd.exe /c exit 0", L"cmd.exe /c exit 259"}) {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                            nullptr, nullptr, &si, &pi);
+        CHECK(started);
+        if (started) {
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            CHECK(!process_is_running(pi.dwProcessId));
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
     }
 
     CHECK(!SenderNameClaim::is_held("a"));

@@ -22,9 +22,11 @@
 #include "td_fakes.h"
 
 #undef OpenProcess
+#undef cudaStreamWaitEvent
 
 namespace {
 std::function<void()> g_before_open; // runs once, just before the next OpenProcess call
+bool g_fatal_wait = false;
 } // namespace
 
 HANDLE win_hooks::open_process(DWORD access, BOOL inherit, DWORD pid) {
@@ -32,6 +34,11 @@ HANDLE win_hooks::open_process(DWORD access, BOOL inherit, DWORD pid) {
         act();
     }
     return OpenProcess(access, inherit, pid);
+}
+
+cudaError_t win_hooks::stream_wait_event(cudaStream_t stream, cudaEvent_t event, unsigned int flags) {
+    // The status alone: the CUDA context of this process stays good.
+    return g_fatal_wait ? cudaErrorIllegalAddress : cudaStreamWaitEvent(stream, event, flags);
 }
 
 using cudalink::core::SHMLayout;
@@ -485,6 +492,30 @@ void test_a_shown_frame_moves_the_cursor() {
     CHECK(node.channel("producer_frame") == 200); // this frame is still on the output
 }
 
+void test_a_fatal_error_stops_the_node() {
+    const std::string name = begin("fatal");
+    const Segment segment(name);
+    const Sender sender(std::string(kSend) + " " + name);
+    CHECK(segment.wait_for_start());
+    Node node(name);
+    node.give_array();
+    publish_frame(segment, 1, 100);
+    CHECK(node.cook().empty());
+    CHECK(node.status() == "64x32");
+
+    publish_frame(segment, 2, 101);
+    g_fatal_wait = true;
+    CHECK(contains(node.cook(), "cudaStreamWaitEvent"));
+    g_fatal_wait = false;
+    for (int cook = 0; cook < 2; ++cook) {
+        const std::string error = node.cook();
+        CHECK(contains(error, "fatal CUDA error latched"));
+        CHECK(contains(error, "cudaStreamWaitEvent"));       // the cause
+        CHECK(node.status() == "Stopped: fatal CUDA error"); // not the size of the last frame
+    }
+    CHECK(node.channel("frames") == 1);
+}
+
 // topcore_tests has the frame that comes during the wait: with a thread that publishes, this test
 // would depend on the load of the machine.
 void test_the_frame_wait_uses_the_doorbell() {
@@ -706,6 +737,7 @@ int main(int argc, char** argv) {
     test_a_header_without_a_version();
     test_a_frame_that_cannot_be_shown();
     test_a_shown_frame_moves_the_cursor();
+    test_a_fatal_error_stops_the_node();
     test_the_frame_wait_uses_the_doorbell();
     test_a_float16_source_gets_a_16_bit_texture();
     test_a_sender_that_cannot_be_watched();

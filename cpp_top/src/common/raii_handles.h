@@ -1,7 +1,7 @@
 // Move-only RAII guards for the OS/CUDA resources CudaLinkInTOP/CudaLinkOutTOP own outside the
 // begin/endCUDAOperations() bracket (device buffers, IPC events, the Win32 SHM mapping+view).
 //
-// reallocate() (CudaLinkOutTOP.cpp) and openSHM()/openSlotHandlesIfNeeded() (CudaLinkInTOP.cpp)
+// reallocate() (CudaLinkOutTOP.cpp) and openSHM()/openSlotHandles() (CudaLinkInTOP.cpp)
 // build these resources across several fallible steps; without RAII, every early-return site in
 // those functions has to hand-duplicate the matching cudaFree/cudaEventDestroy/
 // UnmapViewOfFile+CloseHandle cleanup. These guards make that cleanup automatic
