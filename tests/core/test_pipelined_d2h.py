@@ -16,6 +16,7 @@ import numpy as np
 from cuda_link.importer import (
     IPCConnection,
     NumpyBuffers,
+    _HostBuffer,
     _NumpyBackend,
 )
 from cuda_link.shm_protocol import SHMLayout
@@ -38,21 +39,20 @@ def _make_pipelined_nb(shape=(4, 4, 4), dtype=np.uint8) -> tuple[NumpyBuffers, n
     buf_a = np.zeros(shape, dtype=np.dtype(dtype))
     buf_b = np.zeros(shape, dtype=np.dtype(dtype))
     mock_stream = MagicMock()
+    cuda = MagicMock()
     nb = NumpyBuffers(
-        cuda=MagicMock(),
+        cuda=cuda,
         fmt=_make_fmt(shape, dtype),
+        front=_HostBuffer(cuda, buf_a),
         buffer=buf_a,
-        pinned_ptr=None,
-        host_registered_arr=None,
         pinned_memory_available=False,
         primary_stream=mock_stream,
         d2h_streams=[mock_stream],
         num_streams=1,
         chunk_plan=[],
         buffer_ptr=c_void_p(buf_a.ctypes.data),
+        back=_HostBuffer(cuda, buf_b, is_back=True),
         back_buffer=buf_b,
-        back_pinned_ptr=None,
-        back_host_registered_arr=None,
         back_buffer_ptr=c_void_p(buf_b.ctypes.data),
         pipelined=True,
         priming=True,
@@ -247,7 +247,7 @@ def test_close_drains_stream_before_freeing_pinned_buffer() -> None:
     """close() must complete the in-flight pipelined copy BEFORE freeing its
     pinned-host destination — free_host under an active DMA write is UB."""
     nb, _, _ = _make_pipelined_nb()
-    nb.pinned_ptr = MagicMock()  # pretend the front buffer is CUDA-pinned
+    nb.front.pinned_ptr = MagicMock()  # pretend the front buffer is CUDA-pinned
     order: list[str] = []
     nb.cuda.stream_synchronize.side_effect = lambda _s: order.append("sync")
     nb.cuda.free_host.side_effect = lambda _p: order.append("free")

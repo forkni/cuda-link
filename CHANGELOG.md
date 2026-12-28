@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`get_frame_numpy()` recovers when the GPU driver refuses its pinned memory.** Each failed call left its
+  CUDA streams open, and with `d2h_pipelined` also one pinned frame. When memory was free again, the next
+  frames still raised "The CUDA context is poisoned", and so did each frame of the fallback of
+  `allow_pageable_fallback=True`. Now a failed call releases all that it made, the next call tries again,
+  and the fallback works.
+
 ## [2.6.0] - 2026-12-27
 
 ### Changed

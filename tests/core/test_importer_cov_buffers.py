@@ -14,10 +14,11 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from fakes import make_fake_ipc_connection
+from fakes import make_connected_importer, make_fake_ipc_connection
 
 from cuda_link._cuda_adapters import FakeCUDAAdapter
-from cuda_link.importer import CupyBuffers, Format, NumpyBuffers, TorchBuffers
+from cuda_link._importer_port import ImportOutcome
+from cuda_link.importer import CupyBuffers, Format, NumpyBuffers, TorchBuffers, _NumpyBackend
 
 # ---------------------------------------------------------------------------
 # TorchBuffers.build()
@@ -198,7 +199,7 @@ def test_numpy_buffers_build_pinned_alloc_success() -> None:
     nb = NumpyBuffers.build(conn, fmt, num_streams=1)
 
     assert nb.pinned_memory_available is True
-    assert nb.pinned_ptr is not None
+    assert nb.front.pinned_ptr is not None
     assert nb.buffer.shape == fmt.shape
     nb.close()
 
@@ -212,8 +213,8 @@ def test_numpy_buffers_build_falls_back_to_host_register_when_malloc_host_fails(
 
     nb = NumpyBuffers.build(conn, fmt, num_streams=1, allow_pageable=True)
 
-    assert nb.pinned_ptr is None
-    assert nb.host_registered_arr is not None
+    assert nb.front.pinned_ptr is None
+    assert nb.front.registered is True
     assert nb.pinned_memory_available is True
     nb.close()
 
@@ -228,8 +229,8 @@ def test_numpy_buffers_build_falls_back_to_pageable_when_both_fail() -> None:
 
     nb = NumpyBuffers.build(conn, fmt, num_streams=1, allow_pageable=True)
 
-    assert nb.pinned_ptr is None
-    assert nb.host_registered_arr is None
+    assert nb.front.pinned_ptr is None
+    assert nb.front.registered is False
     assert nb.pinned_memory_available is False
     assert isinstance(nb.buffer, np.ndarray)
     nb.close()
@@ -295,7 +296,7 @@ def test_numpy_buffers_build_pipelined_back_buffer_from_pinned() -> None:
 
     assert nb.pipelined is True
     assert nb.priming is True
-    assert nb.back_pinned_ptr is not None
+    assert nb.back.pinned_ptr is not None
     assert nb.back_buffer is not None
     nb.close()
 
@@ -309,9 +310,9 @@ def test_numpy_buffers_build_pipelined_back_buffer_from_host_register() -> None:
 
     nb = NumpyBuffers.build(conn, fmt, num_streams=1, pipelined=True, allow_pageable=True)
 
-    assert nb.pinned_ptr is None
-    assert nb.host_registered_arr is not None
-    assert nb.back_host_registered_arr is not None
+    assert nb.front.pinned_ptr is None
+    assert nb.front.registered is True
+    assert nb.back.registered is True
     assert nb.back_buffer is not None
     nb.close()
 
@@ -326,10 +327,211 @@ def test_numpy_buffers_build_pipelined_back_buffer_pageable_fallback() -> None:
 
     nb = NumpyBuffers.build(conn, fmt, num_streams=1, pipelined=True, allow_pageable=True)
 
-    assert nb.pinned_ptr is None
-    assert nb.host_registered_arr is None
+    assert nb.front.pinned_ptr is None
+    assert nb.front.registered is False
     assert isinstance(nb.back_buffer, np.ndarray)
     nb.close()
+
+
+# ---------------------------------------------------------------------------
+# NumpyBuffers.build() -- a failed step leaves nothing behind
+# ---------------------------------------------------------------------------
+
+
+class _HeldCUDA(FakeCUDAAdapter):
+    """Knows which streams and host blocks are held, and fails the calls that a test names.
+
+    ``fail_at`` maps a method name to the numbers of its calls (from 1) that raise. As in CUDA, the
+    error code of a failed call stays until clear_last_error().
+    """
+
+    def __init__(self, fail_at: dict[str, set[int]] | None = None) -> None:
+        super().__init__()
+        self.fail_at = fail_at or {}
+        self.calls: dict[str, int] = {}
+        self.streams: list[object] = []
+        self.registered: set[int] = set()
+
+    @property
+    def held(self) -> tuple[int, int, int]:
+        """(streams, pinned blocks, registered arrays)"""
+        return len(self.streams), len(self._host_allocs), len(self.registered)
+
+    def _count(self, method: str) -> None:
+        self.calls[method] = self.calls.get(method, 0) + 1
+        if self.calls[method] in self.fail_at.get(method, ()):
+            self._sticky_error = 2
+            raise RuntimeError(f"injected {method} failure")
+
+    def create_stream(self, flags: int = 0x01) -> object:
+        self._count("create_stream")
+        self.streams.append(super().create_stream(flags))
+        return self.streams[-1]
+
+    def create_stream_with_priority(self, flags: int = 0x01, priority: int | None = None) -> object:
+        self._count("create_stream_with_priority")
+        self.streams.append(super().create_stream_with_priority(flags, priority))
+        return self.streams[-1]
+
+    def destroy_stream(self, stream: object) -> None:
+        self.streams.remove(stream)
+        self._count("destroy_stream")
+
+    def malloc_host_alloc(self, size: int, flags: int = 0x01) -> object:
+        self._count("malloc_host_alloc")
+        return super().malloc_host_alloc(size, flags)
+
+    def free_host(self, ptr: object) -> None:
+        assert ptr.value in self._host_allocs, "free_host() of a block that is not held"
+        super().free_host(ptr)
+
+    def host_register(self, ptr: int, size: int, flags: int = 0) -> None:
+        self._count("host_register")
+        self.registered.add(ptr)
+
+    def host_unregister(self, ptr: int) -> None:
+        self.registered.remove(ptr)
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "build_kwargs"),
+    [
+        pytest.param({"create_stream": {3}}, {}, id="stream"),
+        pytest.param({"create_stream_with_priority": {2}}, {"high_priority": True}, id="priority-stream"),
+        pytest.param({"malloc_host_alloc": {1}}, {}, id="front-pinned"),
+        pytest.param({"malloc_host_alloc": {2}}, {"pipelined": True}, id="back-pinned"),
+        pytest.param(
+            {"malloc_host_alloc": {1}, "host_register": {2}},
+            {"pipelined": True, "allow_pageable": True},
+            id="back-registered",
+        ),
+        pytest.param({"malloc_host_alloc": {1}, "destroy_stream": {1}}, {}, id="front-pinned-and-the-cleanup"),
+    ],
+)
+def test_numpy_buffers_build_failure_leaves_nothing_held(
+    fail_at: dict[str, set[int]], build_kwargs: dict[str, bool]
+) -> None:
+    cuda = _HeldCUDA(fail_at)
+    conn, _, _ = make_fake_ipc_connection(num_slots=1)
+    conn.cuda = cuda
+
+    with pytest.raises(RuntimeError, match="injected"):
+        NumpyBuffers.build(conn, _fmt(), num_streams=3, **build_kwargs)
+
+    assert cuda.held == (0, 0, 0)
+    assert cuda.peek_last_error() == 0
+
+
+@pytest.mark.parametrize("error", [ValueError, KeyboardInterrupt], ids=["error", "ctrl-c"])
+@pytest.mark.parametrize("failing_view", [1, 2], ids=["front", "back"])
+def test_numpy_buffers_build_failure_after_the_allocation_leaves_nothing_held(
+    failing_view: int, error: type[BaseException], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The array over a pinned block fails, or Ctrl+C comes, after the block exists: the block must go too."""
+    cuda = _HeldCUDA()
+    cuda._sticky_error = 719  # of an older copy: no call of build() failed, so it must stay
+    conn, _, _ = make_fake_ipc_connection(num_slots=1)
+    conn.cuda = cuda
+    views: list[object] = []
+    real_frombuffer = np.frombuffer
+
+    def frombuffer(*args: object, **kwargs: object) -> np.ndarray:
+        views.append(args)
+        if len(views) == failing_view:
+            raise error("injected view failure")
+        return real_frombuffer(*args, **kwargs)
+
+    monkeypatch.setattr("cuda_link.importer.np.frombuffer", frombuffer)
+
+    with pytest.raises(error, match="injected view failure"):
+        NumpyBuffers.build(conn, _fmt(), num_streams=2, pipelined=True)
+
+    assert cuda.held == (0, 0, 0)
+    assert cuda.peek_last_error() == 719
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "held"),
+    [
+        pytest.param({}, (2, 2, 0), id="pinned"),
+        pytest.param({"malloc_host_alloc": {1}}, (2, 0, 2), id="registered"),
+        pytest.param({"malloc_host_alloc": {1}, "host_register": {1}}, (2, 0, 0), id="pageable"),
+    ],
+)
+def test_numpy_buffers_close_releases_all_that_build_made(
+    fail_at: dict[str, set[int]], held: tuple[int, int, int]
+) -> None:
+    """The back buffer takes the path of the front, and close() after rotate() releases each once."""
+    cuda = _HeldCUDA(fail_at)
+    nb = _built_numpy_buffers(cuda, num_streams=2, pipelined=True, allow_pageable=True)
+    assert cuda.held == held
+    assert cuda.peek_last_error() == 0, "the first frame would raise"
+    assert nb.buffer_ptr.value != nb.back_buffer_ptr.value
+    for _ in range(2):
+        assert nb.buffer_ptr.value == nb.buffer.ctypes.data
+        assert nb.back_buffer_ptr.value == nb.back_buffer.ctypes.data
+        nb.rotate()
+
+    nb.rotate()
+    nb.close()
+
+    assert cuda.held == (0, 0, 0)
+
+
+def test_numpy_buffers_close_names_the_back_buffer_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    nb = _built_numpy_buffers(_HeldCUDA(), pipelined=True)
+
+    with caplog.at_level("DEBUG", logger="cuda_link.importer"):
+        nb.close()
+
+    freed = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Freed")]
+    assert freed == ["Freed pinned numpy buffer", "Freed pipelined back buffer"]
+
+
+def test_numpy_buffers_build_with_zero_streams_makes_the_primary_stream() -> None:
+    """ImportPolicy(d2h_num_streams=0) is not clamped as the environment variable is."""
+    cuda = _HeldCUDA()
+    nb = _built_numpy_buffers(cuda, num_streams=0)
+
+    assert cuda.streams == [nb.primary_stream]
+    nb.close()
+
+
+# ---------------------------------------------------------------------------
+# _NumpyBackend.prepare() -- a failed rebuild
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_tries_a_failed_rebuild_again_at_the_next_call() -> None:
+    cuda = _HeldCUDA({"malloc_host_alloc": {2, 3}})
+    old = _built_numpy_buffers(cuda)  # of another format than the importer's: needs_rebuild() -> True
+    imp = make_connected_importer(shape=(8, 8, 4), numpy=old, allow_pageable_fallback=False)
+    imp._conn.cuda = cuda
+    backend = _NumpyBackend(imp)
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="Pinned-memory allocation failed"):
+            backend.prepare(imp)
+
+    backend.prepare(imp)
+    assert imp._numpy.buffer.shape == (8, 8, 4)
+    assert cuda.held == (1, 1, 0)
+    imp._numpy.close()
+    assert cuda.held == (0, 0, 0)
+
+
+@pytest.mark.parametrize("allow_pageable", [pytest.param(False, id="next-call"), pytest.param(True, id="fallback")])
+def test_get_frame_numpy_gives_a_frame_after_a_refused_allocation(allow_pageable: bool) -> None:
+    cuda = _HeldCUDA({"malloc_host_alloc": {1}})
+    imp = make_connected_importer(with_numpy=False, allow_pageable_fallback=allow_pageable)
+    imp._conn.cuda = cuda
+    cuda.memcpy_async = MagicMock()  # the slot of the fake connection has no memory
+    if not allow_pageable:
+        with pytest.raises(RuntimeError, match="Pinned-memory allocation failed"):
+            imp.get_frame_numpy()
+
+    assert imp.get_frame_numpy().outcome is ImportOutcome.NEW_FRAME
+    imp._numpy.close()
 
 
 # ---------------------------------------------------------------------------
@@ -351,7 +553,7 @@ def test_numpy_buffers_close_swallows_free_host_error() -> None:
 
     nb.close()  # must not raise
 
-    assert nb.pinned_ptr is None
+    assert nb.front.pinned_ptr is None
     assert nb.buffer is None
 
 
@@ -359,12 +561,12 @@ def test_numpy_buffers_close_swallows_host_unregister_error() -> None:
     cuda = FakeCUDAAdapter()
     cuda.malloc_host_alloc = MagicMock(side_effect=RuntimeError("no pinned pages"))
     nb = _built_numpy_buffers(cuda, allow_pageable=True)
-    assert nb.host_registered_arr is not None
+    assert nb.front.registered is True
     cuda.host_unregister = MagicMock(side_effect=OSError("unregister failed"))
 
     nb.close()  # must not raise
 
-    assert nb.host_registered_arr is None
+    assert nb.front.registered is False
 
 
 def test_numpy_buffers_close_swallows_destroy_stream_error() -> None:
@@ -408,12 +610,12 @@ def test_numpy_buffers_close_skips_none_secondary_stream() -> None:
 def test_numpy_buffers_close_swallows_back_buffer_free_host_error() -> None:
     cuda = FakeCUDAAdapter()
     nb = _built_numpy_buffers(cuda, pipelined=True)
-    assert nb.back_pinned_ptr is not None
+    assert nb.back.pinned_ptr is not None
     cuda.free_host = MagicMock(side_effect=RuntimeError("free failed"))
 
     nb.close()  # must not raise
 
-    assert nb.back_pinned_ptr is None
+    assert nb.back.pinned_ptr is None
     assert nb.back_buffer is None
 
 
@@ -421,12 +623,12 @@ def test_numpy_buffers_close_swallows_back_host_unregister_error() -> None:
     cuda = FakeCUDAAdapter()
     cuda.malloc_host_alloc = MagicMock(side_effect=RuntimeError("no pinned pages"))
     nb = _built_numpy_buffers(cuda, pipelined=True, allow_pageable=True)
-    assert nb.back_host_registered_arr is not None
+    assert nb.back.registered is True
     cuda.host_unregister = MagicMock(side_effect=OSError("unregister failed"))
 
     nb.close()  # must not raise
 
-    assert nb.back_host_registered_arr is None
+    assert nb.back.registered is False
 
 
 def test_numpy_buffers_close_is_idempotent() -> None:
@@ -436,7 +638,7 @@ def test_numpy_buffers_close_is_idempotent() -> None:
     nb.close()
     nb.close()  # second call must be a no-op, not raise
 
-    assert nb.pinned_ptr is None
+    assert nb.front.pinned_ptr is None
     assert nb.primary_stream is None
 
 
@@ -488,5 +690,5 @@ def test_numpy_buffers_drain_swallows_stream_synchronize_error() -> None:
     cuda.stream_synchronize.assert_called_once_with(primary_stream)
 
     nb.close()
-    assert nb.pinned_ptr is None
+    assert nb.front.pinned_ptr is None
     assert nb.buffer is None
