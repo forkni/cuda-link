@@ -4,7 +4,8 @@
 TDPixelFormat — the mapping between TouchDesigner pixel format names and the wire format.
 
 One place for what the .tox knows about TD pixel formats:
-  - Sender direction: a TOP's pixelFormatName → (dtype, channels, flags) on the wire.
+  - Sender direction: a TOP's pixelFormatName and its CUDA memory → (dtype, channels, flags)
+    on the wire. resolve() decides, for the first cook and for each later frame.
   - Receiver direction: a wire Format → the Script TOP par.format name.
   - Float16: cudaMemory() cannot share it, so each float16 name has a float32 share target.
     The Sender marks such a stream with FLAGS_FLOAT16_SOURCE, and to_name() gives the
@@ -22,9 +23,15 @@ textDAT name: TDPixelFormat  (must match the importable module name inside the C
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-from SHMProtocol import FLAGS_BGRA, FLAGS_FLOAT16_SOURCE, FLAGS_MONO_ALPHA, FORMAT_KIND_FLOAT  # noqa: E402
+from SHMProtocol import (  # noqa: E402
+    FLAGS_BGRA,
+    FLAGS_FLOAT16_SOURCE,
+    FLAGS_MONO_ALPHA,
+    FORMAT_KIND_FLOAT,
+    DtypeCodec,
+)
 
 if TYPE_CHECKING:
     from Importer import Format
@@ -99,14 +106,82 @@ def channel_flags(pixel_format_name: str, channels: int, dtype: str) -> int:
 def to_wire(pixel_format_name: str) -> tuple[str, int, int] | None:
     """Map a TD pixelFormatName → (dtype, channels, flags), or None for a name with no mapping.
 
-    None covers "", "useinput" and the packed formats: the caller then takes dtype and
-    channels from the CUDA memory itself and calls channel_flags() with those.
+    None covers "", "useinput" and the packed formats: resolve() then takes dtype and
+    channels from the CUDA memory itself.
     """
     mapped = NAME_TO_DTYPE.get(pixel_format_name)
     if mapped is None:
         return None
     dtype, channels = mapped
     return dtype, channels, channel_flags(pixel_format_name, channels, dtype)
+
+
+class WireFormat(NamedTuple):
+    """The format in which the Sender shares a frame, and where it comes from."""
+
+    dtype: str
+    channels: int
+    flags: int
+    # "name": the pixelFormatName is a mapped one.
+    # "memory": the CUDA memory fits the channels that it reports.
+    # "padding": the CUDA memory fits only another number of channels.
+    source: str
+
+
+def dtype_of_size(values: int, size: int | None, *, exact: bool = True) -> str | None:
+    """The dtype of a block of `size` bytes that holds `values` numbers, or None.
+
+    Only dtypes that TouchDesigner shares: 2 bytes are uint16, because cudaMemory() rejects float16.
+    exact=False also takes a block that is a little larger or smaller.
+    """
+    if values <= 0 or not size:
+        return None
+    ratio = size / values
+    return {1.0: "uint8", 2.0: "uint16", 4.0: "float32"}.get(ratio if exact else round(ratio, 1))
+
+
+def memory_dtype(cm: Any) -> str | None:
+    """The dtype of a CUDAMemoryRef with the channels that it reports, or None when none fits.
+
+    The size decides, because after a format change data_type can be None or the one before.
+    data_type only tells dtypes of one size apart.
+    """
+    values = cm.width * cm.height * cm.channels
+    name = getattr(getattr(cm, "data_type", None), "name", None)
+    if values > 0 and name in DtypeCodec.supported() and DtypeCodec.itemsize(name) * values == cm.size:
+        return name
+    return dtype_of_size(values, cm.size)
+
+
+def resolve(pixel_format_name: str, cm: Any) -> WireFormat | None:
+    """The one decision of the Sender: the wire format of a source TOP, or None when it has none.
+
+    pixel_format_name is the name of the source, also for a float16 source, and cm its CUDAMemoryRef.
+
+    A mapped name decides alone. It changes at once with the source, but the CUDA memory can stay:
+    after a change to a smaller dtype TouchDesigner keeps the larger block, and its size then
+    describes the old format.
+    """
+    share_name = F16_CONVERT_TARGET.get(pixel_format_name, pixel_format_name)
+    mapped = to_wire(share_name)
+    if mapped is not None:
+        dtype, channels, flags = mapped
+        if share_name != pixel_format_name:
+            flags |= FLAGS_FLOAT16_SOURCE  # a TouchDesigner receiver makes a 16-bit texture again (ADR-0020)
+        return WireFormat(dtype, channels, flags, "name")
+
+    channels, source = cm.channels, "memory"
+    dtype = memory_dtype(cm)
+    if dtype is None:
+        # A mono TOP can report 1 channel and still have a block with the 4 channels of RGBA.
+        source = "padding"
+        for channels in (4, 2):
+            dtype = dtype_of_size(cm.width * cm.height * channels, cm.size)
+            if dtype is not None:
+                break
+        else:
+            return None
+    return WireFormat(dtype, channels, channel_flags(pixel_format_name, channels, dtype), source)
 
 
 def label(pixel_format_name: str, dtype: str, channels: int) -> str:

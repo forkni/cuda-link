@@ -21,7 +21,6 @@ from typing import Any
 
 import pytest
 from fakes.sender_rig import SenderRig, sender_rigs
-from TDSender import _channel_flags
 
 from cuda_link.shm_protocol import FLAGS_BGRA, FLAGS_MONO_ALPHA, read_version
 
@@ -245,23 +244,6 @@ def test_a_change_of_one_format_property_opens_a_new_stream(
     header = rig.header()
     assert (header.num_comps, header.bits_per_comp) == comps_and_bits
     assert (header.width, header.height, header.flags) == (64, 64, flags)
-
-
-@pytest.mark.parametrize(
-    ("pixel_format_name", "channels", "dtype", "expected"),
-    [
-        ("rgba8fixed", 4, "uint8", FLAGS_BGRA),
-        ("rgba16fixed", 4, "uint16", 0),
-        ("rgba32float", 4, "float32", 0),
-        ("rg8fixed", 2, "uint8", 0),
-        ("monoalpha8fixed", 2, "uint8", FLAGS_MONO_ALPHA),
-        ("mono8fixed", 1, "uint8", 0),
-    ],
-    ids=["rgba8-bgra", "rgba16", "rgba32f", "rg8", "monoalpha8", "mono8"],
-)
-def test_channel_flags(pixel_format_name: str, channels: int, dtype: str, expected: int) -> None:
-    # TD cudaMemory() returns 8-bit RGBA as B,G,R,A; 16/32-bit RGBA stay R,G,B,A.
-    assert _channel_flags(pixel_format_name, channels, dtype) == expected
 
 
 def test_rgba8_source_publishes_bgra_flag(rig: SenderRig) -> None:

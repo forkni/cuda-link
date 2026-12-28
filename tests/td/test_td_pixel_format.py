@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import TDPixelFormat
@@ -112,12 +113,45 @@ def test_bgra_flag_follows_the_frame_not_the_name() -> None:
     assert TDPixelFormat.channel_flags("useinput", 3, "uint8") == 0
 
 
+@pytest.mark.parametrize(
+    ("size", "dtype"),
+    [(12, "uint8"), (24, "uint16"), (48, "float32"), (36, None), (25, None), (0, None), (None, None)],
+    ids=["1_byte", "2_bytes", "4_bytes", "3_bytes", "not_exact", "empty", "no_size"],
+)
+def test_dtype_of_a_block_size(size: int | None, dtype: str | None) -> None:
+    """2 bytes are uint16: cudaMemory() shares no float16."""
+    assert TDPixelFormat.dtype_of_size(12, size) == dtype
+    assert TDPixelFormat.dtype_of_size(0, size) is None
+
+
+@pytest.mark.parametrize(
+    ("width", "size"),
+    [(0, 0), (0, 64), (4, 0), (4, None)],
+    ids=["nothing", "no_width", "no_bytes", "no_size"],
+)
+def test_an_empty_block_has_no_wire_format(width: int, size: int | None) -> None:
+    cm = SimpleNamespace(width=width, height=4, channels=4, size=size, data_type=SimpleNamespace(name="uint8"))
+    assert TDPixelFormat.resolve("useinput", cm) is None
+
+
+def test_the_format_says_where_it_comes_from() -> None:
+    """The Sender chooses its log line with it."""
+
+    def source(name: str, channels: int, size: int) -> str:
+        fmt = TDPixelFormat.resolve(name, SimpleNamespace(width=4, height=4, channels=channels, size=size))
+        assert fmt is not None
+        return fmt.source
+
+    assert source("rgba16float", 4, 16 * 16) == "name"
+    assert source("useinput", 4, 16 * 4) == "memory"
+    assert source("useinput", 1, 16 * 16) == "padding"
+
+
 def test_engines_use_the_one_mapping() -> None:
-    """The old names in the two engines are the TDPixelFormat objects, not copies."""
+    """The names in the two engines are the TDPixelFormat objects, not copies."""
     import TDReceiver
     import TDSender
 
-    assert TDSender._PIXEL_FMT_NAME_TO_DTYPE is TDPixelFormat.NAME_TO_DTYPE
     assert TDSender._F16_CONVERT_TARGET is TDPixelFormat.F16_CONVERT_TARGET
-    assert TDSender._channel_flags is TDPixelFormat.channel_flags
+    assert TDSender._resolve_format is TDPixelFormat.resolve
     assert TDReceiver.td_format_string is TDPixelFormat.to_name
