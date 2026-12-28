@@ -3,11 +3,11 @@ Tests for NumpyBuffers.close() — verifying the UAF guard (item 5 of ctypes swe
 
 Background
 ----------
-NumpyBuffers.buffer aliases CUDA-pinned host memory owned by pinned_ptr.  After
+NumpyBuffers.buffer aliases CUDA-pinned host memory owned by its _HostBuffer.  After
 close() frees that allocation via cuda.free_host(), any subsequent read of buffer
 would silently touch freed GPU memory (use-after-free).  The guard
 
-    self.buffer = None   # importer.py, inside the pinned_ptr-is-not-None branch
+    self.buffer = None   # importer.py, NumpyBuffers.close()
 
 makes such accesses fail loudly (AttributeError) instead.
 
@@ -24,7 +24,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from cuda_link.importer import NumpyBuffers
+from cuda_link.importer import NumpyBuffers, _HostBuffer
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -52,12 +52,17 @@ def _make_nb(
 ) -> NumpyBuffers:
     """Build a NumpyBuffers with a MagicMock cuda adapter and real numpy buffer."""
     _buf = np.zeros(buffer_shape, dtype=buffer_dtype)
+    cuda = MagicMock()
     return NumpyBuffers(
-        cuda=MagicMock(),
+        cuda=cuda,
         fmt=_make_fmt(shape=buffer_shape, dtype=buffer_dtype),
+        front=_HostBuffer(
+            cuda,
+            _buf if host_registered_arr is None else host_registered_arr,
+            pinned_ptr=pinned_ptr,
+            registered=host_registered_arr is not None,
+        ),
         buffer=_buf,
-        pinned_ptr=pinned_ptr,
-        host_registered_arr=host_registered_arr,
         pinned_memory_available=(pinned_ptr is not None),
         primary_stream=primary_stream if primary_stream is not None else MagicMock(),
         d2h_streams=d2h_streams if d2h_streams is not None else [MagicMock()],
@@ -92,7 +97,7 @@ def test_close_nulls_buffer_and_ptr_on_pinned_path() -> None:
     # Core UAF guard assertions
     assert nb.buffer is None, "buffer must be nulled after freeing pinned allocation"
     assert nb.buffer_ptr is None, "buffer_ptr must be cleared alongside buffer (stale pointer guard)"
-    assert nb.pinned_ptr is None, "pinned_ptr must be cleared after free_host"
+    assert nb.front.pinned_ptr is None, "pinned_ptr must be cleared after free_host"
 
     # free_host called with the original ptr
     nb.cuda.free_host.assert_called_once_with(sentinel_ptr)
@@ -162,19 +167,19 @@ def test_close_is_idempotent() -> None:
     nb.close()  # first call — frees everything
     nb.close()  # second call — all fields are None / lists are empty; must not raise
 
-    assert nb.pinned_ptr is None
+    assert nb.front.pinned_ptr is None
     assert nb.buffer is None
     assert nb.buffer_ptr is None
     nb.cuda.free_host.assert_called_once_with(mock_ptr)
 
 
 # ---------------------------------------------------------------------------
-# Test 5: host_registered_arr path — host_unregister is called and field nulled
+# Test 5: registered path — host_unregister is called
 # ---------------------------------------------------------------------------
 
 
 def test_close_unregisters_host_array() -> None:
-    """close() on the host_registered_arr path calls host_unregister and nulls the field."""
+    """close() on the registered path calls host_unregister once."""
     # Use a real numpy array so .ctypes.data returns a valid integer address
     host_arr = np.zeros((4, 4, 4), dtype=np.uint8)
     expected_addr = host_arr.ctypes.data
@@ -187,7 +192,7 @@ def test_close_unregisters_host_array() -> None:
     nb.close()
 
     nb.cuda.host_unregister.assert_called_once_with(expected_addr)
-    assert nb.host_registered_arr is None, "host_registered_arr must be nulled after unregister"
+    assert nb.front.registered is False, "registered must be cleared after unregister"
 
 
 # ---------------------------------------------------------------------------
@@ -196,13 +201,13 @@ def test_close_unregisters_host_array() -> None:
 
 
 def test_close_frees_back_pinned_ptr() -> None:
-    """close() calls free_host on back_pinned_ptr and nulls back_buffer/back_buffer_ptr."""
+    """close() frees the pinned back buffer and nulls back_buffer/back_buffer_ptr."""
     back_sentinel_ptr = MagicMock()
     back_buf = np.zeros((4, 4, 4), dtype=np.uint8)
 
     nb = _make_nb(pinned_ptr=None)
     nb.back_buffer = back_buf
-    nb.back_pinned_ptr = back_sentinel_ptr
+    nb.back = _HostBuffer(nb.cuda, back_buf, pinned_ptr=back_sentinel_ptr, is_back=True)
     nb.back_buffer_ptr = ctypes.c_void_p(back_buf.ctypes.data)
     nb.pipelined = True
     nb.priming = False
@@ -210,7 +215,7 @@ def test_close_frees_back_pinned_ptr() -> None:
     nb.close()
 
     nb.cuda.free_host.assert_called_once_with(back_sentinel_ptr)
-    assert nb.back_pinned_ptr is None
+    assert nb.back.pinned_ptr is None
     assert nb.back_buffer is None
     assert nb.back_buffer_ptr is None
 
@@ -222,33 +227,33 @@ def test_close_unregisters_back_host_array() -> None:
 
     nb = _make_nb(pinned_ptr=None)
     nb.back_buffer = back_arr
-    nb.back_host_registered_arr = back_arr
+    nb.back = _HostBuffer(nb.cuda, back_arr, registered=True, is_back=True)
     nb.back_buffer_ptr = ctypes.c_void_p(expected_addr)
     nb.pipelined = True
 
     nb.close()
 
     nb.cuda.host_unregister.assert_called_once_with(expected_addr)
-    assert nb.back_host_registered_arr is None
+    assert nb.back.registered is False
     assert nb.back_buffer is None
     assert nb.back_buffer_ptr is None
 
 
 def test_close_idempotent_with_pipelined_back_buffer() -> None:
-    """close() is idempotent even when a pipelined back_pinned_ptr was set."""
+    """close() is idempotent also with a pinned back buffer."""
     mock_pinned = MagicMock()
     mock_back_pinned = MagicMock()
     nb = _make_nb(pinned_ptr=mock_pinned)
-    nb.back_pinned_ptr = mock_back_pinned
     nb.back_buffer = np.zeros((4, 4, 4), dtype=np.uint8)
+    nb.back = _HostBuffer(nb.cuda, nb.back_buffer, pinned_ptr=mock_back_pinned, is_back=True)
     nb.back_buffer_ptr = ctypes.c_void_p(nb.back_buffer.ctypes.data)
     nb.pipelined = True
 
     nb.close()
     nb.close()  # second call must not raise
 
-    assert nb.pinned_ptr is None
-    assert nb.back_pinned_ptr is None
+    assert nb.front.pinned_ptr is None
+    assert nb.back.pinned_ptr is None
     assert nb.back_buffer is None
     assert nb.back_buffer_ptr is None
     assert nb.cuda.free_host.call_count == 2
