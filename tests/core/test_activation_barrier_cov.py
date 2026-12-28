@@ -585,7 +585,7 @@ _GATE_S4_NOW, _GATE_S4_LAST = 1_000_000_001, 0  # diff == gate + 1
 def test_log_stale_gate_kills_rshift_mutant(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
     checker._stale_log_last_ns = _GATE_S1_LAST
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger="cuda_link.activation_barrier"):
         checker._log_stale(_GATE_S1_NOW, active_count=1, last_change_ns=1)
     assert len(caplog.records) == 1
 
@@ -593,7 +593,7 @@ def test_log_stale_gate_kills_rshift_mutant(caplog):
 def test_log_stale_gate_kills_bitxor_mutant(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
     checker._stale_log_last_ns = _GATE_S2_LAST
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger="cuda_link.activation_barrier"):
         checker._log_stale(_GATE_S2_NOW, active_count=1, last_change_ns=1)
     assert len(caplog.records) == 0
 
@@ -601,7 +601,7 @@ def test_log_stale_gate_kills_bitxor_mutant(caplog):
 def test_log_stale_gate_boundary_kills_offbyone_mutants(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
     checker._stale_log_last_ns = _GATE_S3_LAST
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger="cuda_link.activation_barrier"):
         checker._log_stale(_GATE_S3_NOW, active_count=1, last_change_ns=1)
     assert len(caplog.records) == 0
 
@@ -609,7 +609,7 @@ def test_log_stale_gate_boundary_kills_offbyone_mutants(caplog):
 def test_log_stale_gate_kills_plus_one_mutant(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
     checker._stale_log_last_ns = _GATE_S4_LAST
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger="cuda_link.activation_barrier"):
         checker._log_stale(_GATE_S4_NOW, active_count=1, last_change_ns=1)
     assert len(caplog.records) == 1
 
@@ -617,7 +617,7 @@ def test_log_stale_gate_kills_plus_one_mutant(caplog):
 def test_log_skip_gate_kills_rshift_mutant(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
     checker._skip_log_last_ns = _GATE_S1_LAST
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO, logger="cuda_link.activation_barrier"):
         checker._log_skip(_GATE_S1_NOW, active_count=1)
     assert len(caplog.records) == 1
 
@@ -625,7 +625,7 @@ def test_log_skip_gate_kills_rshift_mutant(caplog):
 def test_log_skip_gate_kills_bitxor_mutant(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
     checker._skip_log_last_ns = _GATE_S2_LAST
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO, logger="cuda_link.activation_barrier"):
         checker._log_skip(_GATE_S2_NOW, active_count=1)
     assert len(caplog.records) == 0
 
@@ -633,7 +633,7 @@ def test_log_skip_gate_kills_bitxor_mutant(caplog):
 def test_log_skip_gate_boundary_kills_offbyone_mutants(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
     checker._skip_log_last_ns = _GATE_S3_LAST
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO, logger="cuda_link.activation_barrier"):
         checker._log_skip(_GATE_S3_NOW, active_count=1)
     assert len(caplog.records) == 0
 
@@ -641,7 +641,7 @@ def test_log_skip_gate_boundary_kills_offbyone_mutants(caplog):
 def test_log_skip_gate_kills_plus_one_mutant(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
     checker._skip_log_last_ns = _GATE_S4_LAST
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO, logger="cuda_link.activation_barrier"):
         checker._log_skip(_GATE_S4_NOW, active_count=1)
     assert len(caplog.records) == 1
 
@@ -661,7 +661,7 @@ _MSG_S2_NOW, _MSG_S2_LAST = 3_300_000_002, 2  # age = 3.3s; tiny LC keeps **/<< 
 
 def test_log_stale_message_age_scenario1_kills_arithmetic_mutants(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger="cuda_link.activation_barrier"):
         checker._log_stale(_MSG_S1_NOW, active_count=1, last_change_ns=_MSG_S1_LAST)
     assert len(caplog.records) == 1
     assert "age=10.3s" in caplog.records[0].getMessage()
@@ -669,7 +669,7 @@ def test_log_stale_message_age_scenario1_kills_arithmetic_mutants(caplog):
 
 def test_log_stale_message_age_scenario2_kills_pow_and_shift_mutants(caplog):
     checker = CheckerBarrier(enabled=True, stale_ns=1)
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger="cuda_link.activation_barrier"):
         checker._log_stale(_MSG_S2_NOW, active_count=1, last_change_ns=_MSG_S2_LAST)
     assert len(caplog.records) == 1
     assert "age=3.3s" in caplog.records[0].getMessage()
@@ -908,7 +908,7 @@ def test_bump_skip_wraps_u32_to_zero_kills_mask_mutant():
 def test_log_stale_age_uses_exactly_1e9_ns_per_second_kills_divisor_mutants(caplog, age_ns, expected):
     # %.1f rounds at 1.05 s: a divisor of 999_999_999 or 1_000_000_001 flips one of the two cases.
     checker = CheckerBarrier(enabled=True, stale_ns=1)
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger="cuda_link.activation_barrier"):
         checker._log_stale(age_ns, active_count=1, last_change_ns=0)
     assert expected in caplog.records[0].getMessage()
 
