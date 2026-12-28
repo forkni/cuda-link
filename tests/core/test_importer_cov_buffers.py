@@ -422,6 +422,47 @@ def test_numpy_buffers_build_failure_leaves_nothing_held(
     assert cuda.peek_last_error() == 0
 
 
+@pytest.mark.parametrize(
+    ("fail_at", "message"),
+    [
+        pytest.param({}, "Allocated portable pinned", id="front-pinned"),
+        pytest.param({"malloc_host_alloc": {1}}, "cudaHostRegister succeeded", id="front-registered"),
+        pytest.param({}, "Allocated pipelined", id="back-pinned"),
+        pytest.param({"malloc_host_alloc": {1}}, "Allocated pipelined", id="back-registered"),
+    ],
+)
+def test_numpy_buffers_build_ctrl_c_in_a_log_call_leaves_nothing_held(
+    fail_at: dict[str, set[int]], message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl+C comes while build() logs that a buffer exists: that buffer must go too."""
+    cuda = _HeldCUDA(fail_at)
+    conn, _, _ = make_fake_ipc_connection(num_slots=1)
+    conn.cuda = cuda
+
+    def log(text: str, *_args: object) -> None:
+        if text.startswith(message):
+            raise KeyboardInterrupt(text)
+
+    monkeypatch.setattr("cuda_link.importer.logger", MagicMock(debug=log, info=log))
+
+    with pytest.raises(KeyboardInterrupt, match=message):
+        NumpyBuffers.build(conn, _fmt(), num_streams=2, pipelined=True, allow_pageable=True)
+
+    assert cuda.held == (0, 0, 0)
+
+
+def test_numpy_buffers_build_ctrl_c_in_the_last_step_leaves_nothing_held(monkeypatch: pytest.MonkeyPatch) -> None:
+    cuda = _HeldCUDA()
+    conn, _, _ = make_fake_ipc_connection(num_slots=1)
+    conn.cuda = cuda
+    monkeypatch.setattr(NumpyBuffers, "__init__", MagicMock(side_effect=KeyboardInterrupt("last step")))
+
+    with pytest.raises(KeyboardInterrupt, match="last step"):
+        NumpyBuffers.build(conn, _fmt(), num_streams=2, pipelined=True)
+
+    assert cuda.held == (0, 0, 0)
+
+
 @pytest.mark.parametrize("error", [ValueError, KeyboardInterrupt], ids=["error", "ctrl-c"])
 @pytest.mark.parametrize("failing_view", [1, 2], ids=["front", "back"])
 def test_numpy_buffers_build_failure_after_the_allocation_leaves_nothing_held(
