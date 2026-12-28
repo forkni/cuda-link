@@ -14,6 +14,7 @@ TDSender geometry-change reopen: failure handling and flags-only changes
 from __future__ import annotations
 
 import contextlib
+import sys
 from collections.abc import Callable, Generator
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any
@@ -23,6 +24,10 @@ from fakes.sender_rig import SenderRig, sender_rigs
 from TDSender import _channel_flags
 
 from cuda_link.shm_protocol import FLAGS_BGRA, FLAGS_MONO_ALPHA, read_version
+
+held_segment_lives_on = pytest.mark.skipif(
+    sys.platform != "win32", reason="POSIX unlinks a segment at the close, so the next stream gets another one"
+)
 
 
 @pytest.fixture
@@ -157,6 +162,7 @@ def test_a_failed_source_order_at_the_first_open_leaves_nothing_open(
     assert len(rig.cuda.allocations) == rig.num_slots, "only the live ring stays allocated"
 
 
+@held_segment_lives_on
 def test_an_attached_receiver_sees_a_new_version_after_a_failed_source_order(
     rig: SenderRig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -183,6 +189,7 @@ def test_an_attached_receiver_sees_a_new_version_after_a_failed_source_order(
     assert seen == sorted(set(seen)), "each new ring needs a version that the receiver has not seen"
 
 
+@held_segment_lives_on
 def test_a_new_engine_counts_on_from_a_segment_that_a_receiver_holds(make_rig: Callable[..., SenderRig]) -> None:
     """A Numslots, device or name change makes a new engine, which knows no earlier version."""
     first = make_rig()
