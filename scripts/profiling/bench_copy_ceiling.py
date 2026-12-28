@@ -25,6 +25,9 @@ Usage:
 
     # One size:
     python scripts/profiling/bench_copy_ceiling.py --resolution 1080p --dtype float32
+
+    # Only the 256 MiB peak:
+    python scripts/profiling/bench_copy_ceiling.py --resolution peak
 """
 
 from __future__ import annotations
@@ -192,6 +195,11 @@ def _print_pcie_link(link: dict) -> None:
     print(
         f"PCIe link during a copy: gen {link['gen']} x{link['width']}  (maximum: gen {link['max_gen']} x{link['max_width']})"
     )
+    if link["gen"] < link["max_gen"]:
+        print(
+            f"WARNING: the link runs at gen {link['gen']}, below its maximum of gen {link['max_gen']}. "
+            "Check the PCIe speed setting in the BIOS and the riser cable."
+        )
     if link["width"] < link["max_width"]:
         print(
             f"WARNING: the link uses {link['width']} of {link['max_width']} lanes. "
@@ -256,9 +264,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Raw copy speed of this PC: GPU to host, host to GPU, GPU to GPU.")
     parser.add_argument(
         "--resolution",
-        choices=[*RESOLUTIONS, "all"],
+        choices=[*RESOLUTIONS, "peak", "all"],
         default="all",
-        help="Frame resolution to benchmark (default: all)",
+        help='Frame resolution to benchmark. "peak" is one 256 MiB copy, with no dtype; "all" includes it (default: all)',
     )
     parser.add_argument("--dtype", choices=[*DTYPE_BYTES, "all"], default="all", help="Frame dtype (default: all)")
     parser.add_argument(
@@ -268,14 +276,15 @@ def main() -> int:
     parser.add_argument("--outfile", default=".profiling/copy_ceiling.json", help="Output JSON path")
     args = parser.parse_args()
 
-    resolutions = list(RESOLUTIONS) if args.resolution == "all" else [args.resolution]
+    resolutions = [name for name in RESOLUTIONS if args.resolution in (name, "all")]
     dtypes = list(DTYPE_BYTES) if args.dtype == "all" else [args.dtype]
     cells = {}
     for res_name in resolutions:
         height, width, channels = RESOLUTIONS[res_name]
         for dtype in dtypes:
             cells[f"{res_name}/{dtype}"] = height * width * channels * DTYPE_BYTES[dtype]
-    cells["peak/256MiB"] = PEAK_BYTES
+    if args.resolution in ("peak", "all"):
+        cells["peak/256MiB"] = PEAK_BYTES
 
     print(f"Copy ceiling benchmark — frames={args.frames}  device={args.device}")
 
