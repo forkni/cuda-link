@@ -42,7 +42,7 @@ dev = [
     # Dev/CI pin only -- the published `torch` extra stays `>=2.0`. 2.11.0 is the newest
     # release with a cu128 wheel (download.pytorch.org/whl/cu128); PyPI's Windows wheels
     # are CPU-only, so a GPU box installs the CUDA build by hand and runs `uv run --no-sync`.
-    "torch==2.11.0",
+    "torch==2.14.1",
     "pytest>=7.0",
     "pytest-randomly>=3.15",
     # Property tests (tests/core/test_protocol_properties.py). >=6.116 for settings.get_profile("ci"),
