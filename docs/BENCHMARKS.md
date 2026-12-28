@@ -767,7 +767,7 @@ receiver).
 | Spout Out/In | 78.9 | 10.5 | 2.70 | 58.7 | 11.8 | 2.59 |
 
 - The C++ In TOP waits up to `Framewaitms` (3 ms default) when it cooks and no new frame is
-  there (`CudaLinkInTOP.cpp`, `waitForFreshFrame()` called from `execute()`), so its receiver
+  there (`SenderConnection::wait_for_fresh_frame()`, called from `execute()`), so its receiver
   cook includes that wait. The built-in receivers show the frame that is there. The next table
   removes the wait.
 - TD's GPU cook time for the CUDA ops (about 2.2 ms) is much more than the real GPU copy

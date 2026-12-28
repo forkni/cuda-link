@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The C++ In TOP shows that it stopped after a fatal CUDA error.** The Info DAT row `status` kept the
+  text of the last good cook, for example the size of the frame. Now it is `Stopped: fatal CUDA error`, as
+  on the Out TOP.
+- **The C++ TOPs and the Python side use the same check for a sender that ended.** A sender that ended
+  with exit code 259 counted as running in the C++ TOPs, because Windows uses that number for a process
+  that still runs. While a receiver held the segment of such a sender, an Out TOP could not take the name,
+  and the Sender menu of the In TOP still listed it. The new check also counts a process as running until
+  its exit is complete: a sender that was ended but hangs in its exit keeps its name.
+
 ## [2.6.0] - 2026-12-27
 
 ### Changed

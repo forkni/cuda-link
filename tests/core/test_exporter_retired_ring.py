@@ -8,10 +8,12 @@ leaves the ring to free_retired_rings(): the .tox Sender closes on TouchDesigner
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import Generator
 from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
 
 import pytest
 
@@ -22,6 +24,7 @@ from cuda_link.exporter import Exporter, free_retired_rings, has_retired_ring
 
 _SLOTS = 2
 _GRACE = exporter_mod._IPC_CLOSE_GRACE_S
+_CPP_HEADER = Path(__file__).parents[2] / "cpp_top" / "src" / "core" / "retire_queue.h"
 
 
 class _Time:
@@ -239,3 +242,10 @@ def test_a_dead_cuda_context_leaves_no_ring(clock: _Time, order: list[str]) -> N
 
     assert order == []
     assert not has_retired_ring(exp._spec.shm_name)
+
+
+@pytest.mark.skipif(not _CPP_HEADER.is_file(), reason="no cpp_top C++ tree in this checkout")
+def test_the_grace_period_is_the_one_of_the_cpp_out_top() -> None:
+    found = re.findall(r"constexpr\s+int64_t\s+kIpcCloseGracePeriodMs\s*=\s*(\d+)\s*;", _CPP_HEADER.read_text("utf-8"))
+
+    assert found == [str(round(_GRACE * 1000))]

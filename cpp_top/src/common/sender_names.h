@@ -1,10 +1,10 @@
 // sender_names.h -- the Windows half of the sender name check (core/sender_liveness.h).
 //
-// process_is_running(): mirrors exporter.py::_process_is_running.
+// process_is_running(): mirrors sender_directory.py::_is_running, except for id 0.
 //
 // SenderNameClaim: the names that senders of this DLL hold in this process. The sender pid in
 // a segment cannot tell two Out TOPs of one TouchDesigner apart, so this record does. It is
-// the twin of exporter.py::_OPEN_EXPORTERS. The .tox Sender does not write it.
+// the twin of sender_directory.py::_OPEN_EXPORTERS. The .tox Sender does not write it.
 
 #pragma once
 
@@ -18,23 +18,15 @@
 #include <string>
 #include <utility>
 
+#include "process_watch.h"
+
 namespace cudalink::common {
 
-// True when a process with this id exists and has not exited. The id can belong to a new,
-// unrelated process when the system reused it. A process that this one may not query counts
-// as running.
+// True until the process with this id has ended; false for id 0. A process that is still
+// shutting down counts as running, and so does one that this process may not open. The system
+// can give the id of an ended process to a new one.
 inline bool process_is_running(uint32_t pid) {
-    if (pid == 0) {
-        return false;
-    }
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) {
-        return GetLastError() == ERROR_ACCESS_DENIED;
-    }
-    DWORD exitCode = 0;
-    const bool known = GetExitCodeProcess(process, &exitCode) != 0;
-    CloseHandle(process);
-    return !known || exitCode == STILL_ACTIVE;
+    return pid != 0 && !ProcessWatch(pid).exited();
 }
 
 // One name held by one sender of this process, released by the destructor.
