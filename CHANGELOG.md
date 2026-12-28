@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-28
+
 ### Fixed
 
 - **`get_frame_numpy()` recovers when the GPU driver refuses its pinned memory.** Each failed call left its
