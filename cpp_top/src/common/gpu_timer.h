@@ -19,7 +19,7 @@
 // They are also independent of the IPC slot buffers, so they survive reallocate() untouched.
 //
 // Every method degrades silently: a CUDA failure leaves the affected pair invalid and the
-// sample skipped. Nothing here ever sets a TOP's myError/myFatal -- timing is diagnostics,
+// sample skipped. Nothing here ever sets a TOP's error or fatal -- timing is diagnostics,
 // never a reason to fail a cook.
 
 #pragma once
