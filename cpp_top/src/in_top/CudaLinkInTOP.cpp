@@ -225,7 +225,7 @@ void CudaLinkInTOP::checkParameterChanges(const TD::OP_Inputs* inputs) {
 
     // Refreshed once per cook so other methods pick up the current Debug toggle
     // without needing OP_Inputs threaded through (mirrors the sender side).
-    myDebugLog.setEnabled(Parameters::evalDebug(inputs));
+    myNode.set_debug(Parameters::evalDebug(inputs));
 
     if (myFirstCook) {
         myCachedActive = active;
@@ -265,8 +265,8 @@ void CudaLinkInTOP::closeHandles() {
             // state reset that follows.
             const cudaError_t err = cudaIpcCloseMemHandle(devPtr);
             if (err != cudaSuccess) {
-                debugLog(std::string("closeHandles: cudaIpcCloseMemHandle failed: ") +
-                         cudaGetErrorString(err));
+                myNode.log(std::string("closeHandles: cudaIpcCloseMemHandle failed: ") +
+                           cudaGetErrorString(err));
             }
         }
     }
@@ -275,7 +275,7 @@ void CudaLinkInTOP::closeHandles() {
         if (evt) {
             const cudaError_t err = cudaEventDestroy(evt);
             if (err != cudaSuccess) {
-                debugLog(std::string("closeHandles: cudaEventDestroy failed: ") + cudaGetErrorString(err));
+                myNode.log(std::string("closeHandles: cudaEventDestroy failed: ") + cudaGetErrorString(err));
             }
         }
     }
@@ -283,7 +283,7 @@ void CudaLinkInTOP::closeHandles() {
 }
 
 void CudaLinkInTOP::teardown() {
-    debugLog("teardown: begin");
+    myNode.log("teardown: begin");
     myConvertScratch.release();
     myConverted = false;
     closeHandles();
@@ -301,15 +301,15 @@ void CudaLinkInTOP::teardown() {
         myDoorbellHandle = nullptr;
     }
     myNode.status = "Waiting for producer";
-    debugLog("teardown: complete");
+    myNode.log("teardown: complete");
 }
 
 void CudaLinkInTOP::onProducerCrash() {
     teardown();
     myNode.status = "Producer exited";
     myNode.set_last_error("the producer's process ended without a clean close (crash or forced end)",
-                          myFrameCount);
-    debugLog("ERROR: " + myNode.last_error());
+                          myNode.frames);
+    myNode.log("ERROR: " + myNode.last_error());
 }
 
 // This function's CUDA calls (cudaIpcOpenMemHandle, cudaEventCreate, cudaIpcOpenEventHandle)
@@ -434,7 +434,7 @@ bool CudaLinkInTOP::waitDoorbell(uint32_t ms) {
         const std::wstring wDoorbell = cudalink::core::doorbell_event_name(myCachedIpcmemname.c_str());
         myDoorbellHandle = OpenEventW(SYNCHRONIZE, FALSE, wDoorbell.c_str());
         if (myDoorbellHandle) {
-            debugLog("doorbell opened (Framewaitms=" + std::to_string(myFrameWaitMs) + ")");
+            myNode.log("doorbell opened (Framewaitms=" + std::to_string(myFrameWaitMs) + ")");
         }
     }
     if (!myDoorbellHandle) {
@@ -499,34 +499,24 @@ bool CudaLinkInTOP::openSlotHandles() {
 
 void CudaLinkInTOP::tallyCadence(const Look& look) {
     using Kind = cudalink::common::CadenceCounters::Kind;
-    if (!myDebugLog.enabled()) {
+    if (!myNode.debug()) {
         return;
     }
     if (look.seen == SlotState::NewFrame) {
         if (look.rescued) {
             ++myTotalRescued;
         }
-        myCadence.tally(look.rescued ? Kind::Rescued : Kind::NewFrame, myFrameCount, myDebugLog);
+        myCadence.tally(look.rescued ? Kind::Rescued : Kind::NewFrame, myNode.frames, myNode.logger());
     } else if (look.seen == SlotState::VersionChanged) {
         ++myTotalVersionChanged;
-        myCadence.tally(Kind::VersionChanged, myFrameCount, myDebugLog);
+        myCadence.tally(Kind::VersionChanged, myNode.frames, myNode.logger());
     } else if (look.state == Look::State::Nothing) {
         // The previous output persists -- exactly a repeat frame at the display. A rising
         // noframe_ratio in the cadence log is the signature of a producer running below
         // display rate (stutter hypothesis H3/H4), invisible to every timing channel because
         // this cook does no CUDA work at all.
         ++myTotalNoFrame;
-        myCadence.tally(Kind::NoFrame, myFrameCount, myDebugLog);
-    }
-}
-
-void CudaLinkInTOP::logInitNoteOnce() {
-    if (myInitNoteLogged) {
-        return;
-    }
-    myInitNoteLogged = true;
-    if (!myNode.init_note().empty()) {
-        debugLog("init: " + myNode.init_note());
+        myCadence.tally(Kind::NoFrame, myNode.frames, myNode.logger());
     }
 }
 
@@ -534,14 +524,7 @@ std::optional<Look> CudaLinkInTOP::nextFrame(const TD::OP_Inputs* inputs) {
     // Cached-diff parameter-change detection (no push notification exists).
     checkParameterChanges(inputs);
 
-    // One-time emission of the ctor's device-session diagnostic (skipped/failed IPC
-    // capability probe, WDDM/TCC support-envelope note, ...). myDebugLog isn't enabled
-    // yet at construction time (the Debug toggle is only readable via OP_Inputs, which
-    // the ctor doesn't have), so this is deferred to the first cook, right after
-    // checkParameterChanges() has refreshed myDebugLog's enabled state above. myNode.init_note()
-    // itself is left intact (not cleared) so it stays reachable via the init_note Info
-    // DAT row for the rest of this instance's lifetime.
-    logInitNoteOnce();
+    myNode.log_init_note_once();
 
     // Active gate + SHM open (retried every cook -- no backoff needed for a per-cook-polled
     // Custom TOP).
@@ -560,7 +543,7 @@ std::optional<Look> CudaLinkInTOP::nextFrame(const TD::OP_Inputs* inputs) {
     }
     tallyCadence(look);
     if (look.seen == SlotState::VersionChanged) {
-        debugLog("VERSION_CHANGED: new_version=" + std::to_string(myConnection.version()));
+        myNode.log("VERSION_CHANGED: new_version=" + std::to_string(myConnection.version()));
         closeHandles();
     }
     switch (look.state) {
@@ -666,13 +649,13 @@ std::optional<CudaLinkInTOP::OutputPlan> CudaLinkInTOP::planOutput(TD::TOP_Outpu
 }
 
 bool CudaLinkInTOP::armGpuTimers() {
-    if (!myDebugLog.enabled()) {
+    if (!myNode.debug()) {
         return false;
     }
     if (!myWaitTimer.ensureCreated() || !myCopyTimer.ensureCreated()) {
         if (!myGpuTimingUnavailable) {
             myGpuTimingUnavailable = true;
-            debugLog("gpu timing unavailable: cudaEventCreate failed");
+            myNode.log("gpu timing unavailable: cudaEventCreate failed");
         }
         return false;
     }
@@ -755,17 +738,17 @@ void CudaLinkInTOP::copyFrame(const OutputPlan& plan, const TD::OP_CUDAArrayInfo
     // exception unwinding to the catch(...) of execute() -- can never leave the bracket
     // unbalanced, and the bracket isn't held open longer than TD's contract actually
     // requires.
-    // myBeginUs/myCopyUs/myEndUs isolate begin-bracket, actual-CUDA-call, and
+    // myNode.begin_us/myNode.copy_us/myNode.end_us isolate begin-bracket, actual-CUDA-call, and
     // end-bracket cost (see CudaLinkOutTOP.cpp's Step 5 comment for the shared
     // rationale). 'workEnd' is captured just before the closing brace and read again
     // immediately after it; every early-return path below exits copyFrame() entirely
-    // before the post-block myEndUs line, so it's never read unset.
+    // before the post-block myNode.end_us line, so it's never read unset.
     const auto beginStart = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point workEnd;
     {
         cudalink::common::CudaOpScope cudaOps(myContext);
         const auto beginEnd = std::chrono::steady_clock::now();
-        myBeginUs = std::chrono::duration<float, std::micro>(beginEnd - beginStart).count();
+        myNode.begin_us = std::chrono::duration<float, std::micro>(beginEnd - beginStart).count();
         if (!cudaOps) {
             myNode.error = "beginCUDAOperations failed";
             return;
@@ -835,13 +818,14 @@ void CudaLinkInTOP::copyFrame(const OutputPlan& plan, const TD::OP_CUDAArrayInfo
         if (timersArmed) {
             myCopyTimer.recordStop(copyTimerIdx, myStream); // event C
         }
-        // myCopyUs below stays CPU-side enqueue cost only (the copy itself is async on
+        // myNode.copy_us below stays CPU-side enqueue cost only (the copy itself is async on
         // myStream); the true GPU-side numbers are the event_wait_us/gpu_copy_us pair
         // recorded just above.
         workEnd = std::chrono::steady_clock::now();
-        myCopyUs = std::chrono::duration<float, std::micro>(workEnd - beginEnd).count();
+        myNode.copy_us = std::chrono::duration<float, std::micro>(workEnd - beginEnd).count();
     }
-    myEndUs = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - workEnd).count();
+    myNode.end_us =
+        std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - workEnd).count();
 }
 
 // ---------------------------------------------------------------------------
@@ -897,22 +881,14 @@ void CudaLinkInTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs,
         // Updated only after a successful copy, so the Info values never describe a frame that
         // is not shown.
         recordShownFrame(*look);
-        ++myFrameCount;
+        ++myNode.frames;
         myNode.status = std::to_string(plan->outSize.w) + "x" + std::to_string(plan->outSize.h) +
                         (plan->convert ? " (converted)" : "");
     } catch (...) {
         // No exception ever crosses the ABI.
         myNode.error = "unexpected exception in execute()";
     }
-    myCookUs = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - cookStart).count();
-
-    // Periodic bench log (Debug-gated, every 97 frames -- mirrors CudaLinkOutTOP's
-    // cadence): gives an offline avg cook_us/copy_us/begin_us/end_us number without
-    // needing to wire and eyeball an Info CHOP live.
-    if (myDebugLog.enabled()) {
-        myBench.record(myCookUs, myCopyUs, myBeginUs, myEndUs, myEventWaitUs, "event_wait_us", myGpuCopyUs,
-                       "gpu_copy_us", myFrameCount, myDebugLog);
-    }
+    myNode.end_cook(cookStart, {"event_wait_us", myEventWaitUs}, {"gpu_copy_us", myGpuCopyUs});
 }
 
 // ---------------------------------------------------------------------------
@@ -929,25 +905,25 @@ void CudaLinkInTOP::getInfoCHOPChan(int32_t index, TD::OP_InfoCHOPChan* chan, vo
         switch (index) {
             case 0:
                 chan->name->setString("frames");
-                chan->value = info_chop_counter(myFrameCount);
+                chan->value = info_chop_counter(myNode.frames);
                 break;
             case 1:
                 chan->name->setString("cook_us");
-                chan->value = myCookUs;
+                chan->value = myNode.cook_us;
                 break;
             case 2:
                 chan->name->setString("copy_us");
-                chan->value = myCopyUs;
+                chan->value = myNode.copy_us;
                 break;
             case 3:
                 // beginCUDAOperations() cost (CudaOpScope construction).
                 chan->name->setString("begin_us");
-                chan->value = myBeginUs;
+                chan->value = myNode.begin_us;
                 break;
             case 4:
                 // endCUDAOperations() cost (~CudaOpScope() destructor).
                 chan->name->setString("end_us");
-                chan->value = myEndUs;
+                chan->value = myNode.end_us;
                 break;
             case 5:
                 chan->name->setString("write_idx");
@@ -1090,33 +1066,25 @@ void CudaLinkInTOP::getInfoDATEntries(int32_t index, int32_t, TD::OP_InfoDATEntr
 }
 
 void CudaLinkInTOP::getErrorString(TD::OP_String* error, void*) {
-    // string copy/setString() may allocate; a std::bad_alloc must not cross the ABI.
+    // the text calls may allocate; a std::bad_alloc must not cross the ABI.
     try {
-        error->setString(myNode.error.c_str());
-        if (!myNode.error.empty()) {
-            myNode.error_read(myFrameCount);
-            debugLog("ERROR: " + myNode.last_error());
-        }
+        myNode.show_error(error);
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
     }
 }
 
 void CudaLinkInTOP::getWarningString(TD::OP_String* warning, void*) {
-    // string copy/setString() may allocate; a std::bad_alloc must not cross the ABI.
+    // the text calls may allocate; a std::bad_alloc must not cross the ABI.
     try {
-        if (!myNode.warning.empty()) {
-            debugLog("WARNING: " + myNode.warning);
-        }
-        warning->setString(myNode.warning.c_str());
-        myNode.warning.clear();
+        myNode.show_warning(warning);
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
     }
 }
 
 void CudaLinkInTOP::getInfoPopupString(TD::OP_String* info, void*) {
-    // string copy/setString() may allocate; a std::bad_alloc must not cross the ABI.
+    // the text calls may allocate; a std::bad_alloc must not cross the ABI.
     try {
-        info->setString(myNode.status.c_str());
+        myNode.show_status(info);
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
     }
 }

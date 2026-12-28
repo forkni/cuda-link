@@ -13,12 +13,10 @@
 #include "CPlusPlus_Common.h"
 #include "TOP_CPlusPlusBase.h"
 
-#include "../common/bench_accumulator.h"
 #include "../common/common_page_td.h"
-#include "../common/debug_log.h"
 #include "../common/gpu_timer.h"
+#include "../common/node_shell.h"
 #include "../common/raii_handles.h"
-#include "../core/node_status.h"
 #include "../core/retire_queue.h"
 #include "../core/ring_writer.h"
 #include "../core/sender_admission.h"
@@ -97,18 +95,11 @@ private:
     // TOP may start.
     bool admitted(const cudalink::core::Admission& answer);
 
-    // Debug-gated diagnostics: neither the error/warning badges nor GPU% are enough to
-    // diagnose a transient failure (see NodeStatus::last_error() for the error that stays,
-    // and this for the deeper opt-in trace). Forwards to myDebugLog,
-    // which handles the lazy file-open/gating itself; this wrapper just supplies the
-    // current frame number so call sites don't have to.
-    void debugLog(const std::string& msg) { myDebugLog.log(msg, myFrameCount); }
-
     TD::TOP_Context* myContext;
     cudaStream_t myStream = nullptr;
 
-    // What this node tells its user, and the fatal error that stops it.
-    cudalink::core::NodeStatus myNode{"Idle"};
+    // Error, warning, status, the fatal error that stops this node, frame count, cook times, log.
+    cudalink::common::NodeShell myNode{"Idle", "cudalink_out_top_debug.log"};
 
     // Cached parameter values for the change-detection diff above.
     bool myFirstCook = true;
@@ -152,29 +143,6 @@ private:
     // only; freed in teardown), and whether the last cook took that path (Info CHOP).
     cudalink::common::ScratchBuffer myConvertScratch;
     bool myConverted = false;
-
-    bool myInitNoteLogged = false;
-
-    // Debug-gated diagnostics (see debugLog()). Enabled state is refreshed once per cook
-    // from Parameters::evalDebug() so reallocate()/teardown() can check it without needing
-    // OP_Inputs threaded through.
-    cudalink::common::DebugLogger myDebugLog{"cudalink_out_top_debug.log"};
-
-    // Stats (Info CHOP channels): frames, cook_us, copy_us, begin_us, end_us,
-    // write_idx, num_slots.
-    uint64_t myFrameCount = 0;
-    float myCookUs = 0.0f;
-    float myCopyUs = 0.0f;
-
-    // myCopyUs measures only the CUDA-call enqueues inside the CUDA-ops bracket;
-    // myBeginUs/myEndUs separately time entering/leaving that bracket
-    // (beginCUDAOperations()/endCUDAOperations()) so the two costs can be told apart.
-    float myBeginUs = 0.0f;
-    float myEndUs = 0.0f;
-
-    // Periodic bench-log accumulator (Debug-gated, reported every 97 frames -- matches the
-    // Python exporter's reporting cadence). Shared with CudaLinkInTOP (see bench_accumulator.h).
-    cudalink::common::BenchAccumulator myBench;
 
     // Debug-gated GPU-side timing (see gpu_timer.h): the CPU-side channels above only time
     // async enqueues, so the actual GPU copy cost (4x bigger on float32) is invisible to them.

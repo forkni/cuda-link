@@ -29,7 +29,7 @@ public:
     enum class Kind : uint8_t { NewFrame, NoFrame, VersionChanged, Rescued };
 
     // Call once per classified cook (any Kind), only from inside the caller's own
-    // `if (myDebugLog.enabled())` gate -- mirrors BenchAccumulator::record()'s contract.
+    // `if (myNode.debug())` gate -- mirrors BenchAccumulator::record()'s contract.
     // Every kWindowSize cooks, emits one "cadence: ..." line via 'logger' and resets.
     void tally(Kind kind, uint64_t frameCount, DebugLogger& logger) {
         ++myTotal;

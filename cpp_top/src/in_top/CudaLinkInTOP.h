@@ -14,15 +14,13 @@
 #include "CPlusPlus_Common.h"
 #include "TOP_CPlusPlusBase.h"
 
-#include "../common/bench_accumulator.h"
 #include "../common/cadence_counters.h"
 #include "../common/common_page_td.h"
-#include "../common/debug_log.h"
 #include "../common/gpu_timer.h"
+#include "../common/node_shell.h"
 #include "../common/process_watch.h"
 #include "../common/raii_handles.h"
 #include "../common/sender_directory_win.h"
-#include "../core/node_status.h"
 #include "../core/sender_connection.h"
 
 class CudaLinkInTOP : public TD::TOP_CPlusPlusBase {
@@ -106,8 +104,6 @@ private:
     // Reads the last GPU times and says whether this cook records new ones (Debug only).
     bool armGpuTimers();
 
-    void logInitNoteOnce();
-
     // Counts the answer of this cook for the cadence log and channels (Debug only).
     void tallyCadence(const cudalink::core::Look& look);
 
@@ -119,17 +115,11 @@ private:
     // once for each start of a sender; on failure (myNode.error set) the next frame tries again.
     bool openSlotHandles();
 
-    // Debug-gated diagnostics: the receiver's own transient error badge (e.g. during a
-    // sender format/resolution switch) can disappear before it's read, so this gives an
-    // opt-in persistent trace. Forwards to myDebugLog, which handles the lazy
-    // file-open/gating itself; this wrapper just supplies the current frame number.
-    void debugLog(const std::string& msg) { myDebugLog.log(msg, myFrameCount); }
-
     TD::TOP_Context* myContext;
     cudaStream_t myStream = nullptr;
 
-    // What this node tells its user, and the fatal error that stops it.
-    cudalink::core::NodeStatus myNode{"Waiting for producer"};
+    // Error, warning, status, the fatal error that stops this node, frame count, cook times, log.
+    cudalink::common::NodeShell myNode{"Waiting for producer", "cudalink_in_top_debug.log"};
 
     // Cached parameter values for the change-detection diff above.
     bool myFirstCook = true;
@@ -168,31 +158,6 @@ private:
     // freed in teardown), and whether the last cook took that path (Info CHOP).
     cudalink::common::ScratchBuffer myConvertScratch;
     bool myConverted = false;
-
-    bool myInitNoteLogged = false;
-
-    // Debug-gated diagnostics (see debugLog()). Enabled state is refreshed once per cook
-    // from Parameters::evalDebug() so other methods don't need OP_Inputs threaded through.
-    cudalink::common::DebugLogger myDebugLog{"cudalink_in_top_debug.log"};
-
-    // Stats (Info CHOP channels): frames, cook_us, copy_us, write_idx/read_slot,
-    // ipc_version, and num_slots (a read-only receiver-side display -- surfaced here, not
-    // as a parameter, since the Custom TOP API has no mechanism for a plugin to write a
-    // parameter's displayed value).
-    uint64_t myFrameCount = 0;
-    float myCookUs = 0.0f;
-    float myCopyUs = 0.0f;
-
-    // myCopyUs measures only the wait-event + D2D-copy enqueue inside the CUDA-ops
-    // bracket; myBeginUs/myEndUs separately time entering/leaving that bracket
-    // (beginCUDAOperations()/endCUDAOperations()) so the two costs can be told apart.
-    float myBeginUs = 0.0f;
-    float myEndUs = 0.0f;
-
-    // Periodic bench-log accumulator (Debug-gated, reported every 97 frames -- mirrors
-    // CudaLinkOutTOP's cadence so sender and receiver logs line up for a side-by-side
-    // comparison). Shared with CudaLinkOutTOP (see bench_accumulator.h).
-    cudalink::common::BenchAccumulator myBench;
 
     // Debug-gated GPU-side timing (see gpu_timer.h). myWaitTimer brackets the
     // cudaStreamWaitEvent on the producer's interprocess ready-event -- event_wait_us is
