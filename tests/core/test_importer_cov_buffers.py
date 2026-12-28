@@ -384,6 +384,7 @@ class _HeldCUDA(FakeCUDAAdapter):
     def free_host(self, ptr: object) -> None:
         assert ptr.value in self._host_allocs, "free_host() of a block that is not held"
         super().free_host(ptr)
+        self._count("free_host")
 
     def host_register(self, ptr: int, size: int, flags: int = 0) -> None:
         self._count("host_register")
@@ -391,6 +392,19 @@ class _HeldCUDA(FakeCUDAAdapter):
 
     def host_unregister(self, ptr: int) -> None:
         self.registered.remove(ptr)
+        self._count("host_unregister")
+
+    def stream_synchronize(self, stream: object) -> None:
+        super().stream_synchronize(stream)
+        self._count("stream_synchronize")
+
+    def ipc_close_mem_handle(self, dev_ptr: object) -> None:
+        super().ipc_close_mem_handle(dev_ptr)
+        self._count("ipc_close_mem_handle")
+
+    def destroy_event(self, event: object) -> None:
+        super().destroy_event(event)
+        self._count("destroy_event")
 
 
 @pytest.mark.parametrize(
@@ -573,6 +587,143 @@ def test_get_frame_numpy_gives_a_frame_after_a_refused_allocation(allow_pageable
 
     assert imp.get_frame_numpy().outcome is ImportOutcome.NEW_FRAME
     imp._numpy.close()
+
+
+class _BusyCUDA(_HeldCUDA):
+    """Copies run until their stream is synchronized. Memory of a running copy must not go away.
+
+    ``interrupt_at`` is the number of the wait (from 1) in which Ctrl+C comes.
+    """
+
+    def __init__(self, interrupt_at: int) -> None:
+        super().__init__()
+        self.interrupt_at = interrupt_at
+        self.waits = 0
+        self.busy: list[object] = []
+
+    def memcpy_async(self, dst: object, src: object, count: int, kind: int, stream: object) -> None:  # noqa: ARG002
+        self.busy.append(stream)
+
+    def stream_synchronize(self, stream: object) -> None:
+        self.waits += 1
+        if self.waits == self.interrupt_at:
+            raise KeyboardInterrupt
+        self.busy = [s for s in self.busy if s is not stream]
+
+    def free_host(self, ptr: object) -> None:
+        assert not self.busy, "a copy still writes to the freed host buffer"
+        super().free_host(ptr)
+
+    def host_unregister(self, ptr: int) -> None:
+        assert not self.busy, "a copy still writes to the unregistered host buffer"
+        super().host_unregister(ptr)
+
+    def ipc_close_mem_handle(self, dev_ptr: object) -> None:
+        assert not self.busy, "a copy still reads from the closed IPC memory"
+        super().ipc_close_mem_handle(dev_ptr)
+
+
+@pytest.mark.parametrize("fail_at", [{}, {"malloc_host_alloc": {1}}], ids=["pinned", "registered"])
+@pytest.mark.parametrize("interrupt_at", [1, 2, 3], ids=["first-wait", "second-wait", "last-wait"])
+def test_close_after_ctrl_c_waits_for_the_copies_of_all_streams(
+    interrupt_at: int, fail_at: dict[str, set[int]]
+) -> None:
+    cuda = _BusyCUDA(interrupt_at)
+    cuda.fail_at = fail_at
+    imp = make_connected_importer(shape=(8, 8, 4), with_numpy=False)
+    imp._conn.cuda = cuda
+    imp._numpy = NumpyBuffers.build(imp._conn, _fmt((8, 8, 4)), num_streams=3, allow_pageable=True)
+    assert len(imp._numpy.chunk_plan) == 3
+
+    with pytest.raises(KeyboardInterrupt):
+        imp.get_frame_numpy()
+    assert cuda.busy
+    imp.close()
+
+    assert cuda.held == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "pipelined"),
+    [
+        pytest.param({"free_host": {1}}, False, id="pinned"),
+        pytest.param({"free_host": {2}}, True, id="back-pinned"),
+        pytest.param({"malloc_host_alloc": {1}, "host_unregister": {1}}, False, id="registered"),
+        pytest.param({"destroy_stream": {1}}, False, id="second-stream"),
+        pytest.param({"destroy_stream": {2}}, False, id="primary-stream"),
+        pytest.param({"stream_synchronize": {1}}, False, id="wait"),
+    ],
+)
+def test_get_frame_numpy_gives_a_frame_after_a_failed_release_of_the_old_buffers(
+    fail_at: dict[str, set[int]], pipelined: bool
+) -> None:
+    cuda = _HeldCUDA(fail_at)
+    old = _built_numpy_buffers(cuda, num_streams=2, pipelined=pipelined, allow_pageable=True)
+    imp = make_connected_importer(shape=(8, 8, 4), numpy=old)  # needs_rebuild() -> True
+    imp._conn.cuda = cuda
+    cuda.memcpy_async = MagicMock()  # the slot of the fake connection has no memory
+
+    assert imp.get_frame_numpy().outcome is ImportOutcome.NEW_FRAME
+    assert imp._numpy.buffer.shape == (8, 8, 4)
+    imp._numpy.close()
+
+
+def test_a_frame_of_a_failed_pipelined_copy_does_not_go_out_later() -> None:
+    """Another Importer on this thread can clear the error before the next call."""
+    cuda = _HeldCUDA({"stream_synchronize": {1}})
+    imp = make_connected_importer(shape=(8, 8, 4), with_numpy=False)
+    imp._conn.cuda = cuda
+    cuda.memcpy_async = MagicMock()
+    imp._numpy = NumpyBuffers.build(imp._conn, _fmt((8, 8, 4)), num_streams=1, pipelined=True)
+    backend = _NumpyBackend(imp)
+    assert backend.materialize(imp._conn, 0) is None  # the first copy
+    with pytest.raises(RuntimeError, match="injected"):
+        backend.materialize(imp._conn, 0)
+
+    cuda.clear_last_error()
+
+    assert backend.materialize(imp._conn, 0) is None  # a new first copy
+    assert backend.materialize(imp._conn, 0) is not None
+    imp.close()
+
+
+@pytest.mark.parametrize("interrupt_at", [1, 2, 3], ids=["third-stream", "second-stream", "primary-stream"])
+def test_close_after_ctrl_c_in_close_uses_no_destroyed_stream(interrupt_at: int) -> None:
+    cuda = _HeldCUDA()
+    nb = _built_numpy_buffers(cuda, num_streams=3)
+    destroyed: list[object] = []
+
+    def destroy(stream: object) -> None:
+        assert not any(stream is s for s in destroyed), "destroyed twice"
+        destroyed.append(stream)
+        if len(destroyed) == interrupt_at:
+            raise KeyboardInterrupt
+
+    def synchronize(stream: object) -> None:
+        assert not any(stream is s for s in destroyed), "wait on a destroyed stream"
+
+    cuda.destroy_stream = destroy
+    cuda.stream_synchronize = synchronize
+    with pytest.raises(KeyboardInterrupt):
+        nb.close()
+
+    nb.close()
+
+    assert len(destroyed) == 3
+
+
+@pytest.mark.parametrize("call", ["ipc_close_mem_handle", "destroy_event"], ids=["memory", "event"])
+def test_a_failed_release_of_the_ipc_handles_leaves_no_error_latched(call: str) -> None:
+    """At a restart of the sender: the next good frame must not raise."""
+    cuda = _HeldCUDA({call: {1}})
+    conn, _, _ = make_fake_ipc_connection(num_slots=2, with_events=True)
+    conn.cuda = cuda
+
+    conn.close_ipc_handles()
+
+    assert cuda.calls[call] == 2
+    assert conn.dev_ptrs == conn.ipc_events == [None, None]
+    assert cuda.peek_last_error() == 0
 
 
 # ---------------------------------------------------------------------------

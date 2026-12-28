@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frames still raised "The CUDA context is poisoned", and so did each frame of the fallback of
   `allow_pageable_fallback=True`. Now a failed call releases all that it made, the next call tries again,
   and the fallback works.
+- **A failed connect or release no longer breaks later frames of `get_frame_numpy()`.** When a connect
+  attempt could not open the GPU memory of a sender, or when the release of an old buffer or of the
+  sender's memory failed, CUDA kept the error. Each later frame then raised "The CUDA context is poisoned".
+  A CUDA context that is really broken still raises.
+- **`close()` waits for all copy streams of `get_frame_numpy()`.** With two or more streams
+  (`CUDALINK_D2H_STREAMS`, `ImportPolicy.d2h_num_streams`) it waited for the first one only. After Ctrl+C in
+  a copy, it could free the frame buffer, or close the sender's memory, while another stream still copied.
 - **The C++ In TOP shows that it stopped after a fatal CUDA error.** The Info DAT row `status` kept the
   text of the last good cook, for example the size of the frame. Now it is `Stopped: fatal CUDA error`, as
   on the Out TOP.

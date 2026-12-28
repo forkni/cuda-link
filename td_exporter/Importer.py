@@ -410,6 +410,7 @@ class IPCConnection:
                     logger.info("Closed IPC handle for slot %d", slot)
                 except (RuntimeError, OSError) as e:
                     logger.error("Error closing IPC handle for slot %d: %s", slot, e)
+                    _clear_handled_error(self.cuda)
                 self.dev_ptrs[slot] = None
 
         for slot, event in enumerate(self.ipc_events):
@@ -419,6 +420,7 @@ class IPCConnection:
                     logger.info("Destroyed IPC event for slot %d", slot)
                 except (RuntimeError, OSError) as e:
                     logger.error("Error destroying event for slot %d: %s", slot, e)
+                    _clear_handled_error(self.cuda)
                 self.ipc_events[slot] = None
 
         # R2: close doorbell handle alongside IPC handles
@@ -563,8 +565,18 @@ def _clear_handled_error(cuda: ImporterCudaPort) -> None:
     CUDA keeps the code of a failed call, so check_sticky_error() would raise for each later
     good frame. An error of a broken context comes back at the next CUDA call.
     """
-    with contextlib.suppress(RuntimeError, OSError):
+    with contextlib.suppress(RuntimeError, OSError, AttributeError):
         cuda.clear_last_error()
+
+
+def _destroy_stream(cuda: ImporterCudaPort, stream: object) -> None:
+    """Destroy a D2H stream. A CUDA failure is only logged."""
+    try:
+        cuda.destroy_stream(stream)
+        logger.debug("Destroyed D2H stream")
+    except (RuntimeError, OSError) as e:
+        logger.debug("D2H stream destroy skipped (context gone): %s", e)
+        _clear_handled_error(cuda)
 
 
 @dataclass
@@ -655,6 +667,7 @@ class _HostBuffer:
                 logger.debug(
                     "free_host(back) skipped: %s" if self.is_back else "free_host skipped (context gone): %s", e
                 )
+                _clear_handled_error(self.cuda)
             self.pinned_ptr = None
             self.array = None  # a view into the freed block
         if self.registered:
@@ -662,6 +675,7 @@ class _HostBuffer:
                 self.cuda.host_unregister(self.array.ctypes.data)
             except (RuntimeError, OSError) as e:
                 logger.debug("host_unregister(back) failed: %s" if self.is_back else "host_unregister failed: %s", e)
+                _clear_handled_error(self.cuda)
             self.registered = False
 
 
@@ -766,8 +780,7 @@ class NumpyBuffers:
             if back is not None:
                 back.release()
             for stream in d2h_streams:
-                with contextlib.suppress(RuntimeError, OSError):
-                    cuda.destroy_stream(stream)
+                _destroy_stream(cuda, stream)
             if isinstance(e, (RuntimeError, OSError)):  # a CUDA call failed
                 _clear_handled_error(cuda)
             raise
@@ -784,19 +797,24 @@ class NumpyBuffers:
     def drain(self) -> None:
         """Block until every enqueued D2H copy completes. Best-effort, idempotent.
 
-        Pipelined mode leaves one async copy in flight after each materialize();
+        Pipelined mode leaves one async copy in flight after each materialize(), and an
+        exception (Ctrl+C) in the other mode can leave one on each stream;
         callers must drain before freeing the pinned destination (close) or
         closing the IPC source mapping (Importer._leave_ring) — otherwise the
         copy can still be running when its endpoint is released (CUDA 719-class
         source-lifetime race).
         """
-        if self.primary_stream is not None:
-            with contextlib.suppress(RuntimeError, OSError):
-                self.cuda.stream_synchronize(self.primary_stream)
+        for stream in (self.primary_stream, *self.d2h_streams[1:]):  # d2h_streams[0] is the primary
+            if stream is not None:
+                try:
+                    self.cuda.stream_synchronize(stream)
+                except (RuntimeError, OSError) as e:
+                    logger.debug("Wait for the D2H copy failed: %s", e)
+                    _clear_handled_error(self.cuda)
 
     def close(self) -> None:
         """Idempotent teardown: free pinned allocation, destroy streams."""
-        self.drain()  # in-flight pipelined copy writes into the buffer freed below
+        self.drain()  # a copy in flight writes into the buffers freed below
         self.front.release()
         if self.front.array is None:
             # Drop the numpy view that aliases the now-freed CUDA-pinned allocation.
@@ -806,21 +824,17 @@ class NumpyBuffers:
             self.buffer = None
             self.buffer_ptr = None  # precomputed pointer into freed allocation — clear it
 
-        for i, stream in enumerate(self.d2h_streams):
-            if i == 0:
-                continue  # primary_stream destroyed below
+        # Each stream leaves the object before its destroy: after an interrupt here, the next
+        # close() must not use a destroyed stream.
+        while len(self.d2h_streams) > 1:
+            stream = self.d2h_streams.pop()
             if stream is not None:
-                with contextlib.suppress(RuntimeError, OSError):
-                    self.cuda.destroy_stream(stream)
-        self.d2h_streams.clear()
+                _destroy_stream(self.cuda, stream)
+        self.d2h_streams.clear()  # [0] is primary_stream
 
-        if self.primary_stream is not None:
-            try:
-                self.cuda.destroy_stream(self.primary_stream)
-                logger.debug("Destroyed D2H stream")
-            except (RuntimeError, OSError) as e:
-                logger.debug("D2H stream destroy skipped (context gone): %s", e)
-            self.primary_stream = None
+        primary, self.primary_stream = self.primary_stream, None
+        if primary is not None:
+            _destroy_stream(self.cuda, primary)
 
         if self.back is not None:
             self.back.release()
@@ -1290,8 +1304,10 @@ class ReceiverSession:
             self._consumer.accept(fmt)
             self._open_slots(conn)
             self._consumer.attach(conn, fmt)
-        except BaseException:
+        except BaseException as e:
             self._close_ring(conn)
+            if isinstance(e, (RuntimeError, OSError)):  # a CUDA call failed, for example the open of a handle
+                _clear_handled_error(cuda)
             raise
         self.conn, self.fmt = conn, fmt
         # A sender counts write_idx from scratch at each start: with the index of the ring before
@@ -1578,7 +1594,11 @@ class _NumpyBackend:
                     return None  # get_frame_numpy surfaces as NO_FRAME
                 # Steady state: sync the previous call's copy (now in nb.buffer = front),
                 # enqueue this call's copy into nb.back_buffer, then return front.
-                conn.cuda.stream_synchronize(nb.primary_stream)
+                try:
+                    conn.cuda.stream_synchronize(nb.primary_stream)
+                except (RuntimeError, OSError):
+                    nb.priming = True  # the buffer of the failed copy must not go out later as a frame
+                    raise
                 conn.cuda.memcpy_async(
                     dst=nb.back_buffer_ptr,
                     src=conn.dev_ptrs[read_slot],
