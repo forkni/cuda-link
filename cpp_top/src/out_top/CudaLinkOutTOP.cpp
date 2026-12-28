@@ -208,17 +208,12 @@ CudaLinkOutTOP::CudaLinkOutTOP(const TD::OP_NodeInfo*, TD::TOP_Context* context)
     // here; see cuda_device_session.h for the receiver's non-priority policy.
     const cudalink::common::CudaDeviceSession session(context, /*highPriorityStream=*/true);
     myStream = session.stream;
-    myError = session.error;
-    myFatal = session.fatal;
-    if (myFatal) {
-        myFatalError = session.error;
-    }
-    myInitNote = session.note;
+    myNode.start(session.error, session.fatal, session.note);
 }
 
 CudaLinkOutTOP::~CudaLinkOutTOP() {
     // A destructor is implicitly noexcept -- anything escaping here (e.g. a std::string
-    // std::bad_alloc from teardown()'s debugLog()/myError plumbing) would call
+    // std::bad_alloc from teardown()'s debugLog()/myNode.error plumbing) would call
     // std::terminate() and crash the whole TD host process, not just this plugin. Same ABI
     // fence discipline as the other catch (...) sites in this file.
     try {
@@ -360,7 +355,7 @@ void CudaLinkOutTOP::teardown() {
     myWidth = 0;
     myHeight = 0;
     myWriteIdx = 0;
-    myStatus = "Idle";
+    myNode.status = "Idle";
     debugLog("teardown: complete");
 }
 
@@ -383,7 +378,7 @@ void CudaLinkOutTOP::freeRetiredRings() {
     }
     const auto freeStart = std::chrono::steady_clock::now();
     // Non-fatal: every ring is let go regardless of a single slot's failure. Logged only
-    // (Debug-gated) so a stuck/corrupted event doesn't silently vanish, but myError is never
+    // (Debug-gated) so a stuck/corrupted event doesn't silently vanish, but myNode.error is never
     // latched here -- this is not actionable by the user, and a new ring may already be live.
     for (const RetiredRing& ring : due) {
         for (auto* evt : ring.events) {
@@ -419,12 +414,12 @@ bool CudaLinkOutTOP::admitted(const Admission& answer) {
             if (answer.first_refusal) {
                 debugLog("refused: " + answer.text);
             }
-            myError = answer.text;
-            myStatus = "Refused: name in use";
+            myNode.error = answer.text;
+            myNode.status = "Refused: name in use";
             return false;
         case Admission::State::Waiting:
-            myWarning = answer.text;
-            myStatus = "Waiting for the name";
+            myNode.warning = answer.text;
+            myNode.status = "Waiting for the name";
             return false;
     }
     return false;
@@ -438,7 +433,7 @@ bool CudaLinkOutTOP::openSegment(const char* name, const SHMLayout& layout,
     HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, sz.HighPart, sz.LowPart,
                                   wname.c_str());
     if (!m) {
-        myError = "CreateFileMappingW failed";
+        myNode.error = "CreateFileMappingW failed";
         return false;
     }
     // CreateFileMappingW returns a handle to an *existing* section (rather than failing) when a
@@ -448,7 +443,7 @@ bool CudaLinkOutTOP::openSegment(const char* name, const SHMLayout& layout,
     void* v = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     if (!v) {
         CloseHandle(m);
-        myError = "MapViewOfFile failed";
+        myNode.error = "MapViewOfFile failed";
         return false;
     }
     segment = cudalink::common::ShmViewGuard(m, static_cast<uint8_t*>(v));
@@ -527,8 +522,8 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
     debugLog("reallocate: sizing data=" + std::to_string(bufferSize) + " alloc=" + std::to_string(allocSize));
 
     NewRing ring;
-    myError = allocateRing(ring, numSlots, allocSize);
-    if (!myError.empty()) {
+    myNode.error = allocateRing(ring, numSlots, allocSize);
+    if (!myNode.error.empty()) {
         return false;
     }
 
@@ -548,8 +543,8 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
     // ring_writer::commit_version's release store is the only thing that makes this
     // visible.
     write_init_header(view, layout, static_cast<uint32_t>(numSlots), GetCurrentProcessId());
-    myError = exportRing(ring, view, layout);
-    if (!myError.empty()) {
+    myNode.error = exportRing(ring, view, layout);
+    if (!myNode.error.empty()) {
         return false;
     }
 
@@ -567,7 +562,7 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
         const std::wstring wDoorbell = cudalink::core::doorbell_event_name(name);
         HANDLE db = CreateEventW(nullptr, FALSE, FALSE, wDoorbell.c_str());
         if (!db) {
-            myWarning = "doorbell CreateEventW failed; consumer will fall back to poll-sleep";
+            myNode.warning = "doorbell CreateEventW failed; consumer will fall back to poll-sleep";
         }
         myDoorbellHandle = db; // may remain null on failure -- SetEvent calls check for null (best-effort)
     }
@@ -634,38 +629,12 @@ bool CudaLinkOutTOP::reallocate(uint32_t width, uint32_t height, const WireForma
 void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs, void*) {
     const auto cookStart = std::chrono::steady_clock::now();
     try {
-        myWarning.clear();
-
-        // Once a fatal CUDA error has latched (ctor's device/IPC checks, or a
-        // CUDALINK_CUDA_CHECK_FATAL failure below), stop retrying CUDA calls every cook --
-        // the stream/context may now be corrupted for the rest of the process. Recreating
-        // this node (or restarting TD) is the only recovery; cudaDeviceReset() is not an
-        // option (it would tear down TD's own CUDA state too).
-        if (myFatal) {
-            // Keep the error that latched (the constructor stores its own reason in
-            // myFatalError). This check runs before myError.clear(): if TD did not call
-            // getErrorString() after the failing cook, myError still holds the failing call's
-            // message. If it did, getErrorString() moved that message to myLastError and
-            // cleared myError. Earlier, only myLastError was read, so a cook without
-            // getErrorString() in between gave an empty or stale cause, or the latch text twice.
-            if (myFatalError.empty()) {
-                if (!myError.empty()) {
-                    myFatalError = myError;
-                } else if (!myLastError.empty()) {
-                    myFatalError = myLastError;
-                } else {
-                    myFatalError = "unknown error";
-                }
-            }
-            myError = "fatal CUDA error latched: " + myFatalError +
-                      " -- recreate this node or restart TouchDesigner to recover";
+        if (!myNode.begin_cook()) {
             // This TOP publishes nothing more, so it must not keep the name from the node
             // that replaces it. Does nothing after the first time.
             closeSegment();
-            myStatus = "Stopped: fatal CUDA error";
             return;
         }
-        myError.clear();
 
         // Before the Active gate: a TOP that is not Active cooks on and must free them too.
         freeRetiredRings();
@@ -677,42 +646,42 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
         // capability probe, WDDM/TCC support-envelope note, ...). myDebugLog isn't enabled
         // yet at construction time (the Debug toggle is only readable via OP_Inputs, which
         // the ctor doesn't have), so this is deferred to the first cook, right after
-        // checkParameterChanges() has refreshed myDebugLog's enabled state above. myInitNote
+        // checkParameterChanges() has refreshed myDebugLog's enabled state above. myNode.init_note()
         // itself is left intact (not cleared) so it stays reachable via the init_note Info
         // DAT row for the rest of this instance's lifetime.
         if (!myInitNoteLogged) {
             myInitNoteLogged = true;
-            if (!myInitNote.empty()) {
-                debugLog("init: " + myInitNote);
+            if (!myNode.init_note().empty()) {
+                debugLog("init: " + myNode.init_note());
             }
         }
 
         if (!Parameters::evalActive(inputs)) {
-            myStatus = "Idle";
+            myNode.status = "Idle";
             return;
         }
         // Without a segment, the status is about this cook only: an earlier refusal must not
         // stay on show when the input is gone or the start fails.
         if (!myShmView) {
-            myStatus = "Idle";
+            myNode.status = "Idle";
         }
 
         // Step 2: read the input TOP + map its pixel format.
         const TD::OP_TOPInput* in = inputs->getInputTOP(0);
         if (!in) {
-            myWarning = "no input connected";
+            myNode.warning = "no input connected";
             return;
         }
         const WireFormat fmt = mapFromPixelFormat(in->textureDesc.pixelFormat);
         if (!fmt.supported) {
-            myWarning = "unsupported input pixel format (id=" +
-                        std::to_string(static_cast<int>(in->textureDesc.pixelFormat)) + ")";
+            myNode.warning = "unsupported input pixel format (id=" +
+                             std::to_string(static_cast<int>(in->textureDesc.pixelFormat)) + ")";
             return;
         }
         const uint32_t width = in->textureDesc.width;
         const uint32_t height = in->textureDesc.height;
         if (width == 0 || height == 0) {
-            myWarning = "input has zero-sized geometry";
+            myNode.warning = "input has zero-sized geometry";
             return;
         }
 
@@ -731,9 +700,9 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
         }
         const WireFormat targetFmt = mapFromPixelFormat(target.pixelFormat);
         if (!targetFmt.supported) {
-            myError = std::string("Common page Pixel Format ") +
-                      cudalink::common::pixelFormatName(target.pixelFormat) +
-                      " has no wire format; pick another Pixel Format";
+            myNode.error = std::string("Common page Pixel Format ") +
+                           cudalink::common::pixelFormatName(target.pixelFormat) +
+                           " has no wire format; pick another Pixel Format";
             return;
         }
         const uint32_t outW = target.width;
@@ -744,8 +713,8 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
         if (convertFormat &&
             std::strcmp(cudalink::common::pixelFormatName(target.pixelFormat),
                         cudalink::common::pixelFormatName(in->textureDesc.pixelFormat)) != 0) {
-            myWarning = cudalink::common::formatConvertWarning("input", in->textureDesc.pixelFormat,
-                                                               target.pixelFormat);
+            myNode.warning = cudalink::common::formatConvertWarning("input", in->textureDesc.pixelFormat,
+                                                                    target.pixelFormat);
         }
         myConverted = convert;
         // Read before beginCUDAOperations(): OP_Inputs may not be used inside the bracket.
@@ -771,7 +740,7 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
         if (needsAlloc) {
             const char* name = Parameters::evalIpcmemname(inputs);
             if (!name || !*name) {
-                myError = "Ipcmemname is empty";
+                myNode.error = "Ipcmemname is empty";
                 return;
             }
             // One new ring per grace period, so a slider drag through many sizes holds no
@@ -781,7 +750,7 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
                 return;
             }
             if (!reallocate(outW, outH, targetFmt, numSlots, name)) {
-                return; // myError already set
+                return; // myNode.error already set
             }
         }
 
@@ -791,7 +760,7 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
         acquireInfo.stream = myStream;
         const TD::OP_CUDAArrayInfo* arr = in->getCUDAArray(acquireInfo, nullptr);
         if (!arr) {
-            myError = "getCUDAArray failed";
+            myNode.error = "getCUDAArray failed";
             return;
         }
 
@@ -837,7 +806,7 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
             const auto beginEnd = std::chrono::steady_clock::now();
             myBeginUs = std::chrono::duration<float, std::micro>(beginEnd - beginStart).count();
             if (!cudaOps) {
-                myError = "beginCUDAOperations failed";
+                myNode.error = "beginCUDAOperations failed";
                 return;
             }
 
@@ -876,14 +845,14 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
                 cudaError_t scratchStatus = cudaSuccess;
                 void* scratch = myConvertScratch.ensure(inRowBytes * height, &scratchStatus);
                 if (scratch == nullptr) {
-                    myError = std::string("Common page scratch allocation failed: ") +
-                              cudaGetErrorString(scratchStatus);
+                    myNode.error = std::string("Common page scratch allocation failed: ") +
+                                   cudaGetErrorString(scratchStatus);
                     return;
                 }
                 CUDALINK_CUDA_CHECK_FATAL(cudaMemcpy2DFromArrayAsync(scratch, inRowBytes, arr->cudaArray, 0,
                                                                      0, inRowBytes, height,
                                                                      cudaMemcpyDeviceToDevice, myStream),
-                                          myError, myFatal);
+                                          myNode.error, myNode.fatal);
                 cudalink::core::PixelCodec inCodec =
                     cudalink::core::make_codec(fmt.format_kind, fmt.bits_per_comp, fmt.flags, fmt.num_comps);
                 inCodec.alpha_only = cudalink::common::isAlphaOnly(in->textureDesc.pixelFormat);
@@ -902,32 +871,35 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
                 const cudaError_t convertStatus =
                     cudalink::common::launchResizeConvert(src, dst, bilinear, myStream);
                 if (convertStatus != cudaSuccess) {
-                    myError = std::string("Common page convert failed: ") + cudaGetErrorString(convertStatus);
+                    myNode.error =
+                        std::string("Common page convert failed: ") + cudaGetErrorString(convertStatus);
                     if (priorStatus != cudaSuccess) {
-                        myError +=
+                        myNode.error +=
                             std::string("; an earlier CUDA call left: ") + cudaGetErrorString(priorStatus);
                     }
                     if (cudalink::common::isStickyCudaError(convertStatus)) {
-                        myFatal = true;
+                        myNode.fatal = true;
                     } else {
                         cudaGetLastError();
                     }
                     return;
                 }
                 if (priorStatus != cudaSuccess) {
-                    cudalink::common::appendWarning(myWarning, std::string("an earlier CUDA call left: ") +
-                                                                   cudaGetErrorString(priorStatus));
+                    myNode.add_warning(std::string("an earlier CUDA call left: ") +
+                                       cudaGetErrorString(priorStatus));
                 }
-                CUDALINK_CUDA_CHECK_FATAL(cudaEventRecord(mySlotEvents[slot], myStream), myError, myFatal);
+                CUDALINK_CUDA_CHECK_FATAL(cudaEventRecord(mySlotEvents[slot], myStream), myNode.error,
+                                          myNode.fatal);
             } else {
                 CUDALINK_CUDA_CHECK_FATAL(
                     cudaMemcpy2DFromArrayAsync(mySlotDevPtrs[slot], rowBytes, arr->cudaArray, 0, 0, rowBytes,
                                                myMetadata.height, cudaMemcpyDeviceToDevice, myStream),
-                    myError, myFatal);
+                    myNode.error, myNode.fatal);
                 // Record the IPC-ready event right after the IPC-slot copy, before the
                 // pass-through copy below, so the receiver's cudaStreamWaitEvent isn't delayed
                 // by work this TOP does purely for its own on-screen display.
-                CUDALINK_CUDA_CHECK_FATAL(cudaEventRecord(mySlotEvents[slot], myStream), myError, myFatal);
+                CUDALINK_CUDA_CHECK_FATAL(cudaEventRecord(mySlotEvents[slot], myStream), myNode.error,
+                                          myNode.fatal);
             }
 
             if (ipcTimerArmed) {
@@ -981,17 +953,15 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
                     myPassTimer.recordStop(passTimerIdx, myStream);
                 }
                 if (passThroughStatus != cudaSuccess) {
-                    cudalink::common::appendWarning(myWarning,
-                                                    std::string("pass-through output copy failed: ") +
-                                                        cudaGetErrorString(passThroughStatus));
+                    myNode.add_warning(std::string("pass-through output copy failed: ") +
+                                       cudaGetErrorString(passThroughStatus));
                     // Clear the per-thread slot, or the next cook's convert reports this
                     // error as its own and drops that frame. A sticky error stays set anyway
                     // and latches at the next CUDALINK_CUDA_CHECK_FATAL.
                     cudaGetLastError();
                 }
             } else {
-                cudalink::common::appendWarning(
-                    myWarning, "createCUDAArray failed (pass-through output unavailable this cook)");
+                myNode.add_warning("createCUDAArray failed (pass-through output unavailable this cook)");
             }
 
             // Deliberately no CPU-blocking cudaStreamSynchronize here. An earlier revision
@@ -1033,10 +1003,10 @@ void CudaLinkOutTOP::execute(TD::TOP_Output* output, const TD::OP_Inputs* inputs
 
         // Step 7 (stats recorded below, shared with the error path's cookUs update).
         ++myFrameCount;
-        myStatus = std::to_string(outW) + "x" + std::to_string(outH) + (convert ? " (converted)" : "");
+        myNode.status = std::to_string(outW) + "x" + std::to_string(outH) + (convert ? " (converted)" : "");
     } catch (...) {
         // No exception ever crosses the ABI.
-        myError = "unexpected exception in execute()";
+        myNode.error = "unexpected exception in execute()";
     }
     myCookUs = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - cookStart).count();
 
@@ -1142,21 +1112,21 @@ void CudaLinkOutTOP::getInfoDATEntries(int32_t index, int32_t, TD::OP_InfoDATEnt
             entries->values[1]->setString(std::to_string(myVersion).c_str());
         } else if (index == 1) {
             entries->values[0]->setString("status");
-            entries->values[1]->setString(myStatus.c_str());
+            entries->values[1]->setString(myNode.status.c_str());
         } else if (index == 2) {
             // Sticky (never auto-cleared, only overwritten) -- see getErrorString().
             // Survives across cooks, unlike the transient error badge (live-test finding).
             entries->values[0]->setString("last_error");
-            entries->values[1]->setString(myLastError.c_str());
+            entries->values[1]->setString(myNode.last_error().c_str());
         } else if (index == 3) {
             entries->values[0]->setString("last_error_frame");
-            entries->values[1]->setString(std::to_string(myLastErrorFrame).c_str());
+            entries->values[1]->setString(std::to_string(myNode.last_error_frame()).c_str());
         } else if (index == 4) {
             // Ctor-time device-session diagnostic (see the emission comment in execute()) --
             // surfaced here too so it's reachable without turning Debug on. Empty when the
             // IPC capability probe succeeded with nothing to report.
             entries->values[0]->setString("init_note");
-            entries->values[1]->setString(myInitNote.c_str());
+            entries->values[1]->setString(myNode.init_note().c_str());
         } else if (index == 5) {
             // Full 64-bit producer_frame (the Info CHOP channel shows it mod 2^24).
             entries->values[0]->setString("producer_frame");
@@ -1171,13 +1141,11 @@ void CudaLinkOutTOP::getInfoDATEntries(int32_t index, int32_t, TD::OP_InfoDATEnt
 void CudaLinkOutTOP::getErrorString(TD::OP_String* error, void*) {
     // string copy/setString() may allocate; a std::bad_alloc must not cross the ABI.
     try {
-        if (!myError.empty()) {
-            myLastError = myError;
-            myLastErrorFrame = myFrameCount;
-            debugLog("ERROR: " + myError);
+        error->setString(myNode.error.c_str());
+        if (!myNode.error.empty()) {
+            myNode.error_read(myFrameCount);
+            debugLog("ERROR: " + myNode.last_error());
         }
-        error->setString(myError.c_str());
-        myError.clear();
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
     }
 }
@@ -1185,11 +1153,11 @@ void CudaLinkOutTOP::getErrorString(TD::OP_String* error, void*) {
 void CudaLinkOutTOP::getWarningString(TD::OP_String* warning, void*) {
     // string copy/setString() may allocate; a std::bad_alloc must not cross the ABI.
     try {
-        if (!myWarning.empty()) {
-            debugLog("WARNING: " + myWarning);
+        if (!myNode.warning.empty()) {
+            debugLog("WARNING: " + myNode.warning);
         }
-        warning->setString(myWarning.c_str());
-        myWarning.clear();
+        warning->setString(myNode.warning.c_str());
+        myNode.warning.clear();
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
     }
 }
@@ -1197,7 +1165,7 @@ void CudaLinkOutTOP::getWarningString(TD::OP_String* warning, void*) {
 void CudaLinkOutTOP::getInfoPopupString(TD::OP_String* info, void*) {
     // string copy/setString() may allocate; a std::bad_alloc must not cross the ABI.
     try {
-        info->setString(myStatus.c_str());
+        info->setString(myNode.status.c_str());
     } catch (...) { // NOLINT(bugprone-empty-catch) -- deliberate ABI fence, see comment above
     }
 }

@@ -22,6 +22,7 @@
 #include "../common/process_watch.h"
 #include "../common/raii_handles.h"
 #include "../common/sender_directory_win.h"
+#include "../core/node_status.h"
 #include "../core/sender_connection.h"
 
 class CudaLinkInTOP : public TD::TOP_CPlusPlusBase {
@@ -89,24 +90,22 @@ private:
 
     // Steps of a cook up to the frame: parameter changes, the SHM mapping, the question to
     // myConnection and the slot handles. Empty when there is nothing to show; the status or
-    // myError then says why. After a frame, the handles of its slot are open.
+    // myNode.error then says why. After a frame, the handles of its slot are open.
     std::optional<cudalink::core::Look> nextFrame(const TD::OP_Inputs* inputs);
 
     // Resolves the Common page against the frame that nextFrame() found. Empty when this TOP cannot
-    // make that texture; myWarning or myError then says why.
+    // make that texture; myNode.warning or myNode.error then says why.
     struct OutputPlan;
     std::optional<OutputPlan> planOutput(TD::TOP_Output* output, const TD::OP_Inputs* inputs);
 
     // Waits for the sender's event and copies the slot myReadSlot to the output, all on myStream.
-    // Each failure sets myError.
+    // Each failure sets myNode.error.
     void copyFrame(const OutputPlan& plan, const TD::OP_CUDAArrayInfo& outputInfo);
     // The copy through the resize/convert kernel. 'rowBytes' is one row of the slot.
     void convertSlot(const OutputPlan& plan, size_t rowBytes, cudaArray* target);
     // Reads the last GPU times and says whether this cook records new ones (Debug only).
     bool armGpuTimers();
 
-    // The error text and the status of a cook after myFatal was set.
-    void reportLatchedError();
     void logInitNoteOnce();
 
     // Counts the answer of this cook for the cadence log and channels (Debug only).
@@ -117,7 +116,7 @@ private:
     void recordShownFrame(const cudalink::core::Look& look);
 
     // Opens cudaIpcMemHandle/cudaIpcEventHandle for every slot of myConnection.layout(). Called
-    // once for each start of a sender; on failure (myError set) the next frame tries again.
+    // once for each start of a sender; on failure (myNode.error set) the next frame tries again.
     bool openSlotHandles();
 
     // Debug-gated diagnostics: the receiver's own transient error badge (e.g. during a
@@ -129,17 +128,8 @@ private:
     TD::TOP_Context* myContext;
     cudaStream_t myStream = nullptr;
 
-    // Latched fatal-error flag: set once by the ctor's device/IPC-capability checks or by
-    // a CUDALINK_CUDA_CHECK_FATAL failure on the per-frame hot path. Once set,
-    // execute() short-circuits every subsequent cook instead of retrying CUDA calls against a
-    // stream/context that documented behavior says may now be corrupted for the rest of the
-    // process (cudaDeviceReset() is NOT an option here -- it destroys all CUDA resources in
-    // this process, which would also kill TD's own CUDA state).
-    bool myFatal = false;
-    // The error that set myFatal: the ctor reason, or the hot-path error, taken on the first
-    // latched cook from myError (or from myLastError when getErrorString() already moved it).
-    // Shown in the latch message and in last_error.
-    std::string myFatalError;
+    // What this node tells its user, and the fatal error that stops it.
+    cudalink::core::NodeStatus myNode{"Waiting for producer"};
 
     // Cached parameter values for the change-detection diff above.
     bool myFirstCook = true;
@@ -179,23 +169,6 @@ private:
     cudalink::common::ScratchBuffer myConvertScratch;
     bool myConverted = false;
 
-    // Status/error/warning surfaces.
-    std::string myError;
-    std::string myWarning;
-    std::string myStatus = "Waiting for producer";
-
-    // Sticky last-error capture (live-test finding: cookEveryFrame=true clears myError
-    // every ~16ms, so a real one-cook error's badge -- e.g. during the sender's
-    // VERSION_CHANGED window -- vanishes before it can be read). Updated only in
-    // getErrorString() -- never auto-cleared, only overwritten.
-    std::string myLastError;
-    uint64_t myLastErrorFrame = 0;
-
-    // Non-fatal diagnostic from CudaDeviceSession's ctor-time probe (skipped/failed IPC
-    // capability query, WDDM/TCC support-envelope note, ...). Persists for the lifetime of
-    // this instance (unlike myError/myWarning) so it stays reachable via the init_note Info
-    // DAT row even long after the one-time debugLog() emission on the first cook.
-    std::string myInitNote;
     bool myInitNoteLogged = false;
 
     // Debug-gated diagnostics (see debugLog()). Enabled state is refreshed once per cook

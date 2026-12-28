@@ -18,6 +18,7 @@
 #include "../common/debug_log.h"
 #include "../common/gpu_timer.h"
 #include "../common/raii_handles.h"
+#include "../core/node_status.h"
 #include "../core/retire_queue.h"
 #include "../core/ring_writer.h"
 #include "../core/sender_admission.h"
@@ -81,13 +82,13 @@ private:
     // (Re)allocates device buffers/events, exports their IPC handles, creates/re-creates
     // the named SHM mapping + doorbell, and writes the initial header + slot handles +
     // metadata. Called on first cook and whenever resolution/format/numslots changes.
-    // Returns false (myError or myWarning set) on any allocation/export failure, and when
+    // Returns false (myNode.error or myNode.warning set) on any allocation/export failure, and when
     // another live sender holds the name.
     bool reallocate(uint32_t width, uint32_t height, const cudalink::out_top::WireFormat& fmt, int numSlots,
                     const char* name);
 
     // Creates the named segment, or opens the one that an earlier session left, into 'segment',
-    // and asks myAdmission again. Returns false (myError set) when it cannot, or when another
+    // and asks myAdmission again. Returns false (myNode.error set) when it cannot, or when another
     // sender has the name now.
     bool openSegment(const char* name, const cudalink::core::SHMLayout& layout,
                      cudalink::common::ShmViewGuard& segment);
@@ -97,8 +98,8 @@ private:
     bool admitted(const cudalink::core::Admission& answer);
 
     // Debug-gated diagnostics: neither the error/warning badges nor GPU% are enough to
-    // diagnose a transient failure (see getErrorString/getWarningString for the sticky
-    // myLastError capture, and this for the deeper opt-in trace). Forwards to myDebugLog,
+    // diagnose a transient failure (see NodeStatus::last_error() for the error that stays,
+    // and this for the deeper opt-in trace). Forwards to myDebugLog,
     // which handles the lazy file-open/gating itself; this wrapper just supplies the
     // current frame number so call sites don't have to.
     void debugLog(const std::string& msg) { myDebugLog.log(msg, myFrameCount); }
@@ -106,17 +107,8 @@ private:
     TD::TOP_Context* myContext;
     cudaStream_t myStream = nullptr;
 
-    // Latched fatal-error flag: set once by the ctor's device/IPC-capability checks or by
-    // a CUDALINK_CUDA_CHECK_FATAL failure on the per-frame hot path. Once set,
-    // execute() short-circuits every subsequent cook instead of retrying CUDA calls against a
-    // stream/context that documented behavior says may now be corrupted for the rest of the
-    // process (cudaDeviceReset() is NOT an option here -- it destroys all CUDA resources in
-    // this process, which would also kill TD's own CUDA state).
-    bool myFatal = false;
-    // The error that set myFatal: the ctor reason, or the hot-path error, taken on the first
-    // latched cook from myError (or from myLastError when getErrorString() already moved it).
-    // Shown in the latch message and in last_error.
-    std::string myFatalError;
+    // What this node tells its user, and the fatal error that stops it.
+    cudalink::core::NodeStatus myNode{"Idle"};
 
     // Cached parameter values for the change-detection diff above.
     bool myFirstCook = true;
@@ -161,23 +153,6 @@ private:
     cudalink::common::ScratchBuffer myConvertScratch;
     bool myConverted = false;
 
-    // Status/error/warning surfaces.
-    std::string myError;
-    std::string myWarning;
-    std::string myStatus = "Idle";
-
-    // Sticky last-error capture (live-test finding: cookEveryFrame=true clears myError
-    // every ~16ms, so a real one-cook error's badge vanishes before it can be read).
-    // Updated only in getErrorString() -- never auto-cleared, only overwritten -- so it
-    // survives across cooks and is visible via the Info DAT without needing the debug log.
-    std::string myLastError;
-    uint64_t myLastErrorFrame = 0;
-
-    // Non-fatal diagnostic from CudaDeviceSession's ctor-time probe (skipped/failed IPC
-    // capability query, WDDM/TCC support-envelope note, ...). Persists for the lifetime of
-    // this instance (unlike myError/myWarning) so it stays reachable via the init_note Info
-    // DAT row even long after the one-time debugLog() emission on the first cook.
-    std::string myInitNote;
     bool myInitNoteLogged = false;
 
     // Debug-gated diagnostics (see debugLog()). Enabled state is refreshed once per cook

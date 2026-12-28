@@ -140,7 +140,7 @@ class Node {
 public:
     explicit Node(const std::string& name) : inputs(nullptr) {
         inputs.name = name;
-        myTop = std::make_unique<CudaLinkInTOP>(nullptr, &myContext);
+        myTop = std::make_unique<CudaLinkInTOP>(nullptr, &context);
     }
 
     // Cooks once and returns the error that TD would show; empty when there is none.
@@ -169,6 +169,7 @@ public:
 
     std::string status() { return info(1); }
     std::string last_error() { return info(2); }
+    TD::TOP_CPlusPlusBase& top() { return *myTop; }
 
     // The value of an Info CHOP channel; -1 when no channel has this name.
     float channel(const char* name) {
@@ -200,6 +201,7 @@ public:
         return info.entries;
     }
 
+    FakeContext context;
     FakeInputs inputs;
 
 private:
@@ -213,7 +215,6 @@ private:
         return value.text;
     }
 
-    FakeContext myContext;
     FakeOutput myOutput;
     std::unique_ptr<CudaLinkInTOP> myTop;
 };
@@ -423,10 +424,12 @@ void test_a_frame_that_cannot_be_shown() {
 }
 
 // Publishes a frame as a sender does, with its slot meta.
-void publish_frame(const Segment& segment, uint32_t write_idx, uint64_t producer_frame) {
+void publish_frame(const Segment& segment, uint32_t write_idx, uint64_t producer_frame,
+                   uint32_t stream_id = 0) {
     cudalink::core::SlotMeta meta;
     meta.host_timestamp = cudalink::common::now_seconds();
     meta.producer_frame = producer_frame;
+    meta.stream_id = stream_id;
     cudalink::core::publish(segment.view, segment.layout, write_idx, meta);
 }
 
@@ -514,6 +517,70 @@ void test_a_fatal_error_stops_the_node() {
         CHECK(node.status() == "Stopped: fatal CUDA error"); // not the size of the last frame
     }
     CHECK(node.channel("frames") == 1);
+}
+
+// A network finds these by name or by index, so neither may change.
+void test_the_info_channels_and_rows() {
+    const std::string name = begin("info");
+    const Segment segment(name);
+    const Sender sender(std::string(kSend) + " " + name);
+    CHECK(segment.wait_for_start());
+    Node node(name);
+    node.give_array();
+    node.context.begin_time = std::chrono::milliseconds(20);
+    node.context.end_time = std::chrono::milliseconds(60);
+    publish_frame(segment, 1, (uint64_t{1} << 24) + 5, 3);
+    CHECK(node.cook().empty());
+
+    CHECK((names_of(info_channels(node.top())) == std::vector<std::string>{"frames",
+                                                                           "cook_us",
+                                                                           "copy_us",
+                                                                           "begin_us",
+                                                                           "end_us",
+                                                                           "write_idx",
+                                                                           "read_slot",
+                                                                           "num_slots",
+                                                                           "event_wait_us",
+                                                                           "gpu_copy_us",
+                                                                           "noframe_count",
+                                                                           "version_changed_count",
+                                                                           "rescued_count",
+                                                                           "producer_frame",
+                                                                           "stream_id",
+                                                                           "latency_us",
+                                                                           "frame_gap_count",
+                                                                           "producer_skip_count",
+                                                                           "frame_wait_skipped",
+                                                                           "converted"}));
+    CHECK(node.channel("producer_frame") == 5); // the row below has the whole number
+    CHECK(node.channel("stream_id") == 3);
+    CHECK(node.channel("copy_us") > 0);
+    CHECK(node.channel("begin_us") > 10000);
+    CHECK(node.channel("end_us") > node.channel("begin_us"));
+    CHECK(node.channel("cook_us") > node.channel("begin_us") + node.channel("end_us"));
+    CHECK(node.channel("latency_us") > 0);
+
+    using Rows = std::vector<std::pair<std::string, std::string>>;
+    Rows shown = info_rows(node.top());
+    CHECK(shown[4].second.empty() || contains(shown[4].second, "CUDA IPC capability probe"));
+    shown[4].second.clear(); // the note about the driver of this machine
+    CHECK((shown == Rows{{"ipc_version", "1"},
+                         {"status", "64x32"},
+                         {"last_error", ""},
+                         {"last_error_frame", "0"},
+                         {"init_note", ""},
+                         {"producer_frame", "16777221"},
+                         {"source_timestamp_us", "0"},
+                         {"version", CUDALINK_VERSION},
+                         {"build", CUDALINK_BUILD_SHA}}));
+
+    publish_frame(segment, 2, 101);
+    g_fatal_wait = true;
+    const std::string error = node.cook();
+    g_fatal_wait = false;
+    const auto rows = info_rows(node.top());
+    CHECK((rows[2] == std::pair<std::string, std::string>{"last_error", error}));
+    CHECK((rows[3] == std::pair<std::string, std::string>{"last_error_frame", "1"}));
 }
 
 // topcore_tests has the frame that comes during the wait: with a thread that publishes, this test
@@ -738,6 +805,7 @@ int main(int argc, char** argv) {
     test_a_frame_that_cannot_be_shown();
     test_a_shown_frame_moves_the_cursor();
     test_a_fatal_error_stops_the_node();
+    test_the_info_channels_and_rows();
     test_the_frame_wait_uses_the_doorbell();
     test_a_float16_source_gets_a_16_bit_texture();
     test_a_sender_that_cannot_be_watched();

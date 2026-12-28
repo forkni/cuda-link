@@ -97,7 +97,7 @@ class Node {
 public:
     Node(const TD::OP_TOPInput* input, const std::string& name) : inputs(input) {
         inputs.name = name;
-        myTop = std::make_unique<CudaLinkOutTOP>(nullptr, &myContext);
+        myTop = std::make_unique<CudaLinkOutTOP>(nullptr, &context);
     }
 
     // Cooks once and returns the error that TD would show; empty when there is none.
@@ -121,11 +121,13 @@ public:
         return value.text;
     }
 
+    TD::TOP_CPlusPlusBase& top() { return *myTop; }
+
+    FakeContext context;
     FakeInputs inputs;
     std::string warning;
 
 private:
-    FakeContext myContext;
     FakeOutput myOutput;
     std::unique_ptr<CudaLinkOutTOP> myTop;
 };
@@ -214,6 +216,49 @@ void test_a_second_node_waits_for_the_name(const FakeInput& input) {
     CHECK(second.status() == "Idle");
     CHECK(second.cook().empty());
     CHECK(receiver.sender() == GetCurrentProcessId());
+}
+
+// A network finds these by name or by index, so neither may change.
+void test_the_info_channels_and_rows(const FakeInput& input) {
+    Node node(&input, begin("info"));
+    node.inputs.stream_id = 3;
+    node.context.begin_time = std::chrono::milliseconds(20);
+    node.context.end_time = std::chrono::milliseconds(60);
+    CHECK(node.cook().empty());
+
+    const auto channels = info_channels(node.top());
+    CHECK(
+        (names_of(channels) == std::vector<std::string>{"frames", "cook_us", "copy_us", "begin_us", "end_us",
+                                                        "write_idx", "num_slots", "gpu_ipc_us", "gpu_pass_us",
+                                                        "producer_frame", "stream_id", "converted"}));
+    CHECK(channels[0].second == 1);
+    CHECK(channels[2].second > 0);
+    CHECK(channels[3].second > 10000);              // begin_us
+    CHECK(channels[4].second > channels[3].second); // end_us
+    CHECK(channels[1].second > channels[3].second + channels[4].second);
+    CHECK(channels[5].second == 1);
+    CHECK(channels[6].second == 3);
+    CHECK(channels[10].second == 3); // stream_id
+
+    using Rows = std::vector<std::pair<std::string, std::string>>;
+    Rows shown = info_rows(node.top());
+    CHECK(shown[4].second.empty() || contains(shown[4].second, "CUDA IPC capability probe"));
+    shown[4].second.clear(); // the note about the driver of this machine
+    CHECK((shown == Rows{{"ipc_version", "1"},
+                         {"status", "64x32"},
+                         {"last_error", ""},
+                         {"last_error_frame", "0"},
+                         {"init_note", ""},
+                         {"producer_frame", "0"},
+                         {"version", CUDALINK_VERSION},
+                         {"build", CUDALINK_BUILD_SHA}}));
+
+    g_fatal_record = true;
+    const std::string error = node.cook();
+    g_fatal_record = false;
+    const auto rows = info_rows(node.top());
+    CHECK((rows[2] == std::pair<std::string, std::string>{"last_error", error}));
+    CHECK((rows[3] == std::pair<std::string, std::string>{"last_error_frame", "1"}));
 }
 
 void test_a_fatal_error_gives_the_name_back(const FakeInput& input) {
@@ -582,6 +627,7 @@ int main() {
         const FakeInput input;
         test_a_second_node_waits_for_the_name(input);
         test_a_fatal_error_gives_the_name_back(input);
+        test_the_info_channels_and_rows(input);
         test_a_sender_that_starts_during_the_allocation(input);
         test_a_failed_first_connect_does_not_block_its_own_name(input);
         test_a_segment_that_may_not_be_opened_is_not_free(input);
