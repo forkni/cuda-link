@@ -181,7 +181,9 @@ two frames. The first read after `Importer.open()` can be slow, because torch an
 their kernels on first use (CuPy compiles them per dtype). `close()` (also the end of a
 `with` block) and a reconnect (`RECONNECTING`) unmap all slots at once. A GPU read of an
 uncopied view after them can raise an illegal-address error, which stops all later CUDA work
-in the process.
+in the process. The producer sets a limit too: when it closes, or when its frame size or format
+changes, it can free the old buffers after 100 ms. In CUDA, a read of an uncopied view after that is
+undefined behavior.
 `get_frame_numpy()` copies into a host buffer that the importer uses again on each call, so
 its array is valid until the next `get_frame_numpy()` call. `close()` and a format change
 free that buffer, and reading the array after them can crash the process. Use
