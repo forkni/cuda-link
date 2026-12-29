@@ -11,10 +11,14 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "CPlusPlus_Common.h"
 #include "TOP_CPlusPlusBase.h"
@@ -36,13 +40,20 @@ class FakeContext : public TD::TOP_Context {
 public:
     PyObject* createArgumentsTuple(int, void*) override { return nullptr; }
     PyObject* callPythonCallback(const char*, PyObject*, PyObject*, void*) override { return nullptr; }
-    bool beginCUDAOperations(void*) override { return true; }
-    void endCUDAOperations(void*) override {}
+    bool beginCUDAOperations(void*) override {
+        std::this_thread::sleep_for(begin_time);
+        return true;
+    }
+    void endCUDAOperations(void*) override { std::this_thread::sleep_for(end_time); }
     TD::OP_SmartRef<TD::TOP_Buffer> createOutputBuffer(uint64_t, TD::TOP_BufferFlags, void*) override {
         return {};
     }
     void returnBuffer(TD::OP_SmartRef<TD::TOP_Buffer>*) override {}
     int getCUDADeviceIndex(void*) override { return 0; }
+
+    // How long the two calls take, so that a test can tell their times apart.
+    std::chrono::milliseconds begin_time{0};
+    std::chrono::milliseconds end_time{0};
 
 protected:
     void* reservedFunc0() override { return nullptr; }
@@ -166,6 +177,7 @@ public:
     std::string format;       // Pixel Format of the Common page
     bool active = true;
     bool connected = true;
+    int32_t stream_id = 0;                       // Streamid of the Out TOP
     int32_t frame_wait_ms = 0;                   // Framewaitms of the In TOP
     mutable std::map<std::string, bool> enabled; // the last enablePar() of each parameter
 
@@ -173,6 +185,7 @@ public:
     int32_t getParInt(const char* par, int32_t) const override {
         const std::string p = par;
         if (p == "Framewaitms") return frame_wait_ms;
+        if (p == "Streamid") return stream_id;
         return p == "Active" ? (active ? 1 : 0) : (p == "Numslots" ? 1 : 0); // menu index 1: 3 slots
     }
     const char* getParString(const char* par) const override {
@@ -224,6 +237,45 @@ private:
 
     const TD::OP_TOPInput* myInput;
 };
+
+// --- What a TOP shows in an Info CHOP and in an Info DAT, in order --------------------------
+inline std::vector<std::pair<std::string, float>> info_channels(TD::TOP_CPlusPlusBase& top) {
+    std::vector<std::pair<std::string, float>> channels;
+    for (int32_t i = 0; i < top.getNumInfoCHOPChans(nullptr); ++i) {
+        FakeString name;
+        TD::OP_InfoCHOPChan chan{};
+        chan.name = &name;
+        top.getInfoCHOPChan(i, &chan, nullptr);
+        channels.emplace_back(name.text, chan.value);
+    }
+    return channels;
+}
+
+inline std::vector<std::pair<std::string, std::string>> info_rows(TD::TOP_CPlusPlusBase& top) {
+    std::vector<std::pair<std::string, std::string>> rows;
+    TD::OP_InfoDATSize size{};
+    top.getInfoDATSize(&size, nullptr);
+    for (int32_t i = 0; i < size.rows; ++i) {
+        FakeString name;
+        FakeString value;
+        TD::OP_String* values[2] = {&name, &value};
+        TD::OP_InfoDATEntries entries{};
+        entries.values = values;
+        top.getInfoDATEntries(i, size.cols, &entries, nullptr);
+        rows.emplace_back(name.text, value.text);
+    }
+    return rows;
+}
+
+template <class Value>
+std::vector<std::string> names_of(const std::vector<std::pair<std::string, Value>>& entries) {
+    std::vector<std::string> names;
+    names.reserve(entries.size());
+    for (const auto& entry : entries) {
+        names.push_back(entry.first);
+    }
+    return names;
+}
 
 // --- Checks -------------------------------------------------------------------------------
 inline int g_checks = 0;

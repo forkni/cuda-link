@@ -11,7 +11,7 @@
 #include <string>
 
 // Every latched string carries file+line, matching NVIDIA's own checkCudaErrors pattern --
-// otherwise a failure surfaced only via myError/myLastError can't be traced back to which of
+// otherwise a failure surfaced only via the error text can't be traced back to which of
 // several CUDA_CHECK call sites in the same function fired.
 #define CUDALINK_CUDA_CHECK_BOOL(call, err_var)                                                              \
     do {                                                                                                     \
@@ -53,16 +53,6 @@ inline bool isStickyCudaError(cudaError_t status) {
         default:
             return false;
     }
-}
-
-} // namespace cudalink::common
-
-namespace cudalink::common {
-
-// Adds a warning to 'warning', after any warning already set this cook ("; " between them).
-inline void appendWarning(std::string& warning, const std::string& text) {
-    if (!warning.empty()) warning += "; ";
-    warning += text;
 }
 
 } // namespace cudalink::common

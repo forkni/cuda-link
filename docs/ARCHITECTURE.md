@@ -349,9 +349,10 @@ tensor = tensors[read_slot]  # Zero-copy access, already valid
 
 ### Producer-Stream Ordering (Cross-Stream Sync)
 
-The IPC stream is created as **non-blocking and high-priority** (`StreamFlags.NON_BLOCKING`,
-`CUDALINK_LIB_STREAM_PRIO=high`).  This means the IPC stream has no implicit FIFO ordering
-relationship with any other stream, including the producer's default or compute stream.
+The IPC stream is created as **non-blocking** (`StreamFlags.NON_BLOCKING`).  This means the IPC
+stream has no implicit FIFO ordering relationship with any other stream, including the producer's
+default or compute stream.  Its high priority (`CUDALINK_LIB_STREAM_PRIO=high`) gives no order
+either: a stream priority is only a hint to the GPU scheduler.
 
 #### The Race — What Happens Without Ordering
 
@@ -470,24 +471,24 @@ See `docs/PROFILING.md §8 EXPORT_SYNC defaults` for the full hazard analysis an
 
 ---
 
-### Fallback: CPU Synchronization
+### No Fallback Without IPC Events
 
-If IPC events are unavailable (older CUDA versions), fall back to CPU sync:
+The senders of cuda-link always make one IPC event per slot. If CUDA cannot make one, the open fails
+and no stream starts. If a receiver cannot open the event of a slot, it does not connect, and it
+reads no frame.
 
-#### Producer
+A CPU sync in the consumer cannot replace the event. `torch.cuda.synchronize()` and
+`cudaDeviceSynchronize()` wait only for the GPU work of the process that calls them, not for the copy
+that the producer has queued. A consumer that relies on them can read a frame that is not complete.
+
+The Python `Importer` and the `.tox` Receiver also accept a slot without an event handle (64 zero
+bytes), for a sender of your own. The C++ In TOP does not. Such a sender must wait for its copy
+before it publishes `write_idx`, for each frame:
 
 ```python
-if frame_count % 10 == 0:  # Only sync every 10 frames
-    cuda.synchronize()  # ← Blocks CPU until GPU idle
+cuda.stream_synchronize(ipc_stream)  # the copy into the slot is complete
+# only now publish write_idx
 ```
-
-#### Consumer
-
-```python
-torch.cuda.synchronize()  # ← Blocks CPU until GPU idle
-```
-
-**Performance**: `cudaDeviceSynchronize()` takes ~10-50μs, **10-25x slower** than IPC events.
 
 ---
 

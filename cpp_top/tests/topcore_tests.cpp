@@ -29,6 +29,7 @@
 #include "doorbell_name.h"
 #include "frame_step.h"
 #include "frame_wait.h"
+#include "node_status.h"
 #include "pixel_codec.h"
 #include "retire_queue.h"
 #include "ring_reader.h"
@@ -1345,6 +1346,79 @@ void test_connection_frame_wait() {
     CHECK(!r.cook(3).wait_skipped);
 }
 
+// --- What a TOP tells its user (node_status.h) --------------------------------------------
+const char* const kLatched = "fatal CUDA error latched: ";
+const char* const kRecover = " -- recreate this node or restart TouchDesigner to recover";
+
+void test_node_status_of_a_cook() {
+    NodeStatus node("Idle");
+    node.start("", false, "a note");
+    CHECK(node.status == "Idle");
+    CHECK(node.init_note() == "a note");
+    CHECK(node.begin_cook());
+
+    node.warning = "one";
+    node.add_warning("two");
+    CHECK(node.warning == "one; two");
+    node.error = "bad size";
+    node.status = "64x32";
+    node.error_read(7); // TouchDesigner shows it for one cook only
+    CHECK(node.error.empty());
+    CHECK(node.last_error() == "bad size");
+    CHECK(node.last_error_frame() == 7);
+
+    node.error = "nobody read this";
+    CHECK(node.begin_cook());
+    CHECK(node.error.empty());
+    CHECK(node.warning.empty());
+    CHECK(node.status == "64x32");
+    CHECK(node.last_error() == "bad size");
+
+    node.add_warning("alone");
+    CHECK(node.warning == "alone");
+    node.set_last_error("the sender crashed", 9);
+    CHECK(node.error.empty());
+    CHECK(node.last_error() == "the sender crashed");
+    CHECK(node.last_error_frame() == 9);
+}
+
+// The cause must stay the same whether TouchDesigner reads the error after each cook or not.
+void test_node_status_after_a_fatal_error() {
+    for (const bool read : {true, false}) {
+        NodeStatus node("Idle");
+        node.start("", false, "");
+        node.set_last_error("an older error", 1);
+        CHECK(node.begin_cook());
+        node.error = "copy failed";
+        node.fatal = true;
+        for (int cook = 0; cook < 3; ++cook) {
+            if (read) {
+                node.error_read(2);
+            }
+            node.warning = "of the last cook";
+            CHECK(!node.begin_cook());
+            CHECK(node.error == std::string(kLatched) + "copy failed" + kRecover);
+            CHECK(node.status == "Stopped: fatal CUDA error");
+            CHECK(node.warning.empty());
+        }
+    }
+
+    // The constructor of the TOP failed, and another text came before the first cook.
+    NodeStatus broken("Idle");
+    broken.start("no CUDA device", true, "");
+    CHECK(broken.error == "no CUDA device");
+    broken.error = "something else";
+    CHECK(!broken.begin_cook());
+    CHECK(broken.error == std::string(kLatched) + "no CUDA device" + kRecover);
+
+    NodeStatus silent("Idle");
+    silent.fatal = true;
+    for (int cook = 0; cook < 2; ++cook) {
+        CHECK(!silent.begin_cook());
+        CHECK(silent.error == std::string(kLatched) + "unknown error" + kRecover);
+    }
+}
+
 // --- Retired rings (retire_queue.h) ------------------------------------------------------
 
 void test_retire_queue() {
@@ -1395,19 +1469,21 @@ void test_sender_names() {
     CHECK(!process_is_running(0xFFFFFFF0U)); // no process has this id
     CHECK(process_is_running(4));            // System: exists, and may refuse the query
 
-    // A process that exited, while a handle keeps its id in use.
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    wchar_t cmd[] = L"cmd.exe /c exit 0";
-    const BOOL started =
-        CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CHECK(started);
-    if (started) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        CHECK(!process_is_running(pi.dwProcessId));
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    // A process that exited, while a handle keeps its id in use. 259 is STILL_ACTIVE, the
+    // exit code that GetExitCodeProcess() gives for a process that runs.
+    for (std::wstring cmd : {L"cmd.exe /c exit 0", L"cmd.exe /c exit 259"}) {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                            nullptr, nullptr, &si, &pi);
+        CHECK(started);
+        if (started) {
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            CHECK(!process_is_running(pi.dwProcessId));
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
     }
 
     CHECK(!SenderNameClaim::is_held("a"));
@@ -2049,6 +2125,8 @@ int main(int argc, char** argv) {
     test_connection_end_while_it_opens();
     test_connection_refuses_a_header();
     test_connection_frame_wait();
+    test_node_status_of_a_cook();
+    test_node_status_after_a_fatal_error();
     test_retire_queue();
     test_directory_fixture();
     test_directory_bad_records();

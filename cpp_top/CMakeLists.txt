@@ -120,8 +120,8 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 # a sibling to cudalink_topcore (protocol-core, TD/CUDA-free) rather than folded into it.
 # INTERFACE, not STATIC: every helper here (cuda_check.h, cuda_op_scope.h, debug_log.h,
 # raii_handles.h, cuda_device_session.h, bench_accumulator.h, param_util.h, win_util.h,
-# info_page.h) is header-only -- there is no .cpp to compile. The one CUDA kernel lives in
-# cudalink_kernels below.
+# info_page.h, info_table.h, node_shell.h) is header-only -- there is no .cpp to compile. The
+# one CUDA kernel lives in cudalink_kernels below.
 add_library(cudalink_topcommon INTERFACE)
 target_include_directories(cudalink_topcommon INTERFACE src/common)
 # shell32: ShellExecuteA for the Info page's Show Help pulse (info_page.h).

@@ -221,7 +221,7 @@ def make_connected_importer(
 
     from cuda_link._cuda_adapters import FakeCUDAAdapter
     from cuda_link._importer_port import ImportPolicy, ImportSpec
-    from cuda_link.importer import Format, Importer, NumpyBuffers
+    from cuda_link.importer import Format, Importer, NumpyBuffers, _HostBuffer
 
     conn, mock_cuda, _ = make_fake_ipc_connection(
         num_slots=num_slots,
@@ -240,9 +240,8 @@ def make_connected_importer(
         numpy = NumpyBuffers(
             cuda=mock_cuda,
             fmt=fmt,
+            front=_HostBuffer(mock_cuda, _buf),
             buffer=_buf,
-            pinned_ptr=None,
-            host_registered_arr=None,
             pinned_memory_available=False,
             primary_stream=mock_stream,
             d2h_streams=[mock_stream],

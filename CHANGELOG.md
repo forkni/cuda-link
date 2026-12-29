@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.1] - 2026-12-29
+
+### Fixed
+
+- **`get_frame_numpy()` recovers when the GPU driver refuses its pinned memory.** Each failed call left its
+  CUDA streams open, and with `d2h_pipelined` also one pinned frame. When memory was free again, the next
+  frames still raised "The CUDA context is poisoned", and so did each frame of the fallback of
+  `allow_pageable_fallback=True`. Now a failed call releases all that it made, the next call tries again,
+  and the fallback works.
+- **A failed connect or release no longer breaks later frames of `get_frame_numpy()`.** When a connect
+  attempt could not open the GPU memory of a sender, or when the release of an old buffer or of the
+  sender's memory failed, CUDA kept the error. Each later frame then raised "The CUDA context is poisoned".
+  A CUDA context that is really broken still raises.
+- **`close()` waits for all copy streams of `get_frame_numpy()`.** With two or more streams
+  (`CUDALINK_D2H_STREAMS`, `ImportPolicy.d2h_num_streams`) it waited for the first one only. After Ctrl+C in
+  a copy, it could free the frame buffer, or close the sender's memory, while another stream still copied.
+- **The C++ In TOP shows that it stopped after a fatal CUDA error.** The Info DAT row `status` kept the
+  text of the last good cook, for example the size of the frame. Now it is `Stopped: fatal CUDA error`, as
+  on the Out TOP.
+- **The C++ TOPs and the Python side use the same check for a sender that ended.** A sender that ended
+  with exit code 259 counted as running in the C++ TOPs, because Windows uses that number for a process
+  that still runs. While a receiver held the segment of such a sender, an Out TOP could not take the name,
+  and the Sender menu of the In TOP still listed it. The new check also counts a process as running until
+  its exit is complete: a sender that was ended but hangs in its exit keeps its name.
+- **The `.tox` Sender finds the format of a source by one rule.** For a source whose pixel format name is
+  not known, the first frame used a simpler rule than the later ones, so the Sender could open a wrong
+  stream and then a second one. When the CUDA memory of a source fits no format, the Sender now shows an
+  error, and it opens no stream and does not take its name until a frame can go out.
+- **The `.tox` Sender recovers from a CUDA error in the last step of a stream start.** At the first start,
+  such an error left the stream open, and the Sender then refused its own name until Active was set to Off
+  and On. After a size or format change, the error went to the Execute DAT with no status on the component,
+  and a receiver could miss the next size change. Now the Sender closes the new stream, shows the error and
+  tries again.
+
 ## [2.6.0] - 2026-12-27
 
 ### Changed

@@ -259,13 +259,20 @@ def test_cpp_frame_step_cases_match_python_table() -> None:
     assert cpp_cases == py_cases
 
 
+def _info_channels(path: str) -> dict[str, str]:
+    """The kChannels table of a TOP: channel name to the C++ expression of its value, in order."""
+    src = (_REPO / "cpp_top" / "src" / path).read_text(encoding="utf-8")
+    start = src.index("InfoChannel<Top> kChannels[] = {")
+    table = src[start : src.index("\n    };", start)]
+    entries = re.findall(r'\{"(\w+)",\s*\[\]\(const Top& top\) \{\s*return ([^;]+);\s*\}\}', table)
+    channels = dict(entries)
+    assert len(channels) == len(entries) == table.count('{"')  # no entry has another form
+    return channels
+
+
 def test_in_top_info_chop_names_match_slot_meta_channels() -> None:
     """The In TOP's Info CHOP has SLOT_META_CHANNELS as one run, in order (frame_wait_skipped follows)."""
-    src = (_REPO / "cpp_top" / "src" / "in_top" / "CudaLinkInTOP.cpp").read_text(encoding="utf-8")
-    body = src[src.index("void CudaLinkInTOP::getInfoCHOPChan") : src.index("bool CudaLinkInTOP::getInfoDATSize")]
-    names = re.findall(r'chan->name->setString\("(\w+)"\)', body)
-    count = int(re.search(r"constexpr int32_t kNumInfoCHOPChans = (\d+);", src).group(1))
-    assert len(names) == count
+    names = list(_info_channels("in_top/CudaLinkInTOP.cpp"))
     start = names.index(SLOT_META_CHANNELS[0])
     assert tuple(names[start : start + len(SLOT_META_CHANNELS)]) == SLOT_META_CHANNELS
 
@@ -284,14 +291,8 @@ def test_info_chop_frame_mod_matches_cpp() -> None:
 _FRAME_COUNTERS = ("frames", "write_idx", "producer_frame")
 
 
-@pytest.mark.parametrize(
-    ("path", "cls"),
-    [("in_top/CudaLinkInTOP.cpp", "CudaLinkInTOP"), ("out_top/CudaLinkOutTOP.cpp", "CudaLinkOutTOP")],
-    ids=["in_top", "out_top"],
-)
-def test_frame_counters_in_the_info_chop_wrap_at_2_24(path: str, cls: str) -> None:
-    src = (_REPO / "cpp_top" / "src" / path).read_text(encoding="utf-8")
-    body = src[src.index(f"void {cls}::getInfoCHOPChan") : src.index(f"bool {cls}::getInfoDATSize")]
-    values = dict(re.findall(r'chan->name->setString\("(\w+)"\);\s*chan->value = ([^;]+);', body))
+@pytest.mark.parametrize("path", ["in_top/CudaLinkInTOP.cpp", "out_top/CudaLinkOutTOP.cpp"], ids=["in_top", "out_top"])
+def test_frame_counters_in_the_info_chop_wrap_at_2_24(path: str) -> None:
+    values = _info_channels(path)
     for name in _FRAME_COUNTERS:
-        assert values[name].startswith("info_chop_counter("), f"{cls} {name}: {values[name]}"
+        assert values[name].startswith("info_chop_counter("), f"{name}: {values[name]}"

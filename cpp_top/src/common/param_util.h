@@ -3,7 +3,7 @@
 // setup() uses assert() nowhere on purpose: assert() compiles out entirely under NDEBUG (i.e.
 // every Release build, which is all TD ever loads) -- so a parameter-registration failure
 // would be silently ignored in production with zero observability. setup() itself is void and
-// runs before any TOP instance exists, so there's no myError/status field to latch into;
+// runs before any TOP instance exists, so there's no error/status field to latch into;
 // OutputDebugStringA is the cheapest guard that's actually observable (via a debugger or
 // DebugView) in every build configuration, not just Debug.
 //

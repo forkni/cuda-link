@@ -186,6 +186,63 @@ so this comparison is reference data rather than a command that can be run from 
 
 ---
 
+## Raw copy ceiling of the PC
+
+What the hardware can do with no IPC and no cuda-link protocol: single `cudaMemcpyAsync` calls in one
+process, pinned host memory. Compare the numbers of the other sections with these.
+
+Measured 2026-12-28 on the RTX 4090 with driver 621.47, 300 copies per cell after 30 warmup copies.
+The PCIe link was gen 4 x16 during a copy, which is also its maximum. No TouchDesigner and no tests
+ran; the usual desktop programs were open. The table is one of three runs.
+
+```text
+Direction     Copy            MB      GPU p50 / p95 (µs)   wall p50 / p95 (µs)   GB/s p50   GB/s best
+-----------   -------------   -----   ------------------   -------------------   --------   ---------
+GPU to host   512 uint8         1.0         61.2 /    80.6        95.5 /   114.7       17.1        21.4
+GPU to host   512 float32       4.2        188.2 /   241.0       202.6 /   258.2       22.3        25.0
+GPU to host   1080p uint8       8.3        347.9 /   421.0       356.0 /   427.9       23.8        25.4
+GPU to host   1080p float32    33.2       1361.2 /  1636.3      1396.7 /  1683.7       24.4        25.9
+GPU to host   4K uint8         33.2       1314.8 /  1556.3      1352.6 /  1593.7       25.2        26.0
+GPU to host   4K float32      132.7       5315.3 /  6592.3      5352.8 /  6636.3       25.0        26.1
+GPU to host   256 MiB         268.4      10882.0 / 12867.7     10910.6 / 12916.1       24.7        26.1
+host to GPU   512 uint8         1.0         61.4 /    67.7        68.1 /    77.5       17.1        19.7
+host to GPU   512 float32       4.2        192.9 /   200.0       199.6 /   236.9       21.7        22.8
+host to GPU   1080p uint8       8.3        364.6 /   379.4       371.4 /   389.5       22.7        23.4
+host to GPU   1080p float32    33.2       1406.6 /  1443.2      1445.4 /  1483.9       23.6        23.9
+host to GPU   4K uint8         33.2       1405.8 /  1434.5      1445.3 /  1473.8       23.6        23.8
+host to GPU   4K float32      132.7       5579.2 /  5756.8      5611.0 /  5795.2       23.8        24.0
+host to GPU   256 MiB         268.4      11274.1 / 11626.5     11297.7 / 11651.6       23.8        24.0
+GPU to GPU    512 uint8         1.0          8.0 /    23.9        42.8 /    50.3        130         280
+GPU to GPU    512 float32       4.2         18.4 /    23.6        43.2 /    50.5        228         819
+GPU to GPU    1080p uint8       8.3         13.4 /    36.9        20.1 /    61.8        620         810
+GPU to GPU    1080p float32    33.2         27.4 /    27.6        33.9 /    65.0       1210        1409
+GPU to GPU    4K uint8         33.2         27.5 /    27.6        33.8 /    34.1       1206        1354
+GPU to GPU    4K float32      132.7        346.1 /   349.7       353.0 /   363.1        383         401
+GPU to GPU    256 MiB         268.4        696.3 /   723.6       704.3 /   742.8        386         388
+```
+
+- **The ceiling is the "best" column**, the fastest copy of the cell. Other load only makes a copy
+  slower. The 256 MiB peak was 26.1–26.2 GB/s GPU to host and 24.0 GB/s host to GPU in all three runs.
+- **GPU to host depends on the load of the CPU.** Its p95 is 15–32% above the median also on a quiet
+  PC, and the medians below 33 MB changed by 6–18% between the runs. With test suites running at the
+  same time, the median of the peak fell to 17–19 GB/s. In a separate probe, two busy CPU processes
+  raised the median but not the fastest copy.
+- **`get_frame_numpy()` is near the ceiling.** Its 1.32 ms at 1080p float32 is the time of the raw copy
+  here. Its 5.69 ms at 4K float32 is about 7% above it (older driver, not measured again).
+- **Wall minus GPU time** is 6–45 µs at every size: the cost of the submission and the wait on Windows.
+- **GPU to GPU below 33 MB is mostly a fixed cost.** The GPU time jumps between levels about 16 µs
+  apart, so the medians of these rows do not repeat between runs. The rate falls from about 1200 to
+  386 GB/s above 33 MB, probably because the source and the destination no longer fit in the 72 MB
+  L2 cache together. Use the 256 MiB row for the memory itself.
+
+Reproduce:
+
+```bash
+python scripts/profiling/bench_copy_ceiling.py
+```
+
+---
+
 ## Full IPC Roundtrip Sweep
 
 Two separate Python processes (producer + consumer), 500 warmup + 2000 measurement frames
@@ -767,7 +824,7 @@ receiver).
 | Spout Out/In | 78.9 | 10.5 | 2.70 | 58.7 | 11.8 | 2.59 |
 
 - The C++ In TOP waits up to `Framewaitms` (3 ms default) when it cooks and no new frame is
-  there (`CudaLinkInTOP.cpp`, `waitForFreshFrame()` called from `execute()`), so its receiver
+  there (`SenderConnection::wait_for_fresh_frame()`, called from `execute()`), so its receiver
   cook includes that wait. The built-in receivers show the frame that is there. The next table
   removes the wait.
 - TD's GPU cook time for the CUDA ops (about 2.2 ms) is much more than the real GPU copy

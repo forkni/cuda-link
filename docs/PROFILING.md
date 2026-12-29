@@ -11,6 +11,7 @@ Operational guide for the `compute-sanitizer → nsys → ncu` workflow in cuda-
 | `compute-sanitizer` | Correctness gate: memory errors, race conditions, synchronization | Always first — before any perf work |
 | `nsys` | System timeline: which streams collide and when, cross-process boundary | After correctness is confirmed |
 | `ncu` | Kernel deep dive: Speed-of-Light, memory bandwidth, warp stalls | After `nsys` narrows to specific kernels |
+| `scripts/profiling/bench_copy_ceiling.py` | Raw copy speed of the PC and its PCIe link, with no IPC | To compare a cuda-link number with the hardware, or when copies are slow on one PC. For a deeper check of a PC, use NVIDIA's [`nvbandwidth`](https://github.com/NVIDIA/nvbandwidth) |
 
 cuda-link's multi-stream topology (Sender `ipc_stream`, TD Receiver `TDReceiverEngine._stream`, Importer
 NumPy `primary_stream`, optional extra `d2h_streams[1..n-1]`, cudart graph stream) means

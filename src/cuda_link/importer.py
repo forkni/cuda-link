@@ -409,6 +409,7 @@ class IPCConnection:
                     logger.info("Closed IPC handle for slot %d", slot)
                 except (RuntimeError, OSError) as e:
                     logger.error("Error closing IPC handle for slot %d: %s", slot, e)
+                    _clear_handled_error(self.cuda)
                 self.dev_ptrs[slot] = None
 
         for slot, event in enumerate(self.ipc_events):
@@ -418,6 +419,7 @@ class IPCConnection:
                     logger.info("Destroyed IPC event for slot %d", slot)
                 except (RuntimeError, OSError) as e:
                     logger.error("Error destroying event for slot %d: %s", slot, e)
+                    _clear_handled_error(self.cuda)
                 self.ipc_events[slot] = None
 
         # R2: close doorbell handle alongside IPC handles
@@ -556,19 +558,138 @@ def _build_cupy_views(conn: IPCConnection, fmt: Format) -> CupyBuffers | None:
         return None
 
 
+def _clear_handled_error(cuda: ImporterCudaPort) -> None:
+    """Clear the CUDA error of a failed call that the caller handled or reports by an exception.
+
+    CUDA keeps the code of a failed call, so check_sticky_error() would raise for each later
+    good frame. An error of a broken context comes back at the next CUDA call.
+    """
+    with contextlib.suppress(RuntimeError, OSError, AttributeError):
+        cuda.clear_last_error()
+
+
+def _destroy_stream(cuda: ImporterCudaPort, stream: object) -> None:
+    """Destroy a D2H stream. A CUDA failure is only logged."""
+    try:
+        cuda.destroy_stream(stream)
+        logger.debug("Destroyed D2H stream")
+    except (RuntimeError, OSError) as e:
+        logger.debug("D2H stream destroy skipped (context gone): %s", e)
+        _clear_handled_error(cuda)
+
+
+@dataclass
+class _HostBuffer:
+    """One host buffer that D2H copies write to, with its allocation and its release.
+
+    Its memory is a block of cudaHostAlloc (``pinned_ptr``), an array that cudaHostRegister
+    page-locked (``registered``), or pageable (neither).
+
+    The caller holds the object before it allocates, so its release() also frees the memory when
+    an interrupt such as Ctrl+C comes right after the allocation.
+    """
+
+    cuda: ImporterCudaPort
+    array: object = None  # np.ndarray | None — None before the allocation and after its pinned block is freed
+    pinned_ptr: object = None  # c_void_p | None
+    registered: bool = False
+    is_back: bool = False  # the pipelined back buffer; only the log texts use it
+
+    def allocate(self, fmt: Format, allow_pageable: bool) -> None:
+        """Allocation ladder: cudaHostAlloc (portable pinned) → cudaHostRegister (page-locked) → pageable.
+
+        Without allow_pageable only the first step is tried, and its failure raises RuntimeError.
+        """
+        nbytes = fmt.frame_nbytes
+        try:
+            self._allocate_pinned(fmt)
+            logger.debug("Allocated portable pinned numpy buffer: %s, %s", fmt.shape, fmt.dtype_str)
+            return
+        except (RuntimeError, OSError) as e:
+            if not allow_pageable:
+                raise RuntimeError(
+                    f"Pinned-memory allocation failed for {nbytes} bytes ({nbytes / 1_048_576:.1f} MB). "
+                    f"Set allow_pageable_fallback=True in ImportPolicy to allow ~2x slower pageable fallback. "
+                    f"Original error: {e}"
+                ) from e
+            logger.warning(
+                "cudaMallocHost failed for %d bytes (%.1f MB); trying cudaHostRegister: %s",
+                nbytes,
+                nbytes / 1_048_576,
+                e,
+            )
+            self.release()  # the block, when only the array over it failed
+            _clear_handled_error(self.cuda)
+        try:
+            self._allocate_registered(fmt)
+            logger.info("cudaHostRegister succeeded — using registered pinned memory")
+            return
+        except (RuntimeError, OSError) as e:
+            logger.warning(
+                "cudaHostRegister also failed — falling back to pageable memory (expect ~2x slower D2H bandwidth): %s",
+                e,
+            )
+            self.release()
+            _clear_handled_error(self.cuda)
+        self._allocate_pageable(fmt)
+
+    def allocate_like(self, front: _HostBuffer, fmt: Format) -> None:
+        """Allocate the pipelined back buffer, on the path that worked for front. A failure raises."""
+        if front.pinned_ptr is not None:
+            self._allocate_pinned(fmt)
+        elif front.registered:
+            self._allocate_registered(fmt)
+        else:
+            self._allocate_pageable(fmt)
+        logger.debug("Allocated pipelined D2H back buffer: %s %s", fmt.shape, fmt.dtype_str)
+
+    def _allocate_pinned(self, fmt: Format) -> None:
+        self.pinned_ptr = self.cuda.malloc_host_alloc(fmt.frame_nbytes, flags=0x01)
+        mem = (ctypes.c_ubyte * fmt.frame_nbytes).from_address(self.pinned_ptr.value)
+        self.array = np.frombuffer(mem, dtype=fmt.numpy_dtype).reshape(fmt.shape)
+
+    def _allocate_registered(self, fmt: Format) -> None:
+        self._allocate_pageable(fmt)
+        self.cuda.host_register(self.array.ctypes.data, self.array.nbytes)
+        self.registered = True
+
+    def _allocate_pageable(self, fmt: Format) -> None:
+        self.array = np.empty(fmt.shape, dtype=fmt.numpy_dtype)
+
+    def release(self) -> None:
+        """Free or unregister the memory. Idempotent; a CUDA failure is only logged."""
+        if self.pinned_ptr is not None:
+            try:
+                self.cuda.free_host(self.pinned_ptr)
+                logger.debug("Freed pipelined back buffer" if self.is_back else "Freed pinned numpy buffer")
+            except (RuntimeError, OSError) as e:
+                logger.debug(
+                    "free_host(back) skipped: %s" if self.is_back else "free_host skipped (context gone): %s", e
+                )
+                _clear_handled_error(self.cuda)
+            self.pinned_ptr = None
+            self.array = None  # a view into the freed block
+        if self.registered:
+            try:
+                self.cuda.host_unregister(self.array.ctypes.data)
+            except (RuntimeError, OSError) as e:
+                logger.debug("host_unregister(back) failed: %s" if self.is_back else "host_unregister failed: %s", e)
+                _clear_handled_error(self.cuda)
+            self.registered = False
+
+
 @dataclass
 class NumpyBuffers:
     """Pinned host buffer + D2H streams for numpy frame consumption (built lazily).
 
-    NumpyBuffers owns the CUDA streams and pinned host allocation.
+    NumpyBuffers owns the CUDA streams and the host buffers (front, back).
     close() tears them down idempotently.
     """
 
     cuda: ImporterCudaPort
     fmt: Format
+    front: _HostBuffer  # owns the memory; rotate() swaps buffer/back_buffer, not the owners
     buffer: object  # np.ndarray — reusable D2H destination
-    pinned_ptr: object  # c_void_p | None
-    host_registered_arr: object  # np.ndarray | None for cudaHostRegister fallback
     pinned_memory_available: bool
     primary_stream: object
     d2h_streams: list
@@ -576,9 +697,8 @@ class NumpyBuffers:
     chunk_plan: list  # [(offset, size), ...] for multi-stream D2H; empty when num_streams <= 1
     buffer_ptr: object  # ctypes.c_void_p | None — precomputed dst for D2H copy (fixed for buffer lifetime)
     # pipelined D2H double-buffer state (all None / False when not pipelined)
-    back_buffer: object = None  # second pinned host buffer
-    back_pinned_ptr: object = None  # CUDA ptr from malloc_host_alloc for back buffer
-    back_host_registered_arr: object = None  # ndarray from cudaHostRegister for back buffer
+    back: _HostBuffer | None = None  # owns the memory of the second host buffer
+    back_buffer: object = None  # second host buffer
     back_buffer_ptr: object = None  # precomputed c_void_p for back_buffer
     pipelined: bool = False  # pipelined D2H active
     priming: bool = False  # True before the first copy completes
@@ -595,8 +715,8 @@ class NumpyBuffers:
     ) -> NumpyBuffers:
         """Allocate pinned host buffer + D2H streams.
 
-        Allocation ladder: cudaMallocHost (portable pinned) → cudaHostRegister
-        (page-locked) → pageable fallback (when allow_pageable=True).
+        _HostBuffer.allocate() has the allocation ladder. When a step fails, the streams and
+        buffers of the steps before it are released and the error propagates.
 
         Raises ValueError for dtypes with no NumPy representation (bfloat16
         without ml_dtypes installed).  Use get_frame() for those dtypes.
@@ -610,60 +730,6 @@ class NumpyBuffers:
         cuda = conn.cuda
         nbytes = fmt.frame_nbytes
 
-        if high_priority:
-            primary_stream = cuda.create_stream_with_priority(flags=0x01)
-            d2h_streams = [primary_stream] + [
-                cuda.create_stream_with_priority(flags=0x01) for _ in range(num_streams - 1)
-            ]
-            logger.info("D2H streams created at HIGH priority")
-        else:
-            primary_stream = cuda.create_stream(flags=0x01)
-            d2h_streams = [primary_stream] + [cuda.create_stream(flags=0x01) for _ in range(num_streams - 1)]
-        logger.debug("Created D2H stream: primary=%r", primary_stream)
-
-        if num_streams > 1:
-            logger.info("Multi-stream D2H enabled: %d streams", num_streams)
-
-        pinned_ptr = None
-        host_registered_arr = None
-        buffer = None
-        pinned_memory_available = False
-
-        try:
-            pinned_ptr = cuda.malloc_host_alloc(nbytes, flags=0x01)
-            buf = (ctypes.c_ubyte * nbytes).from_address(pinned_ptr.value)
-            buffer = np.frombuffer(buf, dtype=fmt.numpy_dtype).reshape(fmt.shape)
-            pinned_memory_available = True
-            logger.debug("Allocated portable pinned numpy buffer: %s, %s", fmt.shape, fmt.dtype_str)
-        except (RuntimeError, OSError) as e:
-            if not allow_pageable:
-                raise RuntimeError(
-                    f"Pinned-memory allocation failed for {nbytes} bytes ({nbytes / 1_048_576:.1f} MB). "
-                    f"Set allow_pageable_fallback=True in ImportPolicy to allow ~2x slower pageable fallback. "
-                    f"Original error: {e}"
-                ) from e
-            logger.warning(
-                "cudaMallocHost failed for %d bytes (%.1f MB); trying cudaHostRegister: %s",
-                nbytes,
-                nbytes / 1_048_576,
-                e,
-            )
-            try:
-                fallback_arr = np.empty(fmt.shape, dtype=fmt.numpy_dtype)
-                cuda.host_register(fallback_arr.ctypes.data, fallback_arr.nbytes)
-                host_registered_arr = fallback_arr
-                buffer = fallback_arr
-                pinned_memory_available = True
-                logger.info("cudaHostRegister succeeded — using registered pinned memory")
-            except (RuntimeError, OSError) as e2:
-                logger.warning(
-                    "cudaHostRegister also failed — falling back to pageable memory "
-                    "(expect ~2x slower D2H bandwidth): %s",
-                    e2,
-                )
-                buffer = np.empty(fmt.shape, dtype=fmt.numpy_dtype)
-                pinned_memory_available = False
-
         chunk_plan: list[tuple[int, int]] = []
         if num_streams > 1:
             chunk = ((nbytes + num_streams - 1) // num_streams + 15) & ~15
@@ -674,43 +740,49 @@ class NumpyBuffers:
                     break
                 chunk_plan.append((offset, size))
 
-        # allocate a second pinned buffer using the same path that succeeded.
-        back_buffer = None
-        back_pinned_ptr = None
-        back_host_registered_arr = None
-        if pipelined:
-            if pinned_ptr is not None:
-                back_pinned_ptr = cuda.malloc_host_alloc(nbytes, flags=0x01)
-                _back_mem = (ctypes.c_ubyte * nbytes).from_address(back_pinned_ptr.value)
-                back_buffer = np.frombuffer(_back_mem, dtype=fmt.numpy_dtype).reshape(fmt.shape)
-            elif host_registered_arr is not None:
-                _back_arr = np.empty(fmt.shape, dtype=fmt.numpy_dtype)
-                cuda.host_register(_back_arr.ctypes.data, _back_arr.nbytes)
-                back_host_registered_arr = _back_arr
-                back_buffer = _back_arr
-            else:
-                back_buffer = np.empty(fmt.shape, dtype=fmt.numpy_dtype)
-            logger.debug("Allocated pipelined D2H back buffer: %s %s", fmt.shape, fmt.dtype_str)
+        d2h_streams: list = []
+        front = _HostBuffer(cuda)
+        back = _HostBuffer(cuda, is_back=True) if pipelined else None
+        try:
+            create_stream = cuda.create_stream_with_priority if high_priority else cuda.create_stream
+            for _ in range(max(1, num_streams)):
+                d2h_streams.append(create_stream(flags=0x01))
+            if high_priority:
+                logger.info("D2H streams created at HIGH priority")
+            logger.debug("Created D2H stream: primary=%r", d2h_streams[0])
+            if num_streams > 1:
+                logger.info("Multi-stream D2H enabled: %d streams", num_streams)
 
-        return cls(
-            cuda=cuda,
-            fmt=fmt,
-            buffer=buffer,
-            pinned_ptr=pinned_ptr,
-            host_registered_arr=host_registered_arr,
-            pinned_memory_available=pinned_memory_available,
-            primary_stream=primary_stream,
-            d2h_streams=d2h_streams,
-            num_streams=num_streams,
-            chunk_plan=chunk_plan,
-            buffer_ptr=ctypes.c_void_p(buffer.ctypes.data) if buffer is not None else None,
-            back_buffer=back_buffer,
-            back_pinned_ptr=back_pinned_ptr,
-            back_host_registered_arr=back_host_registered_arr,
-            back_buffer_ptr=ctypes.c_void_p(back_buffer.ctypes.data) if back_buffer is not None else None,
-            pipelined=pipelined,
-            priming=pipelined,
-        )
+            front.allocate(fmt, allow_pageable)
+            if back is not None:
+                back.allocate_like(front, fmt)
+
+            return cls(
+                cuda=cuda,
+                fmt=fmt,
+                front=front,
+                buffer=front.array,
+                pinned_memory_available=front.pinned_ptr is not None or front.registered,
+                primary_stream=d2h_streams[0],
+                d2h_streams=d2h_streams,
+                num_streams=num_streams,
+                chunk_plan=chunk_plan,
+                buffer_ptr=ctypes.c_void_p(front.array.ctypes.data),
+                back=back,
+                back_buffer=back.array if back is not None else None,
+                back_buffer_ptr=ctypes.c_void_p(back.array.ctypes.data) if back is not None else None,
+                pipelined=pipelined,
+                priming=pipelined,
+            )
+        except BaseException as e:
+            front.release()
+            if back is not None:
+                back.release()
+            for stream in d2h_streams:
+                _destroy_stream(cuda, stream)
+            if isinstance(e, (RuntimeError, OSError)):  # a CUDA call failed
+                _clear_handled_error(cuda)
+            raise
 
     def needs_rebuild(self, fmt: Format) -> bool:
         """True when the pre-allocated buffer doesn't match the new format."""
@@ -724,26 +796,26 @@ class NumpyBuffers:
     def drain(self) -> None:
         """Block until every enqueued D2H copy completes. Best-effort, idempotent.
 
-        Pipelined mode leaves one async copy in flight after each materialize();
+        Pipelined mode leaves one async copy in flight after each materialize(), and an
+        exception (Ctrl+C) in the other mode can leave one on each stream;
         callers must drain before freeing the pinned destination (close) or
         closing the IPC source mapping (Importer._leave_ring) — otherwise the
         copy can still be running when its endpoint is released (CUDA 719-class
         source-lifetime race).
         """
-        if self.primary_stream is not None:
-            with contextlib.suppress(RuntimeError, OSError):
-                self.cuda.stream_synchronize(self.primary_stream)
+        for stream in (self.primary_stream, *self.d2h_streams[1:]):  # d2h_streams[0] is the primary
+            if stream is not None:
+                try:
+                    self.cuda.stream_synchronize(stream)
+                except (RuntimeError, OSError) as e:
+                    logger.debug("Wait for the D2H copy failed: %s", e)
+                    _clear_handled_error(self.cuda)
 
     def close(self) -> None:
         """Idempotent teardown: free pinned allocation, destroy streams."""
-        self.drain()  # in-flight pipelined copy writes into the buffer freed below
-        if self.pinned_ptr is not None:
-            try:
-                self.cuda.free_host(self.pinned_ptr)
-                logger.debug("Freed pinned numpy buffer")
-            except (RuntimeError, OSError) as e:
-                logger.debug("free_host skipped (context gone): %s", e)
-            self.pinned_ptr = None
+        self.drain()  # a copy in flight writes into the buffers freed below
+        self.front.release()
+        if self.front.array is None:
             # Drop the numpy view that aliases the now-freed CUDA-pinned allocation.
             # ctypes docs: a ctypes buffer's Python owner must outlive every view into it.
             # Clearing here ensures post-close access fails loudly (AttributeError on None)
@@ -751,45 +823,20 @@ class NumpyBuffers:
             self.buffer = None
             self.buffer_ptr = None  # precomputed pointer into freed allocation — clear it
 
-        if self.host_registered_arr is not None:
-            try:
-                self.cuda.host_unregister(self.host_registered_arr.ctypes.data)
-            except (RuntimeError, OSError) as e:
-                logger.debug("host_unregister failed: %s", e)
-            self.host_registered_arr = None
-
-        for i, stream in enumerate(self.d2h_streams):
-            if i == 0:
-                continue  # primary_stream destroyed below
+        # Each stream leaves the object before its destroy: after an interrupt here, the next
+        # close() must not use a destroyed stream.
+        while len(self.d2h_streams) > 1:
+            stream = self.d2h_streams.pop()
             if stream is not None:
-                with contextlib.suppress(RuntimeError, OSError):
-                    self.cuda.destroy_stream(stream)
-        self.d2h_streams.clear()
+                _destroy_stream(self.cuda, stream)
+        self.d2h_streams.clear()  # [0] is primary_stream
 
-        if self.primary_stream is not None:
-            try:
-                self.cuda.destroy_stream(self.primary_stream)
-                logger.debug("Destroyed D2H stream")
-            except (RuntimeError, OSError) as e:
-                logger.debug("D2H stream destroy skipped (context gone): %s", e)
-            self.primary_stream = None
+        primary, self.primary_stream = self.primary_stream, None
+        if primary is not None:
+            _destroy_stream(self.cuda, primary)
 
-        # free pipelined back buffer.
-        if self.back_pinned_ptr is not None:
-            try:
-                self.cuda.free_host(self.back_pinned_ptr)
-                logger.debug("Freed pipelined back buffer")
-            except (RuntimeError, OSError) as e:
-                logger.debug("free_host(back) skipped: %s", e)
-            self.back_pinned_ptr = None
-            self.back_buffer = None
-            self.back_buffer_ptr = None
-        if self.back_host_registered_arr is not None:
-            try:
-                self.cuda.host_unregister(self.back_host_registered_arr.ctypes.data)
-            except (RuntimeError, OSError) as e:
-                logger.debug("host_unregister(back) failed: %s", e)
-            self.back_host_registered_arr = None
+        if self.back is not None:
+            self.back.release()
             self.back_buffer = None
             self.back_buffer_ptr = None
 
@@ -1256,8 +1303,10 @@ class ReceiverSession:
             self._consumer.accept(fmt)
             self._open_slots(conn)
             self._consumer.attach(conn, fmt)
-        except BaseException:
+        except BaseException as e:
             self._close_ring(conn)
+            if isinstance(e, (RuntimeError, OSError)):  # a CUDA call failed, for example the open of a handle
+                _clear_handled_error(cuda)
             raise
         self.conn, self.fmt = conn, fmt
         # A sender counts write_idx from scratch at each start: with the index of the ring before
@@ -1510,8 +1559,7 @@ class _NumpyBackend:
         session = importer._session
         fmt = session.fmt
         if importer._numpy is None or importer._numpy.needs_rebuild(fmt):
-            if importer._numpy is not None:
-                importer._numpy.close()
+            importer._close_numpy()  # also drops it: when the build raises, the next call builds again
             importer._numpy = NumpyBuffers.build(
                 session.conn,
                 fmt,
@@ -1545,7 +1593,11 @@ class _NumpyBackend:
                     return None  # get_frame_numpy surfaces as NO_FRAME
                 # Steady state: sync the previous call's copy (now in nb.buffer = front),
                 # enqueue this call's copy into nb.back_buffer, then return front.
-                conn.cuda.stream_synchronize(nb.primary_stream)
+                try:
+                    conn.cuda.stream_synchronize(nb.primary_stream)
+                except (RuntimeError, OSError):
+                    nb.priming = True  # the buffer of the failed copy must not go out later as a frame
+                    raise
                 conn.cuda.memcpy_async(
                     dst=nb.back_buffer_ptr,
                     src=conn.dev_ptrs[read_slot],

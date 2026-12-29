@@ -29,7 +29,7 @@ struct CudaDeviceSession {
     bool fatal = false;
     // Non-fatal diagnostic (skipped/failed probe, WDDM support envelope note, ...). Callers
     // should surface this even when fatal is false -- see CudaLinkInTOP/CudaLinkOutTOP's
-    // myInitNote wiring.
+    // NodeStatus::start() call.
     std::string note;
 
     CudaDeviceSession(TD::TOP_Context* context, bool highPriorityStream) {

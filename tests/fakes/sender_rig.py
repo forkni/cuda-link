@@ -104,6 +104,11 @@ class Source(FakeTOPHandle):
         self._pixel_format_name = "useinput"
         self._pixel_format, self._channels, self._cuda_size = pixel_format, channels, block_size
 
+    def show_memory(self, name: str, channels: int, block_size: int, data_type: Any = None) -> None:
+        """A source with exactly this pixelFormatName and this block of cudaMemory()."""
+        self._pixel_format_name, self._pixel_format = name, "8-bit fixed (RGBA)"  # a format that can be shared
+        self._channels, self._cuda_size, self._cuda_data_type = channels, block_size, data_type
+
     def cuda_memory(self, stream: Any = None, pixel_format: str | None = None) -> FakeCUDAMemoryRef:
         ref = super().cuda_memory(stream=stream, pixel_format=pixel_format)
         ref.owner = _Block()

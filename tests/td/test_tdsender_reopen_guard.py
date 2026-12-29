@@ -7,23 +7,36 @@ TDSender geometry-change reopen: failure handling and flags-only changes
   re-initializes through the lazy-init path.
 - An ``extra_flags``-only change (rg8fixed <-> monoalpha8fixed: same shape and dtype,
   different FLAGS_MONO_ALPHA) must trigger a reopen so the receiver sees the new flag.
+- An error in the last step of an open, the order of the source, is a failed open: the new
+  Exporter closes, and the version of the stream still goes up at each later change.
 """
 
 from __future__ import annotations
 
-from collections.abc import Generator
+import contextlib
+import sys
+from collections.abc import Callable, Generator
+from multiprocessing.shared_memory import SharedMemory
+from typing import Any
 
 import pytest
 from fakes.sender_rig import SenderRig, sender_rigs
-from TDSender import _channel_flags
 
-from cuda_link.shm_protocol import FLAGS_BGRA, FLAGS_MONO_ALPHA
+from cuda_link.shm_protocol import FLAGS_BGRA, FLAGS_MONO_ALPHA, read_version
+
+held_segment_lives_on = pytest.mark.skipif(
+    sys.platform != "win32", reason="POSIX unlinks a segment at the close, so the next stream gets another one"
+)
 
 
 @pytest.fixture
-def rig(monkeypatch: pytest.MonkeyPatch) -> Generator[SenderRig, None, None]:
-    for make_rig in sender_rigs(monkeypatch):
-        yield make_rig()
+def make_rig(monkeypatch: pytest.MonkeyPatch) -> Generator[Callable[..., SenderRig], None, None]:
+    yield from sender_rigs(monkeypatch)
+
+
+@pytest.fixture
+def rig(make_rig: Callable[..., SenderRig]) -> SenderRig:
+    return make_rig()
 
 
 def _fail_a_size_change(rig: SenderRig) -> None:
@@ -93,6 +106,108 @@ def test_each_new_stream_has_a_new_version_an_order_and_its_own_handle(rig: Send
     assert [stream for stream, _ in rig.source.cuda_memory_calls] == [None, first, first, second, second, third]
 
 
+def _fail_the_next_source_order(rig: SenderRig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The next event record gives a CUDA error, once, and latches it as the runtime does.
+
+    fail_stream() cannot do this: a new stream ends its error, and this one comes after the
+    Exporter has opened its stream.
+    """
+    record = rig.cuda.record_event
+
+    def _fail_once(event: Any, stream: Any = None) -> None:
+        monkeypatch.setattr(rig.cuda, "record_event", record)
+        rig.cuda._sticky_error = 400  # cudaErrorInvalidResourceHandle
+        raise RuntimeError("injected record failure")
+
+    monkeypatch.setattr(rig.cuda, "record_event", _fail_once)
+
+
+def test_a_failed_source_order_at_a_size_change_is_a_failed_open(
+    rig: SenderRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.open()
+    assert rig.cook() is True
+    rig.source.show(width=128)
+    _fail_the_next_source_order(rig, monkeypatch)
+
+    assert rig.cook() is False  # must not raise out of the cook
+    assert not rig.engine.is_ready()
+    assert rig.errors() == ["Reopen failed: injected record failure"]
+
+    rig.let_old_ring_go()
+    rig.open()
+    assert rig.cook() is True
+    assert rig.header().width == 128
+    source_orders = [stream for event, stream in rig.cuda.recorded_events if event == "sync_event"]
+    assert len(set(source_orders)) == 2, "the stream that publishes must have its order"
+    assert len(rig.cuda.allocations) == rig.num_slots, "only the live ring stays allocated"
+    assert rig.host.status_calls[-2:] == [("clear", None), ("info", "128x64 rgba8fixed")]
+
+
+def test_a_failed_source_order_at_the_first_open_leaves_nothing_open(
+    rig: SenderRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fail_the_next_source_order(rig, monkeypatch)
+    assert rig.cook() is False
+    assert not rig.engine.is_ready()
+    assert rig.errors() == ["Initialization failed: injected record failure"]
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=rig.name)
+
+    rig.let_old_ring_go()
+    rig.open()  # it must not meet its own name
+    assert rig.cook() is True
+    assert len(rig.errors()) == 1
+    assert len(rig.cuda.allocations) == rig.num_slots, "only the live ring stays allocated"
+
+
+@held_segment_lives_on
+def test_an_attached_receiver_sees_a_new_version_after_a_failed_source_order(
+    rig: SenderRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The segment lives on while a receiver holds it, and an equal version says "same ring"."""
+    rig.open()
+    assert rig.cook() is True
+    held = SharedMemory(name=rig.name)
+    try:
+        seen = [read_version(held.buf)]
+        rig.source.show(width=128)
+        _fail_the_next_source_order(rig, monkeypatch)
+        with contextlib.suppress(RuntimeError):  # the test above says that it must not raise
+            rig.cook()
+        for width in (128, 256):
+            rig.source.show(width=width)
+            published = False
+            for _ in range(3):  # a cook that waits for the old ring, one that opens, one that publishes
+                rig.let_old_ring_go()
+                published = published or rig.cook()
+            assert published
+            seen.append(read_version(held.buf))
+    finally:
+        held.close()
+    assert seen == sorted(set(seen)), "each new ring needs a version that the receiver has not seen"
+
+
+@held_segment_lives_on
+def test_a_new_engine_counts_on_from_a_segment_that_a_receiver_holds(make_rig: Callable[..., SenderRig]) -> None:
+    """A Numslots, device or name change makes a new engine, which knows no earlier version."""
+    first = make_rig()
+    first.open()
+    assert first.cook() is True
+    held = SharedMemory(name=first.name)
+    try:
+        seen = read_version(held.buf)
+        first.engine.cleanup()
+        first.let_old_ring_go()
+        second = make_rig()
+        second.name = second.engine.shm_name = first.name
+        second.open()
+        assert second.cook() is True
+        assert read_version(held.buf) > seen
+    finally:
+        held.close()
+
+
 def test_flags_only_change_triggers_reopen(rig: SenderRig) -> None:
     rig.source.show("rg8fixed")
     rig.open()
@@ -129,23 +244,6 @@ def test_a_change_of_one_format_property_opens_a_new_stream(
     header = rig.header()
     assert (header.num_comps, header.bits_per_comp) == comps_and_bits
     assert (header.width, header.height, header.flags) == (64, 64, flags)
-
-
-@pytest.mark.parametrize(
-    ("pixel_format_name", "channels", "dtype", "expected"),
-    [
-        ("rgba8fixed", 4, "uint8", FLAGS_BGRA),
-        ("rgba16fixed", 4, "uint16", 0),
-        ("rgba32float", 4, "float32", 0),
-        ("rg8fixed", 2, "uint8", 0),
-        ("monoalpha8fixed", 2, "uint8", FLAGS_MONO_ALPHA),
-        ("mono8fixed", 1, "uint8", 0),
-    ],
-    ids=["rgba8-bgra", "rgba16", "rgba32f", "rg8", "monoalpha8", "mono8"],
-)
-def test_channel_flags(pixel_format_name: str, channels: int, dtype: str, expected: int) -> None:
-    # TD cudaMemory() returns 8-bit RGBA as B,G,R,A; 16/32-bit RGBA stay R,G,B,A.
-    assert _channel_flags(pixel_format_name, channels, dtype) == expected
 
 
 def test_rgba8_source_publishes_bgra_flag(rig: SenderRig) -> None:

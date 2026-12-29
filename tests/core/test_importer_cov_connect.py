@@ -360,6 +360,27 @@ def test_a_failed_slot_closes_the_slots_before_it_and_the_segment(
     assert [segment.buf for segment in segments] == [None]  # opened once, and closed
 
 
+@pytest.mark.parametrize("call", ["ipc_open_mem_handle", "ipc_open_event_handle"], ids=["memory", "event"])
+def test_a_failed_connect_leaves_no_cuda_error_latched(
+    temp_shm_name: str, shared_memory_cleanup: list, call: str
+) -> None:
+    """CUDA keeps the code of the failed call: the frames after a later good connect would raise."""
+    cuda = FakeCUDAAdapter()
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        cuda._sticky_error = 201
+        raise RuntimeError("boom")
+
+    setattr(cuda, call, fail)
+    writer, _ = _make_valid_shm(temp_shm_name, shared_memory_cleanup, nonzero_event_slots=(0,))
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            _open(temp_shm_name, cuda)
+    finally:
+        writer.close()
+    assert cuda.peek_last_error() == 0
+
+
 def _with_cupy_only(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_imp_mod, "TORCH_AVAILABLE", False)
     monkeypatch.setattr(_imp_mod, "CUPY_AVAILABLE", True)

@@ -45,20 +45,17 @@ from NVTXShim import pop_range as _nvtx_pop  # noqa: E402
 from NVTXShim import push_range as _nvtx_push  # noqa: E402
 from SenderDirectory import RefusedName, SenderKind  # noqa: E402
 from SHMProtocol import (  # noqa: E402
-    FLAGS_FLOAT16_SOURCE,
     INFO_CHOP_FRAME_MOD,
     SLOT_META_CHANNELS,
-    DtypeCodec,
     read_version,
     set_version,
 )
 from TDConfig import TDSenderConfig  # noqa: E402
 from TDHost import TDHost  # noqa: E402
 from TDPixelFormat import F16_CONVERT_TARGET as _F16_CONVERT_TARGET  # noqa: E402
-from TDPixelFormat import NAME_TO_DTYPE as _PIXEL_FMT_NAME_TO_DTYPE  # noqa: E402, F401  # tests import it from here
-from TDPixelFormat import channel_flags as _channel_flags  # noqa: E402
+from TDPixelFormat import WireFormat, dtype_of_size, memory_dtype  # noqa: E402
 from TDPixelFormat import label as _format_label  # noqa: E402
-from TDPixelFormat import to_wire as _format_to_wire  # noqa: E402
+from TDPixelFormat import resolve as _resolve_format  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Module-level constants (TD 2025 pixel-format rejection table)
@@ -99,77 +96,6 @@ def _keep_for_process_life(blocks: object) -> None:
     """Keep the given CUDAMemoryRef objects until the process exits."""
     store = sys.modules.setdefault(_KEPT_SOURCES_KEY, types.ModuleType(_KEPT_SOURCES_KEY))
     store.__dict__.setdefault("blocks", []).extend(blocks)
-
-
-# ---------------------------------------------------------------------------
-# Helper functions
-# ---------------------------------------------------------------------------
-
-
-def _cm_dtype_to_str(cm_data_type: object) -> str:
-    """Map CUDAMemoryRef.data_type (numpy dtype) to a DtypeCodec dtype string.
-
-    Falls back to "uint8" for unknown or missing dtype objects.
-    """
-    try:
-        name = cm_data_type.name  # e.g. "float32", "uint8", "float16"
-        if name in DtypeCodec.supported():
-            return name
-    except (AttributeError, TypeError):
-        pass
-    return "uint8"
-
-
-def _guess_dtype_from_buffer_size(width: int, height: int, channels: int, buffer_size: int | None) -> str:
-    """Estimate dtype from bytes-per-pixel ratio when data_type is not yet known.
-
-    Used at initialize() time before the first cuda_memory() call reveals the actual dtype,
-    and as a size-authoritative fallback when cm.data_type is stale or None.
-
-    Maps to TD-shareable (non-rejected) dtypes only:
-      1 byte/component → uint8   ("8-bit fixed")
-      2 bytes/component → uint16  ("16-bit fixed") — NOT float16 (TD rejects float16)
-      4 bytes/component → float32 ("32-bit float")
-    """
-    if buffer_size is None or width <= 0 or height <= 0 or channels <= 0:
-        return "uint8"
-    bpp = round(buffer_size / (width * height * channels), 1)
-    return {1.0: "uint8", 2.0: "uint16", 4.0: "float32"}.get(bpp, "uint8")
-
-
-def _resolve_frame_dtype(
-    width: int,
-    height: int,
-    channels: int,
-    cm_size: int | None,
-    cm_data_type: object,
-    fallback_dtype: str,
-) -> str:
-    """Return the authoritative dtype for an incoming frame.
-
-    cm.size is the ground truth because it is exactly what Exporter.export validates.
-    cm.data_type.name can be None or stale on the transition frame when TD switches
-    texture format — so we cross-check name and size and fall back to the size-derived
-    dtype when they disagree.
-
-    Resolution order:
-      1. If cm.data_type.name is in DtypeCodec.supported() AND its itemsize matches
-         the real byte count → name is correct, return it.
-      2. Else derive dtype from bytes-per-pixel via _guess_dtype_from_buffer_size and
-         return that if it matches the size.
-      3. Otherwise return fallback_dtype (typically the current spec's dtype).
-    """
-    name = _cm_dtype_to_str(cm_data_type)  # "uint8" on None/unknown
-    px = width * height * channels
-    if px > 0 and cm_size:
-        # Path 1: explicit name is consistent with the byte count — trust it.
-        if name in DtypeCodec.supported() and DtypeCodec.itemsize(name) * px == cm_size:
-            return name
-        # Path 2: name is stale/wrong — derive from bytes.
-        guessed = _guess_dtype_from_buffer_size(width, height, channels, cm_size)
-        if DtypeCodec.itemsize(guessed) * px == cm_size:
-            return guessed
-    return fallback_dtype
 
 
 # ---------------------------------------------------------------------------
@@ -227,12 +153,7 @@ class TDSenderEngine:
             settle_frames=config.barrier_settle_frames,
         )
 
-        # Engine-held monotonic version counter — used to seed set_version() after
-        # close()+open() so the receiver always sees a strictly-greater version and
-        # triggers _refresh_on_version_change. Without this, Exporter.close() unlinks
-        # the SHM, the fresh segment starts at version 1 again, and the receiver's
-        # `version != last_version` check silently passes (1 != 1 → False).
-        self._ipc_version: int = 0
+        self._ipc_version: int = 0  # of the last stream this engine opened (_raise_version)
 
         # TD-specific per-frame state (not in canonical Exporter)
         self._warned_format: bool = False
@@ -246,12 +167,10 @@ class TDSenderEngine:
         self._last_fmt_needs_conv: bool = False
         self._last_pixel_fmt_name: str = ""  # last seen pixelFormatName; change → override dtype
 
-        # Steady-state fast path: skip _resolve_frame_dtype + pixelFormatName override + H2 block
-        # when all cm inputs are identical to the previous exported frame.
-        # Cache is invalidated whenever the key tuple changes (format/geometry transition).
+        # Steady-state fast path of _frame_format(): a frame with the inputs of the one before
+        # does not call resolve() again.
         self._last_geom_key: tuple = ()
-        self._last_resolved_dtype: str = ""
-        self._last_cm_channels: int = 0
+        self._last_format: WireFormat | None = None  # what resolve() gave for _last_geom_key
         self._last_pub_status: str = ""
 
         # Windowed periodic stats report — shares ReportWindow with TDReceiverEngine.
@@ -584,8 +503,36 @@ class TDSenderEngine:
         self._hold_next_try = 0.0
         self._hold_attempts = 0
 
-    def _arm_same_stream_ordering(self) -> None:
-        """Declare same-stream producer ordering on the current Exporter's IPC stream.
+    def _open_exporter(self, spec: FrameSpec) -> None:
+        """Open an Exporter for *spec* with the current policy: the one open path of the Sender.
+
+        A failure raises, and leaves no Exporter open and self._exporter as it was.
+        """
+        # The kind keeps it apart from a C++ Out TOP of this TouchDesigner on the same name.
+        exporter = Exporter.open(spec, policy=self._policy, cuda=self._cuda, sender_kind=SenderKind.TOX)
+        try:
+            self._raise_version(exporter.shm_handle.buf)
+            self._arm_same_stream_ordering(exporter)
+        except BaseException:
+            with contextlib.suppress(Exception):  # noqa: BLE001  # the first error is the one to report
+                exporter.recover()  # with an error latched, close() would leave the GPU buffers allocated
+                exporter.close(wait=False)  # _check_deferred_cleanup() frees the GPU buffers
+            raise
+        self._exporter = exporter
+        self._current_spec = spec
+
+    def _raise_version(self, buf: memoryview) -> None:
+        """Give the new stream a version that no receiver of an earlier one has seen.
+
+        A receiver opens the GPU handles again when the version is not the one it has. While a
+        receiver holds the segment, Exporter.open() attaches to it and counts on. A new segment
+        starts to count at 1 again, so it gets the next version of this engine.
+        """
+        self._ipc_version = max(read_version(buf), self._ipc_version + 1)
+        set_version(buf, self._ipc_version)
+
+    def _arm_same_stream_ordering(self, exporter: Exporter) -> None:
+        """Declare same-stream producer ordering on the IPC stream of *exporter*.
 
         The TD sender fetches texture memory via ``cudaMemory(stream=ipc_stream.value)``
         (export_frame step 1), so TD enqueues its GL→CUDA interop work on the same stream
@@ -593,11 +540,8 @@ class TDSenderEngine:
         sync event on the IPC stream itself is the canonical declaration of that invariant;
         the per-frame ``stream_wait_event`` on an already-completed event is a cheap
         CUDA no-op in steady state.
-
-        Call once immediately after every ``Exporter.open(...)`` (both the initial open and
-        any format-change reopen) before the first ``export_frame()`` on that instance.
         """
-        self._exporter.record_source_sync(int(self._exporter.ipc_stream.value))
+        exporter.record_source_sync(int(exporter.ipc_stream.value))
 
     @staticmethod
     def _resolve_export_sync(export_sync: bool | None) -> bool:
@@ -667,8 +611,8 @@ class TDSenderEngine:
 
         Called by CUDAIPCExtension.initialize() when the COMP first activates or
         after a mode switch. Geometry (width/height/channels) is known at this point;
-        dtype is guessed from buffer_size ratio and corrected on the first export_frame()
-        call when cuda_memory() reveals the actual data_type.
+        dtype is guessed from buffer_size and corrected on the first export_frame()
+        call when cuda_memory() reveals the actual format.
 
         Args:
             width: Texture width in pixels.
@@ -679,6 +623,11 @@ class TDSenderEngine:
         Returns:
             True if Exporter opened successfully, False otherwise.
         """
+        dtype = dtype_of_size(width * height * channels, buffer_size, exact=False) or "uint8"
+        return self._start(width, height, channels, dtype, extra_flags)
+
+    def _start(self, width: int, height: int, channels: int, dtype: str, flags: int) -> bool:
+        """Open the first Exporter of this engine. A failure sets the error status."""
         if self._initialized:
             self._log("Already initialized")
             return True
@@ -688,18 +637,15 @@ class TDSenderEngine:
             # during this Sender's WDDM-saturating init burst.
             self._barrier.acquire(os.getpid(), log_fn=self._log)
 
-            # Best-guess dtype — corrected on first export_frame() if wrong.
-            dtype_guess = _guess_dtype_from_buffer_size(width, height, channels, buffer_size)
-
             spec = FrameSpec(
                 shm_name=self.shm_name,
                 height=height,
                 width=width,
                 channels=channels,
-                dtype=dtype_guess,
+                dtype=dtype,
                 num_slots=self.num_slots,
                 device=self.device,
-                extra_flags=extra_flags,
+                extra_flags=flags,
             )
             # TD source is a transient cook-scoped TOP texture (cm.ptr): blocking export is
             # the default so the D2D read finishes before TD recycles it (CUDA 719 fix).
@@ -713,7 +659,7 @@ class TDSenderEngine:
                     force=True,
                 )
 
-            policy = ExportPolicy(
+            self._policy = ExportPolicy(
                 export_sync=effective_sync,
                 flush_probe=self._config.export_flush_probe,
                 # The .tox Sender keeps the plain stream path: graphs on vs off measured
@@ -729,19 +675,7 @@ class TDSenderEngine:
                 doorbell=self._config.doorbell,
             )
 
-            # The kind keeps it apart from a C++ Out TOP of this TouchDesigner on the same name.
-            self._exporter = Exporter.open(spec, policy=policy, cuda=self._cuda, sender_kind=SenderKind.TOX)
-            self._current_spec = spec
-            self._policy = policy
-
-            self._arm_same_stream_ordering()
-
-            # Seed the monotonic version counter from the freshly-opened SHM segment.
-            # The receiver will cache this value (ipc_version) on first connect; any
-            # subsequent reopen must produce a strictly-greater value so the receiver's
-            # `version != last_version` check fires. See export_frame() for the bump.
-            if self._exporter.shm_handle is not None:
-                self._ipc_version = read_version(self._exporter.shm_handle.buf)
+            self._open_exporter(spec)
 
             # Cache ExportBuffer handle — eliminates per-frame ownerComp.op() lookup.
             self._export_buffer = self._host.find_top(_EXPORT_BUFFER_NAME)
@@ -800,6 +734,52 @@ class TDSenderEngine:
     def _now_ms(self) -> float:
         return self._clock() * 1000
 
+    def _frame_format(self, src_name: str, pf_name: str, cm: Any) -> WireFormat | None:
+        """The wire format of this frame (TDPixelFormat.resolve() decides), or None to skip it.
+
+        src_name is the pixelFormatName of the source and pf_name the one that cudaMemory() shares.
+        A frame with the inputs of the frame before takes its result again: this runs at each cook.
+        """
+        key = (src_name, cm.width, cm.height, cm.channels, cm.size, str(getattr(cm, "data_type", None)))
+        if key == self._last_geom_key:
+            return self._last_format
+
+        fmt = _resolve_format(src_name, cm)
+        if fmt is None:
+            if not self._warned_dtype_size:
+                values = cm.width * cm.height * cm.channels
+                self._log(
+                    f"Unsupported bytes-per-pixel ({cm.size} bytes for {cm.width}x{cm.height}x{cm.channels} = "
+                    f"{(cm.size or 0) / max(values, 1):.2f}); skipping frame. "
+                    "Supported: 1 (uint8), 2 (uint16), 4 (float32).",
+                    force=True,
+                )
+                self._warned_dtype_size = True
+            return None
+        self._warned_dtype_size = False  # reset once a valid size is seen
+
+        if fmt.source == "name":
+            if pf_name != self._last_pixel_fmt_name:
+                in_memory = memory_dtype(cm)
+                if (in_memory, cm.channels) != (fmt.dtype, fmt.channels):
+                    self._log(
+                        f"pixelFormatName changed to {pf_name!r} ({fmt.dtype}/{fmt.channels}ch); the CUDA memory "
+                        f"still has {in_memory or 'no known dtype'}/{cm.channels}ch (cm.size={cm.size})",
+                        force=True,
+                    )
+                self._last_pixel_fmt_name = pf_name
+        elif fmt.source == "padding":
+            self._log(
+                f"cm.channels={cm.channels} inconsistent with cm.size={cm.size}; inferring "
+                f"{fmt.channels}ch {fmt.dtype} from physical CUDA allocation (RGBA-padded mono source).",
+                force=True,
+            )
+
+        self._last_geom_key = key
+        self._last_format = fmt
+        self._last_pub_status = ""  # the status text is built again after any change
+        return fmt
+
     def export_frame(self, top_op: object = None) -> bool:
         """Export the ExportBuffer TOP texture via CUDA IPC.
 
@@ -825,19 +805,16 @@ class TDSenderEngine:
         if not self._host.is_active():
             return False
 
-        # Float16 sources are shared as float32 via cudaMemory(pixelFormat=...). From here on
-        # _pf_name is the converted format, so dtype mapping, flags and status all see float32.
-        _pf_name = str(getattr(top_op, "pixel_format_name", "") or "")
-        _convert_to = _F16_CONVERT_TARGET.get(_pf_name)
+        # Float16 sources are shared as float32 via cudaMemory(pixelFormat=...). _pf_name is the
+        # format that is shared, and the status shows it.
+        _src_name = str(getattr(top_op, "pixel_format_name", "") or "")
+        _convert_to = _F16_CONVERT_TARGET.get(_src_name)
+        _pf_name = _convert_to or _src_name
         if _convert_to != self._f16_convert_to:
             if _convert_to is not None:
-                self._log(f"Float16 source {_pf_name!r} — sharing as {_convert_to!r} via cudaMemory()", force=True)
+                self._log(f"Float16 source {_src_name!r} — sharing as {_convert_to!r} via cudaMemory()", force=True)
             self._f16_convert_to = _convert_to
         _cm_kwargs = {"pixel_format": _convert_to} if _convert_to is not None else {}
-        # Tells a TouchDesigner receiver to make a 16-bit texture again (ADR-0020).
-        _f16_flag = FLAGS_FLOAT16_SOURCE if _convert_to is not None else 0
-        if _convert_to is not None:
-            _pf_name = _convert_to
 
         # Pixel-format rejection (TD 2025 CUDA interop quirks — see _is_unsupported_format).
         if _convert_to is None and self._is_unsupported_format(top_op):
@@ -870,43 +847,19 @@ class TDSenderEngine:
             except Exception as e:  # noqa: BLE001  # TD cuda_memory() error taxonomy is broad; cook callback must degrade, not crash
                 self._log(f"Auto-init: cuda_memory() failed: {e}", force=True)
                 return False
-            # Use pixelFormatName as authoritative dtype/channel source at init time.
-            # cm.size may still reflect a stale allocation from the previous session
-            # (TD holds the old CUDA memory until ExportBuffer is explicitly re-cooked).
-            # pixelFormatName updates immediately when the source format changes, so it
-            # gives the correct dtype even before cm.size has caught up.
-            _pf_init = _pf_name  # already the float32 target for a converted float16 source
-            _pf_init_wire = _format_to_wire(_pf_init)
-            if _pf_init_wire is not None:
-                _init_dtype, _init_ch, _init_extra_flags = _pf_init_wire
-                # Compute the buffer_size that should correspond to the declared format.
-                # _guess_dtype_from_buffer_size will then derive the same dtype from it,
-                # ensuring _current_spec uses the correct dtype from the start.
-                _init_size = cm_probe.width * cm_probe.height * _init_ch * DtypeCodec.itemsize(_init_dtype)
-                self._last_pixel_fmt_name = _pf_init  # seed cache — first export frame won't re-override
-                if not self._refused_name.refused:  # a refused sender logged this at its first try
-                    self._log(
-                        f"Auto-init dtype from pixelFormatName={_pf_init!r}: {_init_dtype}/{_init_ch}ch",
-                        force=True,
-                    )
-                self.initialize(
-                    cm_probe.width,
-                    cm_probe.height,
-                    _init_ch,
-                    _init_size,
-                    extra_flags=_init_extra_flags | _f16_flag,
+            self._last_pixel_fmt_name = _pf_name  # not a change of the format: nothing to log
+            fmt = self._frame_format(_src_name, _pf_name, cm_probe)
+            if fmt is None:
+                # No stream opens before there is a frame that can go out. This also replaces the
+                # error of an earlier try, for example a name that is free by now.
+                self._show_error_status("Source CUDA memory fits no pixel format")
+                return False
+            if fmt.source == "name" and not self._refused_name.refused:  # it logged this at its first try
+                self._log(
+                    f"Auto-init dtype from pixelFormatName={_pf_name!r}: {fmt.dtype}/{fmt.channels}ch",
+                    force=True,
                 )
-            else:
-                # Unmapped name (e.g. "useinput"): derive flags from the same dtype guess
-                # initialize() makes, so a 4ch uint8 source gets FLAGS_BGRA from the start
-                # and the first export frame does not reopen the Exporter over a flag mismatch.
-                _guess_dtype = _guess_dtype_from_buffer_size(
-                    cm_probe.width, cm_probe.height, cm_probe.channels, cm_probe.size
-                )
-                _init_extra_flags = _channel_flags(_pf_init, cm_probe.channels, _guess_dtype)
-                self.initialize(
-                    cm_probe.width, cm_probe.height, cm_probe.channels, cm_probe.size, extra_flags=_init_extra_flags
-                )
+            self._start(cm_probe.width, cm_probe.height, fmt.channels, fmt.dtype, fmt.flags)
             if self._stream_restarted and not self._initialized and not self._refused_name.refused:
                 # No new attempt on each cook: a failed open logs a traceback each time.
                 self._restart_init_failed = True
@@ -936,132 +889,14 @@ class TDSenderEngine:
                 self._log(f"cudaMemory() failed: {cuda_err}", force=True)
                 return False
 
-            # Steady-state fast path — skip dtype resolution when all cm inputs are identical
-            # to the previous successfully exported frame.  On any change, the slow path
-            # re-runs and updates the cache.  The geometry/reopen check below always runs.
-            _geom_key = (
-                _pf_name,
-                cm.width,
-                cm.height,
-                cm.channels,
-                cm.size,
-                str(getattr(cm, "data_type", None)),
-            )
-            if _geom_key == self._last_geom_key:
-                # Fast path: reuse cached resolution outputs (~5–15 µs/frame on TD main thread).
-                cm_channels = self._last_cm_channels
-                resolved_dtype = self._last_resolved_dtype
-            else:
-                # Slow path: full dtype resolution + pixelFormatName override + H2 inference.
-                #
-                # Dynamic geometry / dtype correction — close+reopen Exporter if needed.
-                #
-                # We use cm.size as the authoritative dtype signal because cm.data_type can be
-                # None or stale on the transition frame when the TD source switches texture
-                # format mid-stream.  Without this, a uint8→float32 flip produces 4× the
-                # expected byte count but _cm_dtype_to_str still returns "uint8", the guard
-                # sees "no change", and Exporter.export spams "Size mismatch" forever.
-                #
-                # cm.channels is the LIVE channel count from the CUDAMemoryRef — using the
-                # cached spec value would cause stale `px` computation when the TD source
-                # switches channel count (e.g. 4ch RGBA → 1ch mono), causing _resolve_frame_dtype
-                # to compute the wrong bytes-per-pixel and misidentify the dtype.
-                cm_channels = cm.channels
-                resolved_dtype = _resolve_frame_dtype(
-                    cm.width, cm.height, cm_channels, cm.size, cm.data_type, self._current_spec.dtype
-                )
-
-                # pixelFormatName override — TD's immediate, authoritative format signal.
-                # Applied on every frame when the name maps to a known dtype so that
-                # dtype-shrink transitions (e.g. float32→uint8) are detected before TD's CUDA
-                # allocation has caught up: cm.size lags permanently on a shrink, but
-                # pixelFormatName and cm.data_type both update immediately.
-                #
-                # GpuFrame then uses self._exporter.data_size (dtype-derived) as the copy
-                # length, reading only the valid front region of the (still-oversized) GPU
-                # allocation — the same approach v1.5.1 uses with its fixed slot size.
-                #
-                _pf_name_override = False
-                if _pf_name:
-                    _pf_wire = _format_to_wire(_pf_name)
-                    if _pf_wire is not None:
-                        _pf_dtype, _pf_ch, _ = _pf_wire
-                        if _pf_name != self._last_pixel_fmt_name:
-                            # Format name changed — log the transition once.
-                            if _pf_dtype != resolved_dtype or _pf_ch != cm_channels:
-                                self._log(
-                                    f"pixelFormatName changed to {_pf_name!r} "
-                                    f"({_pf_dtype}/{_pf_ch}ch); cm-derived dtype is "
-                                    f"{resolved_dtype}/{cm_channels}ch (cm.size={cm.size})",
-                                    force=True,
-                                )
-                            self._last_pixel_fmt_name = _pf_name
-                        # Always apply — gives correct dtype even before cm.size/cm.data_type
-                        # catch up to the new format (they lag on dtype-shrink transitions).
-                        resolved_dtype = _pf_dtype
-                        cm_channels = _pf_ch
-                        _pf_name_override = True
-
-                # Defensive: if the byte count doesn't correspond to the resolved dtype AND no
-                # authoritative pixelFormatName override is active, try physical-channel
-                # inference (H2: RGBA-padded mono source where cm.channels=1 but the GPU
-                # allocation is 4-channel RGBA).  With _pf_name_override=True the size mismatch
-                # is expected on a dtype-shrink (cm.size still holds the old allocation); H2
-                # must not fire there or it would wrongly re-derive the old dtype.
-                px = cm.width * cm.height * cm_channels
-                _size_matches = px > 0 and bool(cm.size) and DtypeCodec.itemsize(resolved_dtype) * px == cm.size
-                if not _size_matches and not _pf_name_override:
-                    # H2: try to infer physical channel count from the buffer size.
-                    # TD may report cm.channels=1 (logical) for a mono TOP while allocating
-                    # RGBA-padded CUDA memory — e.g. mono float32 TOP: cm.channels=1 but
-                    # cm.size = W×H×4 comps×4 bytes.
-                    _wh = cm.width * cm.height
-                    _phys_dtype_map = {1: "uint8", 2: "uint16", 4: "float32"}
-                    _inferred = False
-                    for phys_ch in (4, 2):
-                        if _wh > 0 and phys_ch != cm_channels:
-                            phys_bytes = cm.size // (phys_ch * _wh) if (_wh * phys_ch) > 0 else 0
-                            phys_dtype = _phys_dtype_map.get(phys_bytes)
-                            if phys_dtype and phys_bytes * phys_ch * _wh == cm.size:
-                                if not self._warned_dtype_size:
-                                    self._log(
-                                        f"cm.channels={cm.channels} inconsistent with "
-                                        f"cm.size={cm.size} (bpp={cm.size / px:.2f}); "
-                                        f"inferring {phys_ch}ch {phys_dtype} from physical "
-                                        "CUDA allocation (RGBA-padded mono source).",
-                                        force=True,
-                                    )
-                                cm_channels = phys_ch
-                                resolved_dtype = phys_dtype
-                                px = _wh * phys_ch
-                                _inferred = True
-                                break
-                    if not _inferred:
-                        if not self._warned_dtype_size:
-                            self._log(
-                                f"Unsupported bytes-per-pixel "
-                                f"({cm.size}/{px}={cm.size / px:.2f}); skipping frame. "
-                                "Supported: 1 (uint8), 2 (uint16), 4 (float32).",
-                                force=True,
-                            )
-                            self._warned_dtype_size = True
-                        return False
-                self._warned_dtype_size = False  # reset once a valid size is seen
-
-                # Update resolution cache — only reached when slow path completes without
-                # returning False, so cm geometry and resolution outputs are valid.
-                self._last_geom_key = _geom_key
-                self._last_resolved_dtype = resolved_dtype
-                self._last_cm_channels = cm_channels
-                self._last_pub_status = ""  # force status string rebuild after any change
-
-            _extra_flags = _channel_flags(_pf_name, cm_channels, resolved_dtype) | _f16_flag
+            fmt = self._frame_format(_src_name, _pf_name, cm)
+            if fmt is None:
+                return False
             if (
                 (cm.height, cm.width) != (self._current_spec.height, self._current_spec.width)
-                or cm_channels != self._current_spec.channels
-                or resolved_dtype != self._current_spec.dtype
-                or _extra_flags
-                != self._current_spec.extra_flags  # e.g. rg <-> monoalpha: same shape+dtype, different flags
+                or fmt.channels != self._current_spec.channels
+                or fmt.dtype != self._current_spec.dtype
+                or fmt.flags != self._current_spec.extra_flags  # rg <-> monoalpha: only the flags differ
             ):
                 if self._old_ring_waits():
                     return False  # the receivers keep the last frame of the live stream
@@ -1069,7 +904,7 @@ class TDSenderEngine:
                     f"Geometry/dtype change: "
                     f"{self._current_spec.width}x{self._current_spec.height}"
                     f"x{self._current_spec.channels} {self._current_spec.dtype}"
-                    f" → {cm.width}x{cm.height}x{cm_channels} {resolved_dtype}",
+                    f" → {cm.width}x{cm.height}x{fmt.channels} {fmt.dtype}",
                     force=True,
                 )
                 _steady = False
@@ -1078,16 +913,14 @@ class TDSenderEngine:
                     shm_name=self.shm_name,
                     height=cm.height,
                     width=cm.width,
-                    channels=cm_channels,
-                    dtype=resolved_dtype,
+                    channels=fmt.channels,
+                    dtype=fmt.dtype,
                     num_slots=self.num_slots,
                     device=self.device,
-                    extra_flags=_extra_flags,
+                    extra_flags=fmt.flags,
                 )
                 try:
-                    self._exporter = Exporter.open(
-                        new_spec, policy=self._policy, cuda=self._cuda, sender_kind=SenderKind.TOX
-                    )
+                    self._open_exporter(new_spec)
                 except (OSError, RuntimeError, ValueError) as open_err:
                     # The old Exporter is already closed: drop it so the next cook takes
                     # the lazy-init path instead of exporting through a dead handle.
@@ -1099,27 +932,13 @@ class TDSenderEngine:
                     self._log(f"Exporter reopen after geometry change failed: {open_err}", force=True)
                     self._show_error_status(f"Reopen failed: {open_err}")
                     return False
-                self._current_spec = new_spec
                 self._clear_error_status()
                 self._reset_report_window()  # new Exporter restarts frame_count at 0; stale window → negative FPS
-
-                self._arm_same_stream_ordering()  # re-arm on the new Exporter's IPC stream
-
-                # Force a monotonically-greater version in the SHM segment so the
-                # receiver's `version != last_version` guard always fires.
-                # On Windows the receiver's open handle keeps the old segment alive after
-                # close()+unlink(), so Exporter.open() re-attaches to the same segment
-                # (open-first logic, exporter.py:274-279).  set_version writes into that
-                # shared mapping — the receiver will see VERSION_CHANGED on the next tick.
-                self._ipc_version += 1
-                with contextlib.suppress(Exception):  # noqa: BLE001  # best-effort SHM version write; must not raise inside a cook callback
-                    if self._exporter.shm_handle is not None:
-                        set_version(self._exporter.shm_handle.buf, self._ipc_version)
 
                 # Emit Status immediately on reopen — don't wait for the first PUBLISHED
                 # frame so the format change is visible in the UI right away.
                 _reopen_status = (
-                    f"{new_spec.width}x{new_spec.height} {_format_label(_pf_name, resolved_dtype, cm_channels)}"
+                    f"{new_spec.width}x{new_spec.height} {_format_label(_pf_name, fmt.dtype, fmt.channels)}"
                 )
                 self._host.set_info_status(_reopen_status)
 
@@ -1171,9 +990,7 @@ class TDSenderEngine:
                 if not self._last_pub_status:
                     # Rebuild status string only when geometry changed (fast-path sets it "");
                     # avoids one f-string allocation per frame in steady state.
-                    self._last_pub_status = (
-                        f"{cm.width}x{cm.height} {_format_label(_pf_name, resolved_dtype, cm_channels)}"
-                    )
+                    self._last_pub_status = f"{cm.width}x{cm.height} {_format_label(_pf_name, fmt.dtype, fmt.channels)}"
                 self._host.set_info_status(self._last_pub_status)
                 if _steady:
                     self._pre_acc_s += _t_cm - _t_enter
