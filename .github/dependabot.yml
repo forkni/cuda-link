@@ -22,6 +22,10 @@ updates:
   - package-ecosystem: uv
     directory: /
     target-branch: development
+    # torch stays at the newest release with a cu128 wheel (see the pin in pyproject.toml).
+    # PyPI has no build for each CUDA version, so Dependabot cannot see that. Bump it by hand.
+    ignore:
+      - dependency-name: "torch"
     schedule:
       interval: weekly
     groups:
